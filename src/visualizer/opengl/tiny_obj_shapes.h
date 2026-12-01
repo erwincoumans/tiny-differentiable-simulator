@@ -38,9 +38,16 @@ struct TinyObjShape {
 //                                                color Ks (a mirror)
 //   otherwise                                 -> Lambertian
 // The shapes have no instances yet. Returns an empty list if the file cannot
-// be read.
+// be read. The images are decoded on several threads.
+//
+// cache_dir (if not empty, an existing directory): the parsed shapes (their
+// welded vertices, indices and materials) are kept there after the first load
+// (<file name>-<hash of the path>.tinyobj) and read from there the next times,
+// while the OBJ file and its mtllib files keep their sizes and times: parsing
+// the Bistro's 311 MB OBJ takes 3 s, reading its cache a fraction of that.
 std::vector<TinyObjShape> tiny_load_obj_shapes(TinyGLInstancingRenderer& renderer,
                                                const std::string& obj_filename,
-                                               bool double_sided = true);
+                                               bool double_sided = true,
+                                               const std::string& cache_dir = std::string());
 
 #endif  // TINY_OBJ_SHAPES_H

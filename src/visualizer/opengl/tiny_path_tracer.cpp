@@ -15,6 +15,7 @@
 #include <fstream>
 #include <initializer_list>
 #include <map>
+#include <memory>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -732,34 +733,43 @@ struct TinyPathTracer::Impl {
 
     // the textures the shapes use, read back from OpenGL as RGBA8, rows from
     // v = 0 up as OpenGL has them
+    // (their sizes first, then all of them into one buffer, not zeroed: growing
+    // a vector texture by texture zeroed and copied gigabytes, 2 s in the Bistro)
     std::vector<PtTexture> tex_table(std::max<size_t>(sc.textures.size(), 1), PtTexture{0, 0, 0, 1});
-    std::vector<unsigned> pixels;
+    std::vector<char> used(sc.textures.size(), 0);
+    for (const auto& s : shapes) {
+      if (s.kind >= 0 && s.texture >= 0 && s.texture < int(used.size())) used[s.texture] = 1;
+    }
     GLint previous_texture = 0, previous_pack_buffer = 0, previous_pack_alignment = 4;
     glGetIntegerv(GL_TEXTURE_BINDING_2D, &previous_texture);
     glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &previous_pack_buffer);
     glGetIntegerv(GL_PACK_ALIGNMENT, &previous_pack_alignment);
     glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
     glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    std::vector<size_t> read;  // the textures read back
+    size_t total = 0;
     for (size_t i = 0; i < sc.textures.size(); ++i) {
-      bool used = false;
-      for (const auto& s : shapes) used |= s.kind >= 0 && s.texture == int(i);
       const TinyPathTracerTextureDesc& d = sc.textures[i];
-      if (!used || !d.gl_texture || !glIsTexture(d.gl_texture)) continue;
+      if (!used[i] || !d.gl_texture || !glIsTexture(d.gl_texture)) continue;
       glBindTexture(GL_TEXTURE_2D, d.gl_texture);
       GLint tw = 0, th = 0;
       glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &tw);
       glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &th);
       if (tw <= 0 || th <= 0) continue;
-      const size_t offset = pixels.size();
-      pixels.resize(offset + size_t(tw) * th);
-      glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data() + offset);
-      tex_table[i] = PtTexture{int(offset), tw, th, d.filtering ? 1 : 0};
+      tex_table[i] = PtTexture{int(total), tw, th, d.filtering ? 1 : 0};
+      read.push_back(i);
+      total += size_t(tw) * th;
+    }
+    std::unique_ptr<unsigned[]> pixels(new unsigned[std::max<size_t>(total, 1)]);
+    if (total == 0) pixels[0] = 0xffffffffu;
+    for (size_t i : read) {
+      glBindTexture(GL_TEXTURE_2D, sc.textures[i].gl_texture);
+      glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels.get() + tex_table[i].offset);
     }
     glBindTexture(GL_TEXTURE_2D, GLuint(previous_texture));
     glBindBuffer(GL_PIXEL_PACK_BUFFER, GLuint(previous_pack_buffer));
     glPixelStorei(GL_PACK_ALIGNMENT, previous_pack_alignment);
-    if (pixels.empty()) pixels.push_back(0xffffffffu);
-    upload(texels, pixels.data(), pixels.size() * 4);
+    upload(texels, pixels.get(), std::max<size_t>(total, 1) * 4);
     upload(textures, tex_table.data(), tex_table.size() * sizeof(PtTexture));
     if (shapes.empty()) shapes.push_back(PtShape{-1});
     upload(shapes_buf, shapes.data(), shapes.size() * sizeof(PtShape));

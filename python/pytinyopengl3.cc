@@ -820,15 +820,16 @@ if not _os.environ.get("TDS_NVRTC_LIBRARY"):
                  s.material_name + "', material=" + std::to_string(s.material) + ")";
       });
   m.def("load_obj",
-        [](TinyOpenGL3App& app, const std::string& filename, bool double_sided) {
-            auto shapes = tiny_load_obj_shapes(*app.m_renderer, filename, double_sided);
+        [](TinyOpenGL3App& app, const std::string& filename, bool double_sided, const std::string& cache_dir) {
+            auto shapes = tiny_load_obj_shapes(*app.m_renderer, filename, double_sided, cache_dir);
             app.m_renderer->write_transforms();
             return shapes;
         },
-        py::arg("app"), py::arg("filename"), py::arg("double_sided") = true,
+        py::arg("app"), py::arg("filename"), py::arg("double_sided") = true, py::arg("cache_dir") = "",
         "An OBJ file (with its .mtl and map_Kd images) as renderer shapes, one per object and material, with "
         "their path tracer materials set from the .mtl: a list of TinyObjShape (shape, color, ...). The shapes "
-        "have no instances yet.");
+        "have no instances yet. cache_dir (an existing directory): the parsed shapes are kept there after the "
+        "first load and read from there while the OBJ and .mtl files stay the same (much faster for big files).");
 
   m.attr("MATERIAL_LAMBERTIAN") = int(TINY_MATERIAL_LAMBERTIAN);
   m.attr("MATERIAL_METAL") = int(TINY_MATERIAL_METAL);

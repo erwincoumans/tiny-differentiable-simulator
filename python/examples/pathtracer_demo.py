@@ -692,7 +692,8 @@ class Viewer:
             print(f"{name}: {len(built)} instances in {time.time() - t0:.1f} s")
         if name not in self.loaded:
             t0 = time.time()
-            shapes = p.load_obj(self.app, self.obj_file(name))
+            # a downloaded model's parsed shapes are kept next to it: the next runs read them, not the OBJ
+            shapes = p.load_obj(self.app, self.obj_file(name), cache_dir=cache_dir() if "zip" in model else "")
             print(f"{name}: {len(shapes)} shapes in {time.time() - t0:.1f} s")
             kinds = {"lambertian": p.MATERIAL_LAMBERTIAN, "metal": p.MATERIAL_METAL, "glass": p.MATERIAL_GLASS}
             instances = []
