@@ -944,6 +944,20 @@ class Menu:
         self.app.draw_text(text, self.X, h // 2, 0.4, [1.0, 1.0, 1.0, 1.0])
 
 
+def splash(app, text, frames=4):
+    """A white window with `text`, shown until the first frame: while the first model loads (a first run may
+    download it) and the path tracer starts. Otherwise the window stays black, as if the demo had hung.
+    A few frames, as the window may not be mapped (or its first buffers shown) at the first swap."""
+    app.set_background_color(1.0, 1.0, 1.0)    # swap_buffer clears the next frame to it
+    w, h = app.window.get_width(), app.window.get_height()
+    size = 0.5
+    x = max(12, (w - int(len(text) * 64 * size * 0.32)) // 2)    # about centered: no text measure in the bindings
+    for _ in range(frames):
+        app.draw_text(text, x, h // 2, size, [0.1, 0.1, 0.1, 1.0])
+        app.swap_buffer()
+    app.set_background_color(0.95, 0.95, 0.95)    # TinyOpenGL3App's own, for --raster
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("model", nargs="?", choices=list(MODELS), default="cube", help="the first model shown")
@@ -996,6 +1010,7 @@ def main():
         app = p.TinyOpenGL3App(title, args.width, args.height, maxShapeCapacityInBytes=args.vertex_mb << 20)
         if args.vsync is not None:
             app.set_vsync(args.vsync)
+        splash(app, "Please wait a little while loading assets")
     if not args.raster:
         app.renderer.enable_path_tracer(True, args.cuda_device)
     viewer = Viewer(p, app, args.variant)
