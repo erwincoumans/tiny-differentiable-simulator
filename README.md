@@ -140,7 +140,7 @@ pytinydiffsim-examples              # all of python/examples: python -m pytinydi
 ```
 
 `examples/opengl_pathtracer_cornell.cpp` is a C++ example, without Python.
-`python/examples/pathtracer_casual_effects.py` is a viewer with free flight
+`python/examples/pathtracer_demo.py` is a viewer with free flight
 (WASD/QE, mouse) and a menu of scenes: models from Morgan McGuire's Computer
 Graphics Archive (the cube, the Cornell box, Crytek Sponza, the Mori knob, the
 fireplace room, the living room, Amazon Lumberyard's Bistro), downloaded on

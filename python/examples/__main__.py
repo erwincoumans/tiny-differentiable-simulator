@@ -41,7 +41,7 @@ def main():
         doc, needs = describe(os.path.join(here, f))
         extra = f"   (needs {', '.join(needs)})" if needs else ""
         print(f"  {name:32s} {doc[:70]}{extra}")
-    print("\nThe path tracer: tinyopengl3-pathtracer (pathtracer_casual_effects), tinyopengl3-pathtracer-hello")
+    print("\nThe path tracer: tinyopengl3-pathtracer (pathtracer_demo), tinyopengl3-pathtracer-hello")
     return 0
 
 

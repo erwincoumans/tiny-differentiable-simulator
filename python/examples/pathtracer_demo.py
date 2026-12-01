@@ -4,12 +4,12 @@ pytinyopengl3 loads the archive models (OBJ, MTL and textures) and renders them 
 Archive downloads are cached in $TINY_CASUAL_EFFECTS_DIR or ~/.cache/tinyopengl3/casual-effects.
 The built-in atrium and hotel generate their geometry, material textures and lights locally.
 
-    python pathtracer_casual_effects.py                   # a window: the cube, then the others from its menu
-    python pathtracer_casual_effects.py atrium            # the built-in marble atrium, framed at 16:9
-    python pathtracer_casual_effects.py hotel             # polished marble and a crystal sphere in the hotel lobby
-    python pathtracer_casual_effects.py sponza            # start with Crytek Sponza (78 MB download)
-    python pathtracer_casual_effects.py cornell --variant CornellBox-Original
-    CUDA_VISIBLE_DEVICES=1 python pathtracer_casual_effects.py cube --headless 64 --egl-device 1 --save cube.png
+    python pathtracer_demo.py                   # a window: the cube, then the others from its menu
+    python pathtracer_demo.py atrium            # the built-in marble atrium, framed at 16:9
+    python pathtracer_demo.py hotel             # polished marble and a crystal sphere in the hotel lobby
+    python pathtracer_demo.py sponza            # start with Crytek Sponza (78 MB download)
+    python pathtracer_demo.py cornell --variant CornellBox-Original
+    CUDA_VISIBLE_DEVICES=1 python pathtracer_demo.py cube --headless 64 --egl-device 1 --save cube.png
 
 Controls: the menu at the top left (click a model), or N / B: next / previous model, 1 - 9 / 0: a model.
 Free flight: W / S forward and back, A / D left and right, Q / E down and up (Shift: faster); left-drag looks
@@ -972,7 +972,7 @@ def main():
         return
 
     import pytinyopengl3 as p
-    title = "casual-effects.com models | path tracer"
+    title = "Newton-TinyDifferentiableSimulator-Pathtracer"
     if args.headless:
         app = p.TinyOpenGL3App(title, args.width, args.height, True, 2, args.egl_device,
                                maxShapeCapacityInBytes=args.vertex_mb << 20)
@@ -1099,8 +1099,9 @@ def main():
             app.swap_buffer()
             fps_frames += 1
             now = time.perf_counter()
-            if now - fps_t >= 0.5:
+            if now - fps_t >= 1.0:
                 menu.fps = fps_frames / (now - fps_t)
+                window.set_window_title(f"{title}  |  {menu.fps:.0f} FPS")
                 fps_t, fps_frames = now, 0
     finally:
         window.set_keyboard_callback(previous["key"])
