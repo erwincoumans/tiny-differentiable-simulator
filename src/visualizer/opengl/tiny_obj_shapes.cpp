@@ -4,7 +4,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <map>
+#include <unordered_map>
 
 #include "stb_image/stb_image.h"
 #include "tiny_gl_instancing_renderer.h"
@@ -15,6 +17,12 @@
 
 namespace {
 
+// without the trailing \r of .mtl files with Windows line ends, or blanks
+std::string trimmed(std::string s) {
+  while (!s.empty() && (s.back() == '\r' || s.back() == ' ' || s.back() == '\t')) s.pop_back();
+  return s;
+}
+
 float linear_to_srgb(float c) {
   c = c < 0.f ? 0.f : (c > 1.f ? 1.f : c);
   return c <= 0.0031308f ? 12.92f * c : 1.055f * std::pow(c, 1.f / 2.4f) - 0.055f;
@@ -24,9 +32,10 @@ void path_tracer_material(const tinyobj::material_t& m, TinyObjShape& out) {
   if (m.emission[0] > 0.f || m.emission[1] > 0.f || m.emission[2] > 0.f) {
     out.material = TINY_MATERIAL_EMISSIVE;
     for (int a = 0; a < 3; ++a) out.emission[a] = m.emission[a];
-  } else if (m.dissolve < 1.f || m.illum == 4 || m.illum == 6 || m.illum == 7 || m.illum == 9) {
+  } else if (m.dissolve < 1.f || m.illum == 6 || m.illum == 7) {
+    // (not illum 4 or 9: exporters write illum 4 for opaque materials too)
     out.material = TINY_MATERIAL_GLASS;
-    out.param = m.ior > 1.f ? m.ior : 1.5f;
+    out.param = m.ior > 1.f ? m.ior : 1.f;  // Ni 1, or none: a thin pane
   } else if (m.metallic > 0.5f || m.illum == 3 || m.illum == 5) {
     out.material = TINY_MATERIAL_METAL;
     out.param = m.roughness < 0.f ? 0.f : (m.roughness > 1.f ? 1.f : m.roughness);
@@ -39,6 +48,36 @@ void path_tracer_material(const tinyobj::material_t& m, TinyObjShape& out) {
   } else {
     out.material = TINY_MATERIAL_LAMBERTIAN;
   }
+}
+
+// One vertex for each distinct (position, normal, uv): extract_shape() gives
+// each triangle its own three, which takes three times the vertex buffer.
+void weld(std::vector<GfxVertexFormat1>& vertices, std::vector<int>& indices) {
+  static_assert(sizeof(GfxVertexFormat1) == 9 * sizeof(float), "x y z w, normal, uv");
+  struct Key {
+    float v[9];
+    bool operator==(const Key& o) const { return memcmp(v, o.v, sizeof(v)) == 0; }
+  };
+  struct Hash {
+    size_t operator()(const Key& k) const {
+      unsigned long long h = 1469598103934665603ull;
+      const unsigned char* b = reinterpret_cast<const unsigned char*>(k.v);
+      for (size_t i = 0; i < sizeof(k.v); ++i) h = (h ^ b[i]) * 1099511628211ull;
+      return size_t(h);
+    }
+  };
+  std::unordered_map<Key, int, Hash> index_of;
+  index_of.reserve(vertices.size());
+  std::vector<GfxVertexFormat1> welded;
+  welded.reserve(vertices.size() / 2);
+  for (int& i : indices) {
+    Key k;
+    memcpy(k.v, &vertices[i], sizeof(k.v));
+    auto it = index_of.emplace(k, int(welded.size()));
+    if (it.second) welded.push_back(vertices[i]);
+    i = it.first->second;
+  }
+  vertices.swap(welded);
 }
 
 // A map_Kd image as a renderer texture: RGBA when it has an alpha channel or
@@ -120,6 +159,7 @@ std::vector<TinyObjShape> tiny_load_obj_shapes(TinyGLInstancingRenderer& rendere
       int unused = -1;
       TinyMeshUtils::extract_shape(attrib, part, materials, indices, vertices, unused);
       if (vertices.empty() || indices.empty()) continue;
+      weld(vertices, indices);
 
       TinyObjShape out;
       out.name = shape.name;
@@ -138,14 +178,19 @@ std::vector<TinyObjShape> tiny_load_obj_shapes(TinyGLInstancingRenderer& rendere
         const tinyobj::material_t& mat = materials[m];
         out.material_name = mat.name;
         for (int a = 0; a < 3; ++a) out.color[a] = linear_to_srgb(mat.diffuse[a]);
+        // a texture with a black Kd: exporters mean the texture alone
+        if (!mat.diffuse_texname.empty() && mat.diffuse[0] < 1e-3f && mat.diffuse[1] < 1e-3f &&
+            mat.diffuse[2] < 1e-3f) {
+          out.color[0] = out.color[1] = out.color[2] = 1.f;
+        }
         path_tracer_material(mat, out);  // after the color, which a mirror replaces
         if (!mat.diffuse_texname.empty()) {
-          std::string name = mat.diffuse_texname;
+          std::string name = trimmed(mat.diffuse_texname);
 #ifndef _WIN32
           std::replace(name.begin(), name.end(), '\\', '/');  // .mtl files written on Windows
 #endif
           const std::string file = std::string(basepath) + name;
-          std::string mask_name = mat.alpha_texname;
+          std::string mask_name = trimmed(mat.alpha_texname);
 #ifndef _WIN32
           std::replace(mask_name.begin(), mask_name.end(), '\\', '/');
 #endif

@@ -225,8 +225,9 @@ struct TinyPathTracer::Impl {
   DeviceBuffer res_init, res_a, res_b;
   DeviceBuffer curr_diff, curr_spec;
   DeviceBuffer hist_diff[2], hist_spec[2], hist_mom[2], hist_len[2], hist_albedo[2];
-  DeviceBuffer var_a, var_b, den_a, den_b;
+  DeviceBuffer var_a, var_b, den_a, den_b, spec_a, spec_b;
   const float* final_diff{nullptr};
+  const float* final_spec{nullptr};
 
   // the radiance cache
   DeviceBuffer sharc_keys, sharc_rad, sharc_hist, sharc_accum, sharc_cnt;
@@ -249,7 +250,8 @@ struct TinyPathTracer::Impl {
     load_module();
     const char* names[] = {"pt_gbuffer",         "pt_sharc_update",   "pt_sharc_resolve", "pt_restir_initial",
                            "pt_restir_reuse",    "pt_shade",          "pt_temporal",      "pt_atrous",
-                           "pt_composite",       "pt_triangle_boxes", "pt_blas_leaf_boxes", "pt_instance_boxes",
+                           "pt_composite",       "pt_atrous_spec",    "pt_triangle_boxes", "pt_blas_leaf_boxes",
+                           "pt_instance_boxes",
                            "pt_bounds_init",     "pt_centroid_bounds", "pt_morton",       "pt_rs_histogram",
                            "pt_rs_scan",         "pt_rs_scatter",     "pt_karras",        "pt_leaves",
                            "pt_refit"};
@@ -698,6 +700,8 @@ struct TinyPathTracer::Impl {
     var_b.reserve(d, n * 4);
     den_a.reserve(d, n * 16);
     den_b.reserve(d, n * 16);
+    spec_a.reserve(d, n * 16);
+    spec_b.reserve(d, n * 16);
     frame_idx = 0;
     have_prev_cam = false;
   }
@@ -739,7 +743,7 @@ struct TinyPathTracer::Impl {
   }
 
   void trace(PtScene& scene, const TinyPathTracerScene& sc, int width, int height, int tonemap, float exposure,
-             bool use_denoiser) {
+             bool use_denoiser, float clamp_indirect) {
     resize(width, height);
     PtFrame f{};
     f.width = w;
@@ -750,6 +754,7 @@ struct TinyPathTracer::Impl {
     f.proj_m10 = sc.projection[10];
     f.proj_m14 = sc.projection[14];
     f.write_depth = 1;
+    f.clamp_indirect = clamp_indirect;
     if (have_prev_cam) {
       f.prev = prev_cam;
       float moved = 0.f, eye = 0.f, dir = 0.f;
@@ -810,6 +815,18 @@ struct TinyPathTracer::Impl {
       }
     }
     final_diff = src;
+    // glossy metal: two a-trous passes over the accumulated reflections
+    const float* spec = hist_spec[hi].as<float>();
+    if (use_denoiser) {
+      float* dsts[2] = {spec_a.as<float>(), spec_b.as<float>()};
+      for (int k = 0; k < 2; ++k) {
+        int step = 1 << k;
+        float* dst = dsts[k];
+        launch("pt_atrous_spec", pixels, {&scene, &f, &b, &step, &spec, &dst});
+        spec = dst;
+      }
+    }
+    final_spec = spec;
     prev_cam = f.cam;
     have_prev_cam = true;
     last_frame = f;
@@ -824,7 +841,8 @@ struct TinyPathTracer::Impl {
     b.hist_albedo = hist_albedo[hi].as<float>();
     PtFrame f = last_frame;
     const float* fd = final_diff;
-    launch("pt_composite", (long long)w * h, {&f, &b, &fd, &rgba, &depth});
+    const float* fs = final_spec;
+    launch("pt_composite", (long long)w * h, {&f, &b, &fd, &fs, &rgba, &depth});
   }
 
   // -- OpenGL -----------------------------------------------------------------------------------------------
@@ -1070,7 +1088,8 @@ struct TinyPathTracer::Impl {
       scene.tlas_prim = tlas_prim.as<int>();
       scene.tlas_leaves = num_instances;
 
-      trace(scene, sc, width, height, settings.tonemap, settings.exposure, settings.denoise);
+      trace(scene, sc, width, height, settings.tonemap, settings.exposure, settings.denoise,
+            settings.firefly_clamp);
 
       copy(prev_pos.ptr, inst, inst_bytes);
       copy(prev_orn.ptr, inst + inst_bytes, inst_bytes);

@@ -20,7 +20,8 @@
 //   bilinear; an RGBA texture's alpha below 0.5 is a hole that rays pass
 //   (register_texture_rgba(), map_d in .mtl files);
 // - each shape's material, set_shape_material(): Lambertian (default), metal
-//   (param: fuzz), glass (param: index of refraction) or emissive (radiance).
+//   (param: fuzz), glass (param: index of refraction; 1: a thin pane, which
+//   casts no shadow) or emissive (radiance).
 //   tiny_load_obj_shapes() (tiny_obj_shapes.h) sets them from .mtl files.
 //   Emissive surfaces are seen, and light the scene through the paths that
 //   hit them; for a quad light, set_lamp() over it samples it directly (much
@@ -111,6 +112,9 @@ class TinyPathTracer {
   int tonemap{TINY_TONEMAP_ACES};
   float exposure{1.f};
   bool denoise{true};
+  // a pixel's bounce light (white-surface radiance) above this is scaled down
+  // to it: fewer fireflies, dimmer caustics; 0: no clamp
+  float firefly_clamp{6.f};
 
   // Lights. Setting any of them stops the default sun and sky; lights are in
   // linear RGB, a sun's radiance is what a white surface facing it reflects.

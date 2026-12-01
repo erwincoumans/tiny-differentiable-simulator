@@ -22,6 +22,7 @@
 #include <pybind11/numpy.h>
 #include <pybind11/stl.h>
 #include <pybind11/functional.h>
+#include <pybind11/eval.h>
 
 
 
@@ -325,6 +326,27 @@ static std::string wayland_glfw_library(int windowType, std::string selected) {
 }
 
 PYBIND11_MODULE(pytinyopengl3, m) {
+  // The path tracer compiles its kernels with NVRTC, loaded when first used (src/utils/kernel_nvrtc.hpp): from
+  // TDS_NVRTC_LIBRARY, a CUDA toolkit, or else pip's nvidia-cuda-nvrtc package (pip install pytinydiffsim[cuda]),
+  // which is found here.
+  try {
+    py::exec(R"(
+import os as _os, glob as _glob
+if not _os.environ.get("TDS_NVRTC_LIBRARY"):
+    try:
+        import nvidia as _nvidia
+        for _root in list(getattr(_nvidia, "__path__", [])):
+            _found = sorted(f for f in _glob.glob(_os.path.join(_root, "*", "lib", "libnvrtc.so*")) +
+                            _glob.glob(_os.path.join(_root, "*", "bin", "nvrtc64_*.dll")) if "builtins" not in f)
+            if _found:
+                _os.environ["TDS_NVRTC_LIBRARY"] = _found[-1]
+                break
+    except Exception:
+        pass
+)");
+  } catch (...) {
+  }
+
   m.doc() = R"pbdoc(
         tiny opengl3 graphics engine python binding
         -----------------------
@@ -800,6 +822,8 @@ PYBIND11_MODULE(pytinyopengl3, m) {
       .def_readwrite("tonemap", &TinyPathTracer::tonemap, "TONEMAP_ACES (default) or TONEMAP_CLAMP")
       .def_readwrite("exposure", &TinyPathTracer::exposure)
       .def_readwrite("denoise", &TinyPathTracer::denoise)
+      .def_readwrite("firefly_clamp", &TinyPathTracer::firefly_clamp,
+                     "a pixel's bounce light above this is clamped to it (fewer fireflies); 0: no clamp")
       .def("set_sky", [tv](TinyPathTracer& t, V3 zenith, V3 horizon, V3 ground) { t.set_sky(tv(zenith), tv(horizon), tv(ground)); },
            py::arg("zenith"), py::arg("horizon"), py::arg("ground"))
       .def("set_sun", [tv](TinyPathTracer& t, V3 direction, V3 radiance, float angle) { t.set_sun(tv(direction), tv(radiance), angle); },

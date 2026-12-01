@@ -133,9 +133,13 @@ app.renderer.path_tracer.set_lamp(corner, edge_u, edge_v, radiance)
 `examples/opengl_pathtracer_cornell.cpp` is a C++ example, without Python.
 `python/examples/pathtracer_casual_effects.py` is a viewer with free flight
 (WASD/QE, mouse) and a menu of scenes: models from Morgan McGuire's Computer
-Graphics Archive (the cube, the Cornell box, Crytek Sponza, the Mori knob),
-downloaded on first use into `~/.cache/tinyopengl3/casual-effects`, and the
+Graphics Archive (the cube, the Cornell box, Crytek Sponza, the Mori knob, the
+fireplace room, the living room, Amazon Lumberyard's Bistro), downloaded on
+first use into `~/.cache/tinyopengl3/casual-effects` (Bistro: 1.4 GB), and the
 Cornell box with vehicles from `data/cornell`.
+
+Without a CUDA toolkit, `pip install nvidia-cuda-nvrtc-cu12` (the `cuda`
+extra) provides NVRTC, which pytinyopengl3 then finds by itself.
 
 ### MeshCat Visualization
 

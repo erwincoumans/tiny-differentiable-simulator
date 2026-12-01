@@ -72,6 +72,29 @@ MODELS = {
         # the archive's preview shows a copper shell; the .mtl's is all but invisible glass (Ni 1.01)
         materials={"OuterMat": ("metal", (0.80, 0.36, 0.12), 0.15)},
         tonemap="aces", exposure=1.2),
+    "fireplace_room": dict(
+        path="research/model/fireplace_room", zip="fireplace_room.zip", obj="fireplace_room.obj",
+        credit="Fireplace Room, (c) Wig42 (blendswap.com), CC BY 3.0",
+        # lit by its window, an emissive plane (the .mtl's), as the archive's icon
+        camera=dict(target=(0.0, 1.2, -1.0), distance=5.06, yaw=-71.6, pitch=-1.1, fov=60.0),
+        sky=None, tonemap="aces", exposure=1.0),
+    "living_room": dict(
+        path="research/model/living_room", zip="living_room.zip", obj="living_room.obj",
+        credit="Living Room, (c) 2012 Jay-Artist (blendswap.com), CC BY 3.0",
+        # lit by its bay windows and a back wall, emissive planes (the .mtl's), as the archive's icon
+        camera=dict(target=(0.2, 1.3, 1.0), distance=6.06, yaw=-172.4, pitch=-1.9, fov=60.0),
+        sky=None, tonemap="aces", exposure=1.0),
+    "bistro": dict(
+        # 1.4 GB: the exterior and its textures, each zip unpacked into a folder of its name (the .mtl refers to
+        # ..\BuildingTextures\ and so on)
+        path="research/model/bistro", zip=["Exterior.zip", "BuildingTextures", "OtherTextures", "PropTextures"],
+        obj="Exterior/exterior.obj",
+        credit="Amazon Lumberyard Bistro, (c) 2017 Amazon Lumberyard, CC BY 4.0",
+        # as NVIDIA's Bistro_Exterior_1 image: the corner of "Le Petit Coin" (centimeters), in the morning sun
+        camera=dict(target=(-300.0, 120.0, 120.0), distance=850.0, yaw=84.0, pitch=-24.0, fov=55.0),
+        sun=dict(direction=(-0.5, 0.7, -0.5), radiance=(3.0, 2.85, 2.6), angle=0.6),
+        sky=((0.9, 1.2, 1.7), (1.3, 1.4, 1.5), (0.45, 0.42, 0.4)),
+        tonemap="aces", exposure=1.1),
     # not from the archive: this repository's data/cornell (examples/opengl_pathtracer_cornell.cpp's scene)
     "cornell_vehicles": dict(
         local="cornell", build="cornell_vehicles",
@@ -151,9 +174,20 @@ def fetch(name):
     if downloaded(name):
         return dest
     os.makedirs(cache_dir(), exist_ok=True)
-    url = f"{ARCHIVE}/{model['path']}/{model['zip']}"
-    zip_path = os.path.join(cache_dir(), model["zip"])
-    print(f"downloading {url}\n  ({model['credit']})")
+    print(f"downloading {name} ({model['credit']})")
+    if os.path.exists(dest):
+        shutil.rmtree(dest)
+    zips = model["zip"] if isinstance(model["zip"], list) else [model["zip"]]
+    for z in zips:
+        # one zip: unpacked into the model's folder; several: each into a folder named after it
+        download_zip(f"{ARCHIVE}/{model['path']}/{z}", os.path.join(cache_dir(), name + "-" + os.path.basename(z)),
+                     dest if len(zips) == 1 else os.path.join(dest, z[:-4] if z.endswith(".zip") else z))
+    open(os.path.join(dest, ".complete"), "w").close()
+    return dest
+
+
+def download_zip(url, zip_path, dest):
+    print(f"  {url}")
     #   The server refuses requests without an Accept header.
     request = urllib.request.Request(url, headers={"User-Agent": "tinyopengl3-example", "Accept": "*/*"})
     with urllib.request.urlopen(request) as response, open(zip_path + ".part", "wb") as out:
@@ -171,12 +205,9 @@ def fetch(name):
     if total >= 1 << 20:
         print()
     os.replace(zip_path + ".part", zip_path)
-    if os.path.exists(dest):
-        shutil.rmtree(dest)
+    os.makedirs(dest, exist_ok=True)
     extract(zip_path, dest)
     os.remove(zip_path)
-    open(os.path.join(dest, ".complete"), "w").close()
-    return dest
 
 
 # -- the scene ------------------------------------------------------------------------------------------------
@@ -472,6 +503,9 @@ def main():
     parser.add_argument("--cuda-device", type=int, default=0, help="the CUDA device: the window's GPU")
     parser.add_argument("--save", default="", help="with --headless, save the last frame to this PNG")
     parser.add_argument("--raster", action="store_true", help="rasterize instead (to compare)")
+    parser.add_argument("--vertex-mb", type=int, default=512,
+                        help="the renderer's vertex buffer, in MB, for all the scenes loaded (bistro takes about 110); "
+                             "above 512 MB the driver may keep it where CUDA maps it slowly, every frame")
     vsync = parser.add_mutually_exclusive_group()
     vsync.add_argument("--vsync", dest="vsync", action="store_true", default=None, help="synchronize to the display")
     vsync.add_argument("--no-vsync", dest="vsync", action="store_false", help="draw as fast as possible")
@@ -479,15 +513,17 @@ def main():
     args = parser.parse_args()
     if args.list:
         for name, model in MODELS.items():
-            print(f"{name:10} {ARCHIVE}/{model['path']}/{model['zip']}\n           {model['credit']}")
+            where = "data/" + model["local"] if "local" in model else f"{ARCHIVE}/{model['path']}/{model['zip']}"
+            print(f"{name:16} {where}\n                 {model['credit']}")
         return
 
     import pytinyopengl3 as p
     title = "casual-effects.com models | path tracer"
     if args.headless:
-        app = p.TinyOpenGL3App(title, args.width, args.height, True, 2, args.egl_device)
+        app = p.TinyOpenGL3App(title, args.width, args.height, True, 2, args.egl_device,
+                               maxShapeCapacityInBytes=args.vertex_mb << 20)
     else:
-        app = p.TinyOpenGL3App(title, args.width, args.height)
+        app = p.TinyOpenGL3App(title, args.width, args.height, maxShapeCapacityInBytes=args.vertex_mb << 20)
         if args.vsync is not None:
             app.set_vsync(args.vsync)
     if not args.raster:

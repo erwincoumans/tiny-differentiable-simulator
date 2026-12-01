@@ -103,7 +103,7 @@ struct PtFrame {
   float proj_m10;
   float proj_m14;
   int write_depth;
-  int pad;
+  float clamp_indirect;
   PtCamera cam;
   PtCamera prev;
 };

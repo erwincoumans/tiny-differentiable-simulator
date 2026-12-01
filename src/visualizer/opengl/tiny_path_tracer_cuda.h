@@ -131,6 +131,24 @@ __device__ __forceinline__ float randf(unsigned& state) {
 }
 
 __device__ __forceinline__ float luminance(V3 c) { return 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z; }
+
+// Per-pixel noise that neighbouring pixels do not share and that changes
+// every frame: interleaved gradient noise (Jimenez), its frames offset by the
+// golden ratio (as Voxagon's blog does for blue noise), one 2D sample per
+// dimension `dim`. The denoiser averages such well-spread samples much
+// better than white noise.
+__device__ __forceinline__ float ign(float x, float y) {
+  const float f = 0.06711056f * x + 0.00583715f * y;
+  const float g = 52.9829189f * (f - floorf(f));
+  return g - floorf(g);
+}
+__device__ __forceinline__ void pixel_noise(int px, int py, int frame, int dim, float& a, float& b) {
+  const float t = (float)(frame & 255);
+  a = ign((float)(px + 37 * dim), (float)(py + 17 * dim)) + 0.61803398875f * t;
+  b = ign((float)(px + 59 * dim + 23), (float)(py + 101 * dim + 7)) + 0.75487766625f * t;
+  a -= floorf(a);
+  b -= floorf(b);
+}
 __device__ __forceinline__ float srgb_to_linear(float c) {
   return c <= 0.04045f ? c / 12.92f : powf((c + 0.055f) / 1.055f, 2.4f);
 }
@@ -155,6 +173,19 @@ __device__ __forceinline__ V3 sample_cosine_hemisphere(unsigned& rng, V3 n) {
   V3 t, b;
   make_onb(n, t, b);
   return normalize(t * (cosf(phi) * sr2) + b * (sinf(phi) * sr2) + n * z);
+}
+__device__ __forceinline__ V3 cosine_hemisphere(float r1, float r2, V3 n) {
+  const float phi = 2.f * PT_PI * r1, sr2 = sqrtf(r2), z = sqrtf(fmaxf(0.f, 1.f - r2));
+  V3 t, b;
+  make_onb(n, t, b);
+  return normalize(t * (cosf(phi) * sr2) + b * (sinf(phi) * sr2) + n * z);
+}
+__device__ __forceinline__ V3 cone(float r1, float r2, V3 axis, float cos_max) {
+  const float c = 1.f - r1 * (1.f - cos_max);
+  const float s = sqrtf(fmaxf(0.f, 1.f - c * c)), phi = 2.f * PT_PI * r2;
+  V3 t, b;
+  make_onb(axis, t, b);
+  return normalize(t * (cosf(phi) * s) + b * (sinf(phi) * s) + axis * c);
 }
 __device__ __forceinline__ V3 sample_cone(unsigned& rng, V3 axis, float cos_max) {
   const float c = 1.f - randf(rng) * (1.f - cos_max);
@@ -307,7 +338,8 @@ __device__ __forceinline__ bool instance_trace(const PtScene& s, int slot, V3 ro
   const int shape = s.inst_shape[slot];
   if (shape < 0) return false;
   const PtShape& sh = s.shapes[shape];
-  if (any && sh.material == MAT_EMISSIVE) return false;  // lamps cast no shadows
+  // lamps cast no shadows, and thin panes (glass of index 1) let light through
+  if (any && (sh.material == MAT_EMISSIVE || (sh.material == MAT_DIELECTRIC && sh.param <= 1.0001f))) return false;
   const Xf x = load_xf(s.inst_pos, s.inst_orn, s.inst_scale, slot);
   const V3 o = xf_to_local(x, ro), d = xf_dir_to_local(x, rd);
   if (sh.kind == KIND_SPHERE) {
@@ -998,12 +1030,15 @@ extern "C" __global__ void pt_shade(PtScene s, PtLights L, PtFrame f, PtBuffers 
       const V3 irr = eval_lamp_unoccluded(L, pos_off, n0, r.light_u, r.light_v, l_dir, l_dist);
       if (luminance(irr) > 0.f && !trace_shadow(s, pos_off, l_dir, l_dist)) direct = irr * r.W;
     }
+    float a, c2;
     if (L.sun_on != 0) {
-      const V3 d = sample_cone(rng, ld3(L.sun_dir), L.sun_cos);
+      pixel_noise(px, py, f.frame_idx, 0, a, c2);
+      const V3 d = cone(a, c2, ld3(L.sun_dir), L.sun_cos);
       const float c = dot(n0, d);
       if (c > 0.f && !trace_shadow(s, pos_off, d, 1e30f)) direct = direct + ld3(L.sun_radiance) * c;
     }
-    V3 ro = pos_off, rd = sample_cosine_hemisphere(rng, n0);
+    pixel_noise(px, py, f.frame_idx, 1, a, c2);
+    V3 ro = pos_off, rd = cosine_hemisphere(a, c2, n0);
     V3 gi = v3(0.f), tp = v3(1.f);
     for (int bounce = 0; bounce < 5; ++bounce) {
       const Hit h = trace_closest(s, ro, rd);
@@ -1032,6 +1067,10 @@ extern "C" __global__ void pt_shade(PtScene s, PtLights L, PtFrame f, PtBuffers 
         rd = od;
       }
     }
+    // fireflies: a bounce that found something far brighter than the scene's
+    // lighting (a lamp through glass, the sun off a corner) is clamped
+    const float lg = luminance(gi);
+    if (f.clamp_indirect > 0.f && lg > f.clamp_indirect) gi = gi * (f.clamp_indirect / lg);
     st4(b.curr_diff, i, direct + gi);
     st4(b.curr_spec, i, v3(0.f));
     return;
@@ -1150,15 +1189,53 @@ extern "C" __global__ void pt_atrous(PtFrame f, PtBuffers b, int step, const flo
 // 8-bit sRGB RGBA and the window-space depth OpenGL's perspective matrix
 // (entries 10 and 14, column-major) gives each pixel's surface, 1 where the
 // ray missed; rows bottom-up, as OpenGL has them
-extern "C" __global__ void pt_composite(PtFrame f, PtBuffers b, const float* final_diff, unsigned* out_rgba,
-                                        float* out_depth) {
+// The glossy metal reflections, accumulated, blurred across the surface by an
+// edge-stopping a-trous pass of the given step, the more the fuzzier the metal
+// (mirrors and glass stay sharp).
+extern "C" __global__ void pt_atrous_spec(PtScene s, PtFrame f, PtBuffers b, int step, const float* in_spec,
+                                          float* out_spec) {
+  int px, py;
+  const int i = pixel_index(f, px, py);
+  if (i < 0) return;
+  const V3 c_p = ld4(in_spec, i);
+  const int inst = b.g_inst[i];
+  float fuzz = 0.f;
+  if (b.g_mat[i] == MAT_METAL && inst >= 0) fuzz = s.shapes[s.inst_shape[inst]].param;
+  if (fuzz < 0.02f) { st4(out_spec, i, c_p); return; }
+  const V3 n_p = ld4(b.g_norm, i);
+  const float d_p = b.g_depth[i], l_p = luminance(c_p);
+  const float sigma_z = 0.03f * fmaxf(d_p, 1e-6f);
+  const float sigma_l = 0.25f + 2.f * l_p;
+  const float reach = fminf(fuzz * 10.f, 1.f);   // fuzz 0.1 and above: the full kernel
+  V3 sum = c_p;
+  float wsum = 1.f;
+  for (int dy = -1; dy <= 1; ++dy) {
+    for (int dx = -1; dx <= 1; ++dx) {
+      if (dx == 0 && dy == 0) continue;
+      const int qx = px + dx * step, qy = py + dy * step;
+      if (qx < 0 || qy < 0 || qx >= f.width || qy >= f.height) continue;
+      const int q = qy * f.width + qx;
+      if (b.g_inst[q] != inst || b.g_mat[q] != MAT_METAL) continue;
+      const V3 c_q = ld4(in_spec, q);
+      const float w = reach * (dx == 0 || dy == 0 ? 0.5f : 0.25f) *
+                      powf(fmaxf(0.f, dot(n_p, ld4(b.g_norm, q))), 32.f) *
+                      expf(-fabsf(d_p - b.g_depth[q]) / sigma_z) * expf(-fabsf(l_p - luminance(c_q)) / sigma_l);
+      sum = sum + c_q * w;
+      wsum += w;
+    }
+  }
+  st4(out_spec, i, sum / wsum);
+}
+
+extern "C" __global__ void pt_composite(PtFrame f, PtBuffers b, const float* final_diff, const float* final_spec,
+                                        unsigned* out_rgba, float* out_depth) {
   int px, py;
   const int i = pixel_index(f, px, py);
   if (i < 0) return;
   const int mt = b.g_mat[i];
   V3 lin = ld4(b.g_albedo, i);
   if (mt == MAT_LAMBERTIAN) lin = mul(ld4(b.hist_albedo, i), ld4(final_diff, i));
-  else if (mt >= 0) lin = ld4(b.hist_spec, i);
+  else if (mt >= 0) lin = ld4(final_spec, i);
   lin = lin * f.exposure;
   if (f.tonemap == TONEMAP_ACES) lin = v3(aces(lin.x), aces(lin.y), aces(lin.z));
   const int o = (f.height - 1 - py) * f.width + px;

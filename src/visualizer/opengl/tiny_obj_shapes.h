@@ -30,8 +30,9 @@ struct TinyObjShape {
 // path tracer material (TinyGLInstancingRenderer::set_shape_material()) from
 // its .mtl material:
 //   Ke above 0                                -> emissive, radiance Ke
-//   d (dissolve) below 1, or illum 4, 6, 7, 9 -> glass, index of refraction Ni
-//                                                (1.5 when Ni is not above 1)
+//   d (dissolve) below 1, or illum 6, 7       -> glass, index of refraction Ni;
+//                                                Ni 1 (or none): a thin pane,
+//                                                which light passes straight
 //   Pm (metallic) above 0.5, or illum 3, 5    -> metal, fuzz Pr (roughness); with
 //                                                illum 3, 5 and Ks above Kd, of
 //                                                color Ks (a mirror)
