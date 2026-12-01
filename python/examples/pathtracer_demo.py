@@ -761,7 +761,8 @@ class Viewer:
 class FlyCamera:
     """Free flight, as Metamorphysics' viewer_controls.FlyCamera: W / S / A / D move the eye along the view and
     across it, Q / E along the up axis (y), with inertia (a key accelerates, the eye coasts to rest after it), at
-    speeds that follow the model's size; left-drag turns the view about the eye, right-drag pans, the wheel moves
+    speeds that follow the model's size; left-drag turns the view about the eye, a little behind the mouse (it
+    reaches the mouse's speed in a few frames and settles as soon after it stops), right-drag pans, the wheel moves
     along the view. It drives pytinyopengl3's TinyCamera, which looks along (cos p sin y, sin p, cos p cos y) for a
     yaw y and a pitch p."""
 
@@ -769,6 +770,7 @@ class FlyCamera:
     TOP_SPEED = 0.8        # per second, times that scale (Shift: 2.5 times)
     COAST = 0.15           # s, the time constant with which the eye comes to rest
     LOOK = 0.25            # degrees per pixel dragged
+    LOOK_LAG = 0.03        # s, the time constant with which the view follows the mouse (0: at once)
 
     def __init__(self, p, app):
         self.p, self.app = p, app
@@ -777,6 +779,7 @@ class FlyCamera:
 
     def reset(self, camera):
         self.yaw, self.pitch, self.scale = camera["yaw"], camera["pitch"], camera["distance"]
+        self.look = [self.yaw, self.pitch]     # where the mouse has turned the view to
         f = self.forward()
         self.eye = [t - c * self.scale for t, c in zip(camera["target"], f)]
         self.velocity = [0.0, 0.0, 0.0]
@@ -813,6 +816,7 @@ class FlyCamera:
     def update(self):
         now = time.perf_counter()
         dt, self.last_time = min(now - self.last_time, 0.1), now
+        turned = self.turn(dt)
         push = [("d" in self.keys) - ("a" in self.keys), ("w" in self.keys) - ("s" in self.keys),
                 ("e" in self.keys) - ("q" in self.keys)]
         v = self.velocity
@@ -829,10 +833,27 @@ class FlyCamera:
             v[:] = [x * top / speed for x in v]
         if speed < 1e-4 * self.scale and not any(push):
             v[:] = [0.0, 0.0, 0.0]
+            if turned:
+                self.apply()
             return
         f, right, _ = self.axes()
         self.move([(right[a] * v[0] + f[a] * v[1] + (1.0 if a == 1 else 0.0) * v[2]) * dt for a in range(3)])
         self.apply()
+
+    def turn(self, dt):
+        """The view toward where the mouse turned it, in dt: the remaining turn times 1 - exp(-dt / LOOK_LAG),
+        all of it once under a thousandth of a degree (the camera then stands exactly still: the path tracer
+        averages its frames). Whether it turned."""
+        dy, dp = self.look[0] - self.yaw, self.look[1] - self.pitch
+        if dy == 0.0 and dp == 0.0:
+            return False
+        if abs(dy) < 1e-3 and abs(dp) < 1e-3:
+            self.yaw, self.pitch = self.look
+        else:
+            k = 1.0 - math.exp(-dt / self.LOOK_LAG) if self.LOOK_LAG > 0 else 1.0
+            self.yaw += dy * k
+            self.pitch += dp * k
+        return True
 
     def button(self, button, down, x, y):
         self.drag = button if down else None
@@ -841,10 +862,9 @@ class FlyCamera:
     def mouse_move(self, x, y):
         dx, dy = x - self.last_mouse[0], y - self.last_mouse[1]
         self.last_mouse = (x, y)
-        if self.drag == 0:      # look around, about the eye
-            self.yaw -= dx * self.LOOK
-            self.pitch = max(-89.0, min(89.0, self.pitch - dy * self.LOOK))
-            self.apply()
+        if self.drag == 0:      # look around, about the eye (update() turns the view)
+            self.look[0] -= dx * self.LOOK
+            self.look[1] = max(-89.0, min(89.0, self.look[1] - dy * self.LOOK))
         elif self.drag in (1, 2):   # pan
             _, right, up = self.axes()
             k = 0.002 * self.scale

@@ -1540,7 +1540,9 @@ extern "C" __global__ void pt_atrous(PtFrame f, PtBuffers b, int step, const flo
       const V3 c_q = ld4(in_diff, q);
       const float w_n = powf(fmaxf(0.f, dot(n_p, ld4(b.g_norm, q))), n_pow);
       const float w_z = expf(-fabsf(d_p - b.g_depth[q]) / sigma_z);
-      const float w_l = expf(-fabsf(l_p - luminance(c_q)) / sigma_l);
+      // (not on young pixels: their variance, of a few frames, is too low, and
+      // stopping at the rare bright samples of skewed noise darkens them)
+      const float w_l = young ? 1.f : expf(-fabsf(l_p - luminance(c_q)) / sigma_l);
       const float w = wx * wy * w_n * w_z * w_l;
       sum_c = sum_c + c_q * w;
       sum_v += in_var[q] * w * w;
@@ -1665,10 +1667,16 @@ __device__ V3 history_catmull_rom(const float* prev, int width, int height, floa
 // pixel that the jitter puts on a light smaller than a pixel on some frames
 // and beside it on others does not then swing with it (a lantern is many times
 // brighter than what is around it), and the blend is of what the eye sees.
-__device__ __forceinline__ float taa_weight(const PtFrame& f, V3 c) { return 1.f / (1.f + f.exposure * luminance(c)); }
+// Only where the image stands still (k 1; 0 from 2 pixels a frame): weighing
+// down the bright samples darkens a noisy mean, as the new pixels' are while
+// the camera turns.
+__device__ __forceinline__ float taa_weight(const PtFrame& f, V3 c, float k) {
+  return 1.f / (1.f + k * f.exposure * luminance(c));
+}
+__device__ __forceinline__ float taa_still(float speed) { return fmaxf(0.f, 1.f - 0.5f * speed); }
 // history and this frame's color, this frame's share alpha, weighed so
-__device__ __forceinline__ V3 taa_blend(const PtFrame& f, V3 hist, V3 cur, float alpha) {
-  const float wh = (1.f - alpha) * taa_weight(f, hist), wc = alpha * taa_weight(f, cur);
+__device__ __forceinline__ V3 taa_blend(const PtFrame& f, V3 hist, V3 cur, float alpha, float k) {
+  const float wh = (1.f - alpha) * taa_weight(f, hist, k), wc = alpha * taa_weight(f, cur, k);
   return (hist * wh + cur * wc) / fmaxf(wh + wc, 1e-12f);
 }
 
@@ -1723,7 +1731,8 @@ extern "C" __global__ void pt_taa(PtScene s, PtFrame f, PtBuffers b, const float
   if (!have) { st4(out, i, c); return; }
   V3 hy = to_ycocg(hist);
   hy = v3(fminf(fmaxf(hy.x, lo.x), hi.x), fminf(fmaxf(hy.y, lo.y), hi.y), fminf(fmaxf(hy.z, lo.z), hi.z));
-  st4(out, i, taa_blend(f, from_ycocg(hy), c, fminf(f.taa_blend + 0.3f * fminf(speed * 0.25f, 1.f), 1.f)));
+  st4(out, i, taa_blend(f, from_ycocg(hy), c, fminf(f.taa_blend + 0.3f * fminf(speed * 0.25f, 1.f), 1.f),
+                        taa_still(speed)));
 }
 
 // Temporal upscaling: the frame's color, traced at f.width x f.height with a
@@ -1752,7 +1761,7 @@ extern "C" __global__ void pt_taau(PtScene s, PtFrame f, PtBuffers b, const floa
       const int qx = min(max(ix0 + dx, 0), f.width - 1), qy = min(max(iy0 + dy, 0), f.height - 1);
       const V3 c = ld4(color, qy * f.width + qx);
       const float ox = (qx + f.jitter_x - cx) / sx, oy = (qy + f.jitter_y - cy) / sy;  // in output pixels
-      const float w = __expf(-f.taau_sharpness * (ox * ox + oy * oy)) * taa_weight(f, c);
+      const float w = __expf(-f.taau_sharpness * (ox * ox + oy * oy)) * taa_weight(f, c, f.cam_moved ? 0.f : 1.f);
       sum = sum + c * w;
       wsum += w;
       if (dx == 0 && dy == 0) wnear = w;
@@ -1808,7 +1817,7 @@ extern "C" __global__ void pt_taau(PtScene s, PtFrame f, PtBuffers b, const floa
   const int mt = b.g_mat[i0];
   const float near = (mt == MAT_METAL || mt == MAT_DIELECTRIC) ? 1.f : f.taau_floor + (1.f - f.taau_floor) * fminf(1.f, wsum);
   const float alpha = fminf(f.taa_blend + 0.3f * fminf(speed * 0.25f, 1.f), 1.f) * near;
-  st4(out, io, taa_blend(f, from_ycocg(hy), cur, alpha));
+  st4(out, io, taa_blend(f, from_ycocg(hy), cur, alpha, taa_still(speed)));
 }
 
 // Averaging while nothing moves. TAA keeps a share of every new frame (10 %),
