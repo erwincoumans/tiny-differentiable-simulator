@@ -11,6 +11,7 @@
 #   WORK_DIR    staging and build directory on a local disk  default: a new directory in $TMPDIR or /tmp
 #   IMAGE       manylinux image                              default: quay.io/pypa/manylinux_2_28_<machine>
 #   CCACHE_DIR  compiler cache, kept between runs            default: tds-manylinux-ccache in $TMPDIR or /tmp
+#   DOCKER_ARGS more docker run options, such as --cpuset-cpus=0-21 to leave some cores free
 #
 # The wheels hold every extension setup.py builds, pytinydiffsim_ad and pytinykernels too, so the CppAD and
 # CppADCodeGen submodules must be checked out (git submodule update --init third_party/CppAD
@@ -125,7 +126,8 @@ echo "staging sources from $ROOT in $WORK/src"
 cp "$SCRIPT" "$WORK/build_manylinux_wheels.sh"
 
 echo "building $PYTHONS for $PLAT"
-docker run --rm -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
+# shellcheck disable=SC2086
+docker run --rm ${DOCKER_ARGS:-} -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
   -e PYTHONS="$PYTHONS" -e JOBS="$JOBS" -e PLAT="$PLAT" \
   -v "$WORK:/work" -v "$CCACHE:/ccache" \
   "$IMAGE" /work/build_manylinux_wheels.sh --in-container
