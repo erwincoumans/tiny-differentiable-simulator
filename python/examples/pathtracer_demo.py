@@ -4,18 +4,18 @@ pytinyopengl3 loads the archive models (OBJ, MTL and textures) and renders them 
 Archive downloads are cached in $TINY_CASUAL_EFFECTS_DIR or ~/.cache/tinyopengl3/casual-effects.
 The built-in atrium and hotel generate their geometry, material textures and lights locally.
 
-    python pathtracer_demo.py                   # a window: the cube, then the others from its menu
+    python pathtracer_demo.py                   # a window: the cube, then the others from its panel (H)
     python pathtracer_demo.py atrium            # the built-in marble atrium, framed at 16:9
     python pathtracer_demo.py hotel             # polished marble and a crystal sphere in the hotel lobby
     python pathtracer_demo.py sponza            # start with Crytek Sponza (78 MB download)
     python pathtracer_demo.py cornell --variant CornellBox-Original
     CUDA_VISIBLE_DEVICES=1 python pathtracer_demo.py cube --headless 64 --egl-device 1 --save cube.png
 
-Controls: the menu at the top left (click a model), or N / B: next / previous model, 1 - 9 / 0: a model.
+Controls: H shows the panel (ImGui): the settings (the averaging, denoiser, anti-aliasing, lights, the buffers
+to view, ...), the scenes (click one) and these keys. N / B: next / previous model, 1 - 9 / 0: a model.
 Free flight: W / S forward and back, A / D left and right, Q / E down and up (Shift: faster); left-drag looks
 around, right-drag pans, the wheel moves forward and back. V: denoiser on/off; T: trace at 1, 0.75 or 0.5 of the
-window's resolution; G: one GPU or two; - / =: exposure; R: reset the camera; P: save a PNG; M: hide the menu;
-H: the settings panel (ImGui: the averaging, denoiser, anti-aliasing, lights, the buffers to view, ...).
+window's resolution; G: one GPU or two; - / =: exposure; R: reset the camera; P: save a PNG.
 
 With the camera and the scene still, the frames are averaged after half a second: the image settles and stops
 changing (TAA alone keeps some noise moving: small lights shimmer). Moving anything starts it over.
@@ -920,53 +920,42 @@ def draw_atrium_hud(height):
         GL.glDisable(GL.GL_SCISSOR_TEST)
 
 
-class Menu:
-    """A menu drawn with pytinyopengl3's text over the frame: the models (click one), the settings, the keys."""
+# the panel's help page (H): "## title" heads a section, "key\twhat it does" goes in two columns
+HELP = """## Scenes
+N / B\tthe next or the previous scene
+1 - 9, 0\ta scene (or click one in the scenes page)
 
-    X, Y, LINE, WIDTH = 12, 10, 24, 300
+## Free flight
+W / S\tforward, back
+A / D\tleft, right
+Q / E\tdown, up
+Shift\tfaster
+left-drag\tlook around
+right-drag\tpan
+wheel\tforward, back
+R\treset the camera
 
-    def __init__(self, app, viewer, tracer, names):
-        self.app, self.viewer, self.tracer, self.names = app, viewer, tracer, names
-        self.visible, self.fps = True, 0.0
+## Path tracer
+V\tdenoiser on or off
+T\ttrace at 1, 0.75 or 0.5 of the window's resolution
+G\tone GPU or two
+- / =\texposure
+P\tsave a PNG
+H\tthis panel
+Esc\tquit
 
-    def lines(self):
-        v, t = self.viewer, self.tracer
-        out = [("Scenes (click, or N / B):", None)]
-        for k, name in enumerate(self.names):
-            note = "" if name in v.loaded or downloaded(name) else "   (downloads)"
-            out.append((f"{'>' if name == v.name else ' '} {(k + 1) % 10}  {name}{note}", name))
-        out += [("", None),
-                (f"V  denoiser: {'on' if t.denoise else 'off'}", None),
-                (f"T  scale: {t.scale:g}  ({t.trace_width}x{t.trace_height} -> {t.width}x{t.height})", None),
-                (f"G  GPUs: {t.gpu_count}" + (f"  (rows {t.split:.0%} / {1 - t.split:.0%})" if t.gpu_count > 1 else ""),
-                 None),
-                (f"- =  exposure: {t.exposure:.2f}", None),
-                ("WASD QE  fly    drag  look    R  camera", None),
-                ("P  save PNG    M  hide menu    H  settings", None),
-                (f"{self.fps:.1f} FPS" + (f"    still: {t.averaged_frames} frames averaged" if t.averaged_frames else ""),
-                 None)]
-        return out
+With the camera and the scene still, the frames are averaged after half a second: the image settles and stops \
+changing. Moving anything starts it over.
 
-    def draw(self):
-        if not self.visible:
-            return
-        for k, (text, name) in enumerate(self.lines()):
-            y = self.Y + (k + 1) * self.LINE    # text sits on its baseline
-            color = [1.0, 0.85, 0.3, 1.0] if name and name == self.viewer.name else [1.0, 1.0, 1.0, 1.0]
-            self.app.draw_text(text, self.X + 1, y + 1, 0.3, [0.0, 0.0, 0.0, 0.85])   # a shadow, on any background
-            self.app.draw_text(text, self.X, y, 0.3, color)
+## Models
+""" + "\n".join(f"{name}: {model['credit']}" for name, model in MODELS.items())
 
-    def model_at(self, x, y):
-        if not self.visible or x > self.X + self.WIDTH:
-            return None
-        k = int((y - self.Y) // self.LINE)
-        lines = self.lines()
-        return lines[k][1] if 0 <= k < len(lines) else None
 
-    def message(self, text):
-        h = self.app.window.get_height()
-        self.app.draw_text(text, self.X + 1, h // 2 + 1, 0.4, [0.0, 0.0, 0.0, 0.85])
-        self.app.draw_text(text, self.X, h // 2, 0.4, [1.0, 1.0, 1.0, 1.0])
+def message(app, text):
+    """text over the frame, at the left, halfway down (a scene loading, say)"""
+    h = app.window.get_height()
+    app.draw_text(text, 13, h // 2 + 1, 0.4, [0.0, 0.0, 0.0, 0.85])   # a shadow, on any background
+    app.draw_text(text, 12, h // 2, 0.4, [1.0, 1.0, 1.0, 1.0])
 
 
 def splash(app, text, frames=4):
@@ -1087,8 +1076,6 @@ def main():
         return
 
     names = list(MODELS)
-    menu = Menu(app, viewer, tracer, names)
-    menu.visible = args.model not in ("atrium", "hotel")
     fly = FlyCamera(p, app)
     fly.reset(viewer.camera)
     state = dict(save=False, switch=None)
@@ -1127,29 +1114,28 @@ def main():
                 fly.reset(viewer.camera)
             elif ch == "p":
                 state["save"] = True
-            elif ch == "m":
-                menu.visible = not menu.visible
-
-    def on_button(button, down, x, y):
-        name = menu.model_at(x, y) if (button == 0 and down) else None
-        if name:
-            state["switch"] = name      # a click on the menu is not the camera's
-            return
-        fly.button(button, down, x, y)
 
     window.set_keyboard_callback(on_key)
-    window.set_mouse_button_callback(on_button)
+    window.set_mouse_button_callback(fly.button)
     window.set_mouse_move_callback(fly.mouse_move)
     window.set_wheel_callback(fly.wheel)
-    # the settings panel (H), in front of the callbacks above: the mouse over it is not the camera's
-    panel = p.TinyPathTracerPanel(app) if hasattr(p, "TinyPathTracerPanel") and not args.raster else None
+    # the panel (H): settings, scenes, help; in front of the callbacks above (the mouse over it is not the camera's)
+    panel = p.TinyPathTracerPanel(app) if hasattr(p, "TinyPathTracerPanel") else None
+    hint = "  |  H: settings, help" if panel else ""
+    if panel:
+        panel.set_help(HELP)
+    window.set_window_title(title + hint)
     print(__doc__.split("Controls: ")[1].split("\n\n")[0])
     fps_t, fps_frames = time.perf_counter(), 0
     try:
         while not app.window.requested_exit():
+            if panel:
+                k = panel.take_choice()
+                if k >= 0:
+                    state["switch"] = names[k]
             name, state["switch"] = state["switch"], None
             if name and name != viewer.name:
-                menu.message(f"loading {name}{'' if downloaded(name) else ' (downloading it first)'} ...")
+                message(app, f"loading {name}{'' if downloaded(name) else ' (downloading it first)'} ...")
                 app.swap_buffer()
                 viewer.show(name)
                 fly.reset(viewer.camera)
@@ -1160,17 +1146,19 @@ def main():
             if state["save"]:
                 state["save"] = False
                 save(os.path.abspath(f"{viewer.name}_{int(time.time())}.png"))
-            menu.draw()
             if panel:
                 panel.set_status(f"scene: {viewer.name}")
+                panel.set_choices("scenes", [f"{(k + 1) % 10}  {n}" + ("" if n in viewer.loaded or downloaded(n)
+                                                                      else "   (downloads)")
+                                             for k, n in enumerate(names)], names.index(viewer.name))
                 panel.draw()
             app.swap_buffer()
             fps_frames += 1
             now = time.perf_counter()
             if now - fps_t >= 1.0:
-                menu.fps = fps_frames / (now - fps_t)
+                fps = fps_frames / (now - fps_t)
                 gpus = "  |  2 GPUs" if tracer.gpu_count > 1 else ""
-                window.set_window_title(f"{title}  |  {menu.fps:.0f} FPS{gpus}")
+                window.set_window_title(f"{title}  |  {fps:.0f} FPS{gpus}{hint}")
                 fps_t, fps_frames = now, 0
     finally:
         if panel:

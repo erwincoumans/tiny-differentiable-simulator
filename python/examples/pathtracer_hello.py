@@ -88,13 +88,6 @@ def main():
     def frame():
         r.update_camera(1)
         r.render_scene()
-        if r.path_tracing:
-            gpus = f"{tracer.gpu_count} GPU" + ("s" if tracer.gpu_count > 1 else "")
-            app.draw_text(f"path tracer, {gpus} (T: rasterizer, G: one GPU or two, H: settings)", 12, 30, 0.3,
-                          [1, 1, 1, 1])
-        else:
-            app.draw_text("rasterizer (T: path tracer)" + (f"  -- {tracer.last_error}" if tracer.last_error else ""),
-                          12, 30, 0.3, [1, 1, 1, 1])
 
     if args.headless:
         for k in range(args.headless):
@@ -118,6 +111,11 @@ def main():
 
     app.window.set_keyboard_callback(on_key)
     panel = p.TinyPathTracerPanel(app)   # H: the path tracer's settings (in front of the callbacks: set them first)
+    panel.set_help("## Keys\nT\tthe path tracer or the rasterizer\nG\tone GPU or two\nH\tthis panel\n"
+                   "Esc\tquit\n\n## Mouse (with Ctrl or Alt)\nleft-drag\tturn about the target\nmiddle-drag\tpan\n"
+                   "right-drag\tzoom\nwheel\tzoom (no key needed)\n\n"
+                   "With the camera still, the frames are averaged after half a second: the image settles.")
+    app.window.set_window_title("hello, path tracer  |  H: settings, help")
     fps_t, fps_frames = time.perf_counter(), 0
     try:
         while not app.window.requested_exit():
@@ -128,7 +126,8 @@ def main():
             now = time.perf_counter()
             if now - fps_t >= 1.0:   # the frame rate in the title, each second
                 mode = (f"{tracer.gpu_count} GPU" + ("s" if tracer.gpu_count > 1 else "")) if r.path_tracing else "rasterizer"
-                app.window.set_window_title(f"hello, path tracer  |  {fps_frames / (now - fps_t):.0f} FPS  |  {mode}")
+                app.window.set_window_title(f"hello, path tracer  |  {fps_frames / (now - fps_t):.0f} FPS  |  {mode}"
+                                            "  |  H: settings, help")
                 fps_t, fps_frames = now, 0
     finally:
         panel.close()

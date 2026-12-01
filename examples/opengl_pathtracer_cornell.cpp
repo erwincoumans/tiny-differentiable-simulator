@@ -177,7 +177,15 @@ int main(int argc, char* argv[]) {
   }
   // H: the path tracer's settings (made after the callbacks: it goes in front of them)
   std::unique_ptr<TinyPathTracerPanel> panel;
-  if (!headless) panel.reset(new TinyPathTracerPanel(app));
+  if (!headless) {
+    panel.reset(new TinyPathTracerPanel(app));
+    panel->set_help(
+        "## Keys\nSpace\tstart or stop the animation\nP\tsave cornell.png\nH\tthis panel\nEsc\tquit\n\n"
+        "## Mouse (with Ctrl or Alt)\nleft-drag\tturn about the target\nmiddle-drag\tpan\nright-drag\tzoom\n"
+        "wheel\tzoom (no key needed)\n\n"
+        "The lamp is the only light. With the camera and the scene still, the frames are averaged after half a "
+        "second: the image settles.");
+  }
 
   float t = 0.f;
   int frame = 0;

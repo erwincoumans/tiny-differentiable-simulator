@@ -175,7 +175,10 @@ bounces) and the buffers it can show instead of the image (albedo, normals,
 depth, denoised light, the noisy frame, the denoiser's history and noise
 estimate, materials), hidden until H. Make it after setting the window's
 callbacks (it goes in front of them: the mouse over the panel is not the
-camera's) and call `panel.draw()` after `render_scene()`. The examples have it.
+camera's) and call `panel.draw()` after `render_scene()`. An app can add a
+help page (`panel.set_help(text)`) and a page of items to click
+(`panel.set_choices("scenes", names, current)`, `panel.take_choice()`), as
+the demo does for its keys and scenes.
 
 ### MeshCat Visualization
 

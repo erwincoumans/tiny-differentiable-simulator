@@ -912,6 +912,11 @@ if not _os.environ.get("TDS_NVRTC_LIBRARY"):
                     "the key that shows or hides it (0: none)")
       .def_property("font_scale", &TinyPathTracerPanel::font_scale, &TinyPathTracerPanel::set_font_scale)
       .def("set_status", &TinyPathTracerPanel::set_status, "a line of the app's own, at the top")
+      .def("set_help", &TinyPathTracerPanel::set_help,
+           "a help page: '## title' lines head sections, 'key\\twhat it does' lines go in two columns")
+      .def("set_choices", &TinyPathTracerPanel::set_choices, py::arg("title"), py::arg("items"), py::arg("current"),
+           "a page of items to click (scenes, say), current highlighted; see take_choice()")
+      .def("take_choice", &TinyPathTracerPanel::take_choice, "the item clicked since the last call, or -1")
       .def("draw", &TinyPathTracerPanel::draw)
       .def_property_readonly("want_capture_mouse", &TinyPathTracerPanel::want_capture_mouse)
       .def_property_readonly("want_capture_keyboard", &TinyPathTracerPanel::want_capture_keyboard)

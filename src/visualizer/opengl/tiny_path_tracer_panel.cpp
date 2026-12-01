@@ -23,7 +23,9 @@ struct TinyPathTracerPanel::State {
   int toggle_key{'h'};
   float font_scale{1.f};
   bool gl_ready{false};
-  std::string status;
+  std::string status, help, choices_title;
+  std::vector<std::string> choices;
+  int choice_current{-1}, chosen{-1};
   // the mouse buttons pressed since the last frame (ImGui sees a click
   // pressed and released between two frames), and the ones whose press went
   // to the wrapped callbacks (their moves and release go there too)
@@ -80,7 +82,7 @@ const char* const kViews[TINY_PT_VIEW_COUNT] = {
     "image", "albedo", "normals", "depth", "diffuse light (denoised)", "reflections (denoised)",
     "noisy (before denoiser, TAA)", "denoiser history", "denoiser noise estimate", "materials", "clear coats"};
 
-void help(const char* text) {
+void tip(const char* text) {
   ImGui::SameLine();
   ImGui::TextDisabled("(?)");
   if (ImGui::IsItemHovered()) {
@@ -92,27 +94,107 @@ void help(const char* text) {
   }
 }
 
-// the widgets
-void settings(TinyPathTracerPanel::State& st, TinyGLInstancingRenderer& renderer, float frame_ms) {
-  ImGui::SetNextWindowPos(ImVec2(ImGui::GetIO().DisplaySize.x - 400.f * st.font_scale - 10.f, 10.f),
-                          ImGuiCond_FirstUseEver);
-  ImGui::SetNextWindowSize(ImVec2(400.f * st.font_scale, 0.f), ImGuiCond_FirstUseEver);
+// the help page: "## title" lines head sections, "key\twhat" lines go in two columns
+void help_page(const std::string& text) {
+  // the keys' column: as wide as the widest key, up to 45 % of the page
+  float key_width = 0.f;
+  for (size_t at = 0; at < text.size();) {
+    size_t end = text.find('\n', at);
+    if (end == std::string::npos) end = text.size();
+    const size_t tab = text.find('\t', at);
+    if (tab < end) key_width = std::max(key_width, ImGui::CalcTextSize(text.c_str() + at, text.c_str() + tab).x);
+    at = end + 1;
+  }
+  key_width = std::min(key_width + ImGui::GetFontSize() * 1.5f, 0.45f * ImGui::GetContentRegionAvail().x);
+  bool columns = false;
+  size_t at = 0;
+  while (at <= text.size()) {
+    size_t end = text.find('\n', at);
+    if (end == std::string::npos) end = text.size();
+    const std::string line = text.substr(at, end - at);
+    at = end + 1;
+    const size_t tab = line.find('\t');
+    if (tab != std::string::npos) {
+      if (!columns) {
+        ImGui::Columns(2, nullptr, false);
+        ImGui::SetColumnWidth(0, key_width);
+        columns = true;
+      }
+      ImGui::TextColored(ImVec4(1.f, 0.85f, 0.4f, 1.f), "%s", line.substr(0, tab).c_str());
+      ImGui::NextColumn();
+      ImGui::TextWrapped("%s", line.substr(tab + 1).c_str());
+      ImGui::NextColumn();
+      continue;
+    }
+    if (columns) {
+      ImGui::Columns(1);
+      columns = false;
+    }
+    if (line.rfind("## ", 0) == 0) {
+      ImGui::Spacing();
+      ImGui::TextColored(ImVec4(0.55f, 0.8f, 1.f, 1.f), "%s", line.substr(3).c_str());
+      ImGui::Separator();
+    } else if (line.empty()) {
+      ImGui::Spacing();
+    } else {
+      ImGui::TextWrapped("%s", line.c_str());
+    }
+  }
+  if (columns) ImGui::Columns(1);
+}
+
+void choices_page(TinyPathTracerPanel::State& st) {
+  for (int k = 0; k < int(st.choices.size()); ++k) {
+    if (ImGui::Selectable(st.choices[k].c_str(), k == st.choice_current)) st.chosen = k;
+  }
+}
+
+void settings_page(TinyPathTracerPanel::State& st, TinyGLInstancingRenderer& renderer, float frame_ms);
+
+// the window and its pages
+void panel(TinyPathTracerPanel::State& st, TinyGLInstancingRenderer& renderer, float frame_ms) {
+  const ImVec2 display = ImGui::GetIO().DisplaySize;
+  const float width = 400.f * st.font_scale;
+  ImGui::SetNextWindowPos(ImVec2(display.x - width - 10.f, 10.f), ImGuiCond_FirstUseEver);
+  // as tall as its page, up to the window's height (then it scrolls)
+  ImGui::SetNextWindowSizeConstraints(ImVec2(width, 0.f), ImVec2(width, std::max(display.y - 20.f, 100.f)));
   ImGui::SetNextWindowBgAlpha(0.85f);
   char title[64];
   std::snprintf(title, sizeof(title), "Path tracer  (%c: hide)###tiny_path_tracer_panel",
                 st.toggle_key > 0 && st.toggle_key < 128 ? char(std::toupper(st.toggle_key)) : ' ');
-  if (!ImGui::Begin(title, &st.visible)) {
+  if (!ImGui::Begin(title, &st.visible, ImGuiWindowFlags_AlwaysAutoResize)) {
     ImGui::End();
+    return;
+  }
+  if (!st.status.empty()) ImGui::TextWrapped("%s", st.status.c_str());
+  if (ImGui::BeginTabBar("##pages")) {
+    if (ImGui::BeginTabItem("settings")) {
+      settings_page(st, renderer, frame_ms);
+      ImGui::EndTabItem();
+    }
+    if (!st.choices.empty() && ImGui::BeginTabItem(st.choices_title.empty() ? "choices" : st.choices_title.c_str())) {
+      choices_page(st);
+      ImGui::EndTabItem();
+    }
+    if (!st.help.empty() && ImGui::BeginTabItem("help")) {
+      help_page(st.help);
+      ImGui::EndTabItem();
+    }
+    ImGui::EndTabBar();
+  }
+  ImGui::End();
+}
+
+// the settings and statistics
+void settings_page(TinyPathTracerPanel::State& st, TinyGLInstancingRenderer& renderer, float frame_ms) {
+  if (!renderer.path_tracer_enabled()) {
+    ImGui::Text("%.1f FPS  (%.2f ms)", frame_ms > 0.f ? 1000.f / frame_ms : 0.f, frame_ms);
+    ImGui::TextWrapped("Rasterizing: the path tracer is off.");
+    const std::string& error = renderer.get_path_tracer().last_error();
+    if (!error.empty()) ImGui::TextWrapped("%s", error.c_str());
     return;
   }
   ImGui::PushItemWidth(-ImGui::GetFontSize() * 11.f);
-  if (!st.status.empty()) ImGui::TextUnformatted(st.status.c_str());
-  if (!renderer.path_tracer_enabled()) {
-    ImGui::TextWrapped("Rasterizing: the path tracer is off.");
-    ImGui::PopItemWidth();
-    ImGui::End();
-    return;
-  }
   TinyPathTracer& t = renderer.get_path_tracer();
   if (!t.last_error().empty()) ImGui::TextWrapped("error: %s", t.last_error().c_str());
 
@@ -122,7 +204,7 @@ void settings(TinyPathTracerPanel::State& st, TinyGLInstancingRenderer& renderer
   std::snprintf(overlay, sizeof(overlay), "%.1f ms", frame_ms);
   // (up to twice the recent frame time: a slow frame, loading a scene, does not flatten the rest)
   ImGui::PlotLines("##frame times", st.frame_ms, 240, st.frame_k, overlay, 0.f, std::max(2.f * frame_ms, 1.f),
-                   ImVec2(-1.f, 40.f * st.font_scale));
+                   ImVec2(ImGui::GetContentRegionAvail().x, 40.f * st.font_scale));
   ImGui::Text("traced %dx%d -> shown %dx%d", t.trace_width(), t.trace_height(), t.width(), t.height());
   if (t.gpu_count() > 1) {
     ImGui::Text("2 GPUs: rows %.0f%% / %.0f%%", 100.f * t.split(), 100.f * (1.f - t.split()));
@@ -146,17 +228,17 @@ void settings(TinyPathTracerPanel::State& st, TinyGLInstancingRenderer& renderer
     const char* tonemaps[] = {"clamp", "ACES"};
     ImGui::Combo("tonemap", &t.tonemap, tonemaps, 2);
     ImGui::Combo("view", &t.view, kViews, TINY_PT_VIEW_COUNT);
-    help("The image, or one of the buffers behind it: the G-buffer's, the denoiser's.");
+    tip("The image, or one of the buffers behind it: the G-buffer's, the denoiser's.");
   }
   if (ImGui::CollapsingHeader("averaging while still", ImGuiTreeNodeFlags_DefaultOpen)) {
     ImGui::Checkbox("average the frames", &t.converge);
-    help("Once the camera, the scene and these settings have not changed for a while, the image shown is the "
+    tip("Once the camera, the scene and these settings have not changed for a while, the image shown is the "
          "mean of the frames since: it settles and stops changing. Anything that moves starts it over.");
     ImGui::SliderFloat("after (s)", &t.converge_after, 0.f, 5.f, "%.2f");
   }
   if (ImGui::CollapsingHeader("resolution and GPUs", ImGuiTreeNodeFlags_DefaultOpen)) {
     ImGui::SliderFloat("scale", &t.scale, 0.25f, 1.f, "%.2f");
-    help("The fraction of the window's resolution traced; below 1, the frames are upscaled over time "
+    tip("The fraction of the window's resolution traced; below 1, the frames are upscaled over time "
          "(temporal upscaling).");
     bool two = t.second_device >= 0;
     if (ImGui::Checkbox("second GPU", &two)) {
@@ -167,23 +249,23 @@ void settings(TinyPathTracerPanel::State& st, TinyGLInstancingRenderer& renderer
         t.second_device = -1;
       }
     }
-    help("A second GPU traces the rows below the split, balanced by the GPUs' times.");
+    tip("A second GPU traces the rows below the split, balanced by the GPUs' times.");
   }
   if (ImGui::CollapsingHeader("denoiser")) {
     ImGui::Checkbox("denoise", &t.denoise);
     ImGui::SliderInt("a-trous passes", &t.denoise_passes, 1, 6);
-    help("Each pass filters twice as wide as the last: 4 span 31 pixels.");
+    tip("Each pass filters twice as wide as the last: 4 span 31 pixels.");
     ImGui::SliderFloat("history (frames)", &t.history_frames, 1.f, 100.f, "%.0f");
-    help("Frames of history of the diffuse light, at most: more is smoother and slower to follow changes.");
+    tip("Frames of history of the diffuse light, at most: more is smoother and slower to follow changes.");
     ImGui::SliderFloat("reflections (frames)", &t.spec_history_frames, 1.f, 100.f, "%.0f");
     ImGui::SliderFloat("firefly clamp", &t.firefly_clamp, 0.f, 50.f, "%.1f", ImGuiSliderFlags_Logarithmic);
-    help("Bounce light brighter than this (as a white surface's radiance) is scaled down to it. 0: no clamp.");
+    tip("Bounce light brighter than this (as a white surface's radiance) is scaled down to it. 0: no clamp.");
   }
   if (ImGui::CollapsingHeader("anti-aliasing")) {
     ImGui::SliderFloat("TAA blend", &t.taa_blend, 0.01f, 1.f, "%.3f", ImGuiSliderFlags_Logarithmic);
-    help("The share of a new frame in TAA's history: less is smoother, and ghosts more.");
+    tip("The share of a new frame in TAA's history: less is smoother, and ghosts more.");
     ImGui::SliderFloat("TAA clamp (sigma)", &t.taa_clamp, 0.25f, 8.f, "%.2f");
-    help("The history is kept within this many standard deviations of the new frame's neighbourhood: more is "
+    tip("The history is kept within this many standard deviations of the new frame's neighbourhood: more is "
          "smoother, and ghosts more.");
     ImGui::SliderFloat("upscale sharpness", &t.taau_sharpness, 0.5f, 20.f, "%.1f");
     ImGui::SliderFloat("upscale floor", &t.taau_floor, 0.f, 1.f, "%.2f");
@@ -210,9 +292,8 @@ void settings(TinyPathTracerPanel::State& st, TinyGLInstancingRenderer& renderer
     t.sun_scale = t.sky_scale = t.lamp_scale = 1.f;
     t.view = TINY_PT_VIEW_IMAGE;
   }
-  help("All but the exposure, the scale and the GPUs.");
+  tip("All but the exposure, the scale and the GPUs.");
   ImGui::PopItemWidth();
-  ImGui::End();
 }
 
 }  // namespace
@@ -346,6 +427,17 @@ void TinyPathTracerPanel::set_toggle_key(int key) { state_->toggle_key = key > 0
 float TinyPathTracerPanel::font_scale() const { return state_->font_scale; }
 void TinyPathTracerPanel::set_font_scale(float scale) { state_->font_scale = std::max(scale, 0.25f); }
 void TinyPathTracerPanel::set_status(const std::string& text) { state_->status = text; }
+void TinyPathTracerPanel::set_help(const std::string& text) { state_->help = text; }
+void TinyPathTracerPanel::set_choices(const std::string& title, const std::vector<std::string>& items, int current) {
+  state_->choices_title = title;
+  state_->choices = items;
+  state_->choice_current = current;
+}
+int TinyPathTracerPanel::take_choice() {
+  const int k = state_->chosen;
+  state_->chosen = -1;
+  return k;
+}
 
 bool TinyPathTracerPanel::want_capture_mouse() const {
   State& st = *state_;
@@ -398,7 +490,7 @@ void TinyPathTracerPanel::draw() {
   }
   ImGui_ImplOpenGL3_NewFrame();
   ImGui::NewFrame();
-  settings(st, *st.app->m_renderer, n ? sum / n : 0.f);
+  panel(st, *st.app->m_renderer, n ? sum / n : 0.f);
   ImGui::Render();
   ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
 }
