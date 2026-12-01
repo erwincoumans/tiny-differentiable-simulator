@@ -11,8 +11,8 @@ here). With the path tracer on, render_scene_tiled() traces them: one BVH for al
 instances their tile does not show. Only the tiles in view are traced.
 
 The tiles move as Metamorphysics' tiled viewers do (mechanical_clock --world-times, yam_tiles): the wheel zooms
-about the pointer (with inertia), a left-drag pans, a click glides into a tile, F (or Home) shows them all.
-The tile under the mouse flies: W / S / A / D / Q / E move it (Shift: faster), an Alt-drag turns it, a
+about the pointer (with inertia), a middle-drag pans, a click glides into a tile, F (or Home) shows them all.
+The tile under the mouse flies: W / S / A / D / Q / E move it (Shift: faster), a left-drag turns it, a
 right-drag pans it; R puts it back. T: path tracer or rasterizer; H: the settings panel; Esc: quit. The models
 are the demo's (pathtracer_demo.py), downloaded on first use.
 """
@@ -218,8 +218,9 @@ def main():
             print(f"{(time.perf_counter() - t0) / (args.headless - n0) * 1000:.2f} ms/frame, {n} tiles")
         return 0
 
-    # The tile under the mouse gets the keys, an Alt-drag (turn) and a right-drag (pan); a left-drag pans the
-    # tiles, a click glides into one, the wheel zooms them. A drag stays with what it started on.
+    # The tile under the mouse gets the keys, a left-drag (turn: from CLICK_PX on, so that a click turns
+    # nothing) and a right-drag (pan); a left click glides into it, a middle-drag pans the tiles, the wheel zooms
+    # them. A drag stays with what it started on.
     state = dict(mouse=(0.0, 0.0), gesture=None)
 
     def fraction(x, y):
@@ -257,21 +258,21 @@ def main():
         state["mouse"] = (x, y)
         if down:
             k = tile_under(x, y)
-            alt = window.is_modifier_key_pressed(p.TINY_KEY_ALT) or window.is_modifier_key_pressed(p.TINY_KEY_CONTROL)
-            camera = k is not None and (button == 2 or (button == 0 and alt))   # (the tile's camera, not the tiles)
-            state["gesture"] = dict(button=button, press=(x, y), moved=0.0, tile=k, camera=camera)
-            if camera:
-                cams[k].button(0 if button == 0 else 2, True, x, y)
-            nav.dragging = not camera
+            camera = k is not None and button in (0, 2)     # left: turn, right: pan (the tile's camera); middle: tiles
+            state["gesture"] = dict(button=button, press=(x, y), moved=0.0, tile=k, camera=camera, started=False)
+            if camera and button == 2:
+                cams[k].button(2, True, x, y)
+                state["gesture"]["started"] = True
+            nav.dragging = button == 1
             nav.vz = 0.0
             nav.target = None
             return
         g = state["gesture"]
         if not g or g["button"] != button:
             return
-        if g["camera"]:
-            cams[g["tile"]].button(0 if button == 0 else 2, False, x, y)
-        elif button == 0 and g["moved"] < CLICK_PX:
+        if g["started"]:
+            cams[g["tile"]].button(g["button"], False, x, y)
+        elif button == 0 and g["moved"] < CLICK_PX:     # a click: glide into the tile
             k = tile_under(x, y)
             if k is not None:
                 nav.focus(k)
@@ -286,8 +287,12 @@ def main():
             return
         g["moved"] = max(g["moved"], math.hypot(x - g["press"][0], y - g["press"][1]))
         if g["camera"]:
-            cams[g["tile"]].mouse_move(x, y)
-        elif g["moved"] >= CLICK_PX:
+            if not g["started"] and g["moved"] >= CLICK_PX:     # a drag after all: the tile's camera turns from here
+                cams[g["tile"]].button(0, True, x, y)
+                g["started"] = True
+            if g["started"]:
+                cams[g["tile"]].mouse_move(x, y)
+        elif g["button"] == 1:
             nav.pan(x - last[0], y - last[1])
 
     def on_wheel(dx, dy):
@@ -300,10 +305,10 @@ def main():
     window.set_wheel_callback(on_wheel)
     panel = p.TinyPathTracerPanel(app) if hasattr(p, "TinyPathTracerPanel") else None
     if panel:
-        panel.set_help("## The tiles\nwheel\tzoom about the pointer\nleft-drag\tpan\nclick\tglide into a tile\n"
+        panel.set_help("## The tiles\nwheel\tzoom about the pointer\nmiddle-drag\tpan\nclick\tglide into a tile\n"
                        "F, Home\tall of them\n\n"
                        "## The tile under the mouse\nW / S\tforward, back\nA / D\tleft, right\nQ / E\tdown, up\n"
-                       "Shift\tfaster\nAlt-drag\tturn\nright-drag\tpan\nR\tits camera back\n\n"
+                       "Shift\tfaster\nleft-drag\tturn\nright-drag\tpan\nR\tits camera back\n\n"
                        "## All\nT\tpath tracer or rasterizer\nH\tthis panel\nEsc\tquit\n\n"
                        f"{n} tiles, each its own camera; the ones in view are path traced in one pass "
                        "(render_scene_tiled).")
@@ -336,7 +341,7 @@ def main():
             if now - fps_t >= 1.0:
                 mode = "path traced" if app.renderer.path_tracing else "rasterized"
                 window.set_window_title(f"{title}  |  {fps_frames / (now - fps_t):.0f} FPS  |  {n} tiles, {mode}"
-                                        "  |  wheel: zoom, drag: pan, click: into a tile  |  H: settings, help")
+                                        "  |  wheel: zoom, middle-drag: pan, click: into a tile  |  H: settings, help")
                 fps_t, fps_frames = now, 0
     finally:
         if panel:
