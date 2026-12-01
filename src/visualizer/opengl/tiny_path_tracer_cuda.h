@@ -861,9 +861,121 @@ __device__ V3 diffuse_hit(const PtScene& s, const PtLights& L, const PtFrame& f,
   return mul(sf.albedo, direct_light(s, L, sf.p + ng * offset_eps(s, sf.p), n, rng));
 }
 
+// Glass at a hit: the reflected and the refracted direction, the Fresnel
+// reflectance (Schlick's; 1 at total internal reflection) and the side of the
+// surface each next ray leaves from. raw_n points out.
+struct GlassSplit { V3 refl, refr, refl_nudge, refr_nudge; float F; };
+__device__ GlassSplit glass_split(V3 rd, V3 raw_n, float ior) {
+  GlassSplit g;
+  const bool front = dot(rd, raw_n) < 0.f;
+  const V3 hn = front ? raw_n : -raw_n;
+  const float eta = front ? 1.f / ior : ior;
+  const float cos_t = fminf(dot(-rd, hn), 1.f);
+  const float sin_t = sqrtf(fmaxf(0.f, 1.f - cos_t * cos_t));
+  float r0 = (1.f - eta) / (1.f + eta);
+  r0 = r0 * r0;
+  g.F = r0 + (1.f - r0) * powf(1.f - cos_t, 5.f);
+  g.refl = rd - hn * (2.f * dot(rd, hn));
+  g.refl_nudge = hn;
+  g.refr = g.refl;
+  g.refr_nudge = hn;
+  if (eta * sin_t > 1.f) {
+    g.F = 1.f;
+  } else {
+    const V3 rp = (rd + hn * cos_t) * eta;
+    const V3 ra = hn * (-sqrtf(fmaxf(0.f, 1.f - dot(rp, rp))));
+    g.refr = normalize(rp + ra);
+    g.refr_nudge = -hn;
+  }
+  return g;
+}
+
+// A Lambertian hit seen in a mirror or through glass: the cache averaged over
+// 4 jittered lookups (one would show in a sharp reflection as noise), or
+// direct light where the cache has nothing yet.
+__device__ V3 diffuse_hit_smooth(const PtScene& s, const PtLights& L, const PtFrame& f, const PtBuffers& b,
+                                 const Surf& sf, V3 ng, V3 n, unsigned& rng) {
+  const V3 eye = ld3(f.cam.eye);
+  V3 sum = v3(0.f);
+  int found = 0;
+  for (int k = 0; k < 4; ++k) {
+    V3 cached;
+    if (sharc_query_jittered(sf.p, n, eye, rng, b, cached)) {
+      sum = sum + cached;
+      ++found;
+    }
+  }
+  if (found > 0) return mul(sf.albedo, sum / (float)found);
+  return mul(sf.albedo, direct_light(s, L, sf.p + ng * offset_eps(s, sf.p), n, rng));
+}
+
+// The radiance along a path through metal and glass from ro along rd, times
+// tp: up to 8 bounces, to the sky, a lamp or a diffuse surface. At its first
+// `splits` glass interfaces a path splits in two, the reflection and the
+// refraction, each weighted by its Fresnel share, instead of taking one of
+// them at random (which is what made glass noisy); later interfaces choose.
+#define PT_SPLITS 4
+__device__ V3 specular_radiance(const PtScene& s, const PtLights& L, const PtFrame& f, const PtBuffers& b, V3 ro0,
+                                V3 rd0, V3 tp0, unsigned& rng, int splits) {
+  V3 st_o[PT_SPLITS], st_d[PT_SPLITS], st_t[PT_SPLITS];
+  int st_b[PT_SPLITS];
+  st_o[0] = ro0; st_d[0] = rd0; st_t[0] = tp0; st_b[0] = 0;
+  int sp = 1;
+  V3 sum = v3(0.f);
+  while (sp > 0) {
+    --sp;
+    V3 ro = st_o[sp], rd = st_d[sp], tp = st_t[sp];
+    for (int bounce = st_b[sp]; bounce < 8; ++bounce) {
+      if (maxc(tp) < 1e-4f) break;
+      const Hit h = trace_closest(s, ro, rd);
+      if (h.inst < 0) { sum = sum + mul(tp, sky_with_sun(L, rd)); break; }
+      const Surf sf = surface(s, ro, rd, h);
+      if (sf.mat == MAT_EMISSIVE) { sum = sum + mul(tp, sf.emission); break; }
+      V3 ng, n;
+      face_forward(sf, rd, ng, n);
+      if (sf.mat == MAT_LAMBERTIAN) {
+        sum = sum + mul(tp, diffuse_hit_smooth(s, L, f, b, sf, ng, n, rng));
+        break;
+      }
+      if (sf.mat == MAT_DIELECTRIC) {
+        const GlassSplit g = glass_split(rd, sf.ns, sf.param);
+        const float eps = offset_eps(s, sf.p);
+        if (splits > 0 && g.F < 1.f && sp < PT_SPLITS) {
+          --splits;
+          st_o[sp] = sf.p + g.refr_nudge * eps;
+          st_d[sp] = g.refr;
+          st_t[sp] = tp * (1.f - g.F);
+          st_b[sp] = bounce + 1;
+          ++sp;
+          tp = tp * g.F;
+          rd = g.refl;
+          ro = sf.p + g.refl_nudge * eps;
+        } else if (g.F >= 1.f || randf(rng) < g.F) {
+          rd = g.refl;
+          ro = sf.p + g.refl_nudge * eps;
+        } else {
+          rd = g.refr;
+          ro = sf.p + g.refr_nudge * eps;
+        }
+      } else {
+        const V3 refl = rd - n * (2.f * dot(rd, n));
+        const V3 od = normalize(refl + random_unit_vec(rng) * sf.param);
+        if (dot(od, ng) <= 0.f) break;
+        tp = mul(tp, sf.albedo);
+        ro = sf.p + ng * offset_eps(s, sf.p);
+        rd = od;
+      }
+    }
+  }
+  return sum;
+}
+
+// samples a frame for glass pixels (metal takes one)
+#define PT_GLASS_SPP 2
+
 // Lambertian pixels: what a white surface there reflects (direct light, then
 // one diffuse bounce into the cache or the sky), the albedo applied in the
-// composite. Metal, glass and lamps: their radiance, through up to 8 bounces.
+// composite. Metal, glass and lamps: their radiance (specular_radiance()).
 extern "C" __global__ void pt_shade(PtScene s, PtLights L, PtFrame f, PtBuffers b) {
   int px, py;
   const int i = pixel_index(f, px, py);
@@ -925,47 +1037,29 @@ extern "C" __global__ void pt_shade(PtScene s, PtLights L, PtFrame f, PtBuffers 
     return;
   }
 
-  // metal and glass: follow the specular path, up to 8 bounces
+  // metal and glass: glass in PT_GLASS_SPP samples, split into its reflection and refraction
   const V3 eye = ld3(f.cam.eye);
-  V3 rd = normalize(pos - eye), ro = pos;
-  V3 tp = v3(1.f), spec = v3(0.f);
-  if (mtype == MAT_DIELECTRIC) {
-    V3 nudge;
-    rd = refract_or_reflect(rng, rd, n0, sh0.param, nudge);
-    ro = pos + nudge * offset_eps(s, pos);
-  } else {
-    const V3 refl = rd - n0 * (2.f * dot(rd, n0));
-    const V3 od = normalize(refl + random_unit_vec(rng) * sh0.param);
-    if (dot(od, n0) <= 0.f) { st4(b.curr_diff, i, v3(0.f)); st4(b.curr_spec, i, v3(0.f)); return; }
-    tp = ld4(b.g_albedo, i);
-    ro = pos + n0 * offset_eps(s, pos);
-    rd = od;
-  }
-  for (int bounce = 0; bounce < 8; ++bounce) {
-    const Hit h = trace_closest(s, ro, rd);
-    if (h.inst < 0) { spec = spec + mul(tp, sky_with_sun(L, rd)); break; }
-    const Surf sf = surface(s, ro, rd, h);
-    if (sf.mat == MAT_EMISSIVE) { spec = spec + mul(tp, sf.emission); break; }
-    V3 ng, n;
-    face_forward(sf, rd, ng, n);
-    if (sf.mat == MAT_LAMBERTIAN) {
-      spec = spec + mul(tp, diffuse_hit(s, L, f, b, sf, ng, n, rng));
-      break;
-    } else if (sf.mat == MAT_DIELECTRIC) {
-      V3 nudge;
-      rd = refract_or_reflect(rng, rd, sf.ns, sf.param, nudge);
-      ro = sf.p + nudge * offset_eps(s, sf.p);
+  const V3 rd0 = normalize(pos - eye);
+  const float eps0 = offset_eps(s, pos);
+  V3 spec = v3(0.f);
+  const int spp = mtype == MAT_DIELECTRIC ? PT_GLASS_SPP : 1;
+  for (int k = 0; k < spp; ++k) {
+    if (mtype == MAT_DIELECTRIC) {
+      const GlassSplit g = glass_split(rd0, n0, sh0.param);
+      spec = spec + specular_radiance(s, L, f, b, pos + g.refl_nudge * eps0, g.refl, v3(g.F), rng, 0);
+      if (g.F < 1.f) {
+        spec = spec + specular_radiance(s, L, f, b, pos + g.refr_nudge * eps0, g.refr, v3(1.f - g.F), rng, 1);
+      }
     } else {
-      const V3 refl = rd - n * (2.f * dot(rd, n));
-      const V3 od = normalize(refl + random_unit_vec(rng) * sf.param);
-      if (dot(od, ng) <= 0.f) break;
-      tp = mul(tp, sf.albedo);
-      ro = sf.p + ng * offset_eps(s, sf.p);
-      rd = od;
+      const V3 refl = rd0 - n0 * (2.f * dot(rd0, n0));
+      const V3 od = normalize(refl + random_unit_vec(rng) * sh0.param);
+      if (dot(od, n0) > 0.f) {
+        spec = spec + specular_radiance(s, L, f, b, pos + n0 * eps0, od, ld4(b.g_albedo, i), rng, 1);
+      }
     }
   }
   st4(b.curr_diff, i, v3(0.f));
-  st4(b.curr_spec, i, spec);
+  st4(b.curr_spec, i, spec / (float)spp);
 }
 
 extern "C" __global__ void pt_temporal(PtScene s, PtFrame f, PtBuffers b) {
