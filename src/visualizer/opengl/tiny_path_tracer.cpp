@@ -200,6 +200,10 @@ struct TinyPathTracer::Impl {
   DeviceBuffer shapes_buf, inst_shape, tri_vertices;
   DeviceBuffer blas_child, blas_box, blas_prim, blas_parent, blas_flags, blas_leaves;
   DeviceBuffer texels, textures, srgb_lut;
+  // the emissive triangles: (slot, triangle) pairs, their world-space data, the running power
+  DeviceBuffer tri_light_ids, tri_lights, tri_light_cdf;
+  int tri_light_count{0};
+  std::vector<int> slot_shape_host;
 
   // the instances' BVH, the sort
   DeviceBuffer tlas_child, tlas_box, tlas_prim, tlas_parent, tlas_flags;
@@ -251,7 +255,7 @@ struct TinyPathTracer::Impl {
     const char* names[] = {"pt_gbuffer",         "pt_sharc_update",   "pt_sharc_resolve", "pt_restir_initial",
                            "pt_restir_reuse",    "pt_shade",          "pt_temporal",      "pt_atrous",
                            "pt_composite",       "pt_atrous_spec",    "pt_triangle_boxes", "pt_blas_leaf_boxes",
-                           "pt_instance_boxes",
+                           "pt_instance_boxes", "pt_tri_lights",      "pt_tri_light_cdf",
                            "pt_bounds_init",     "pt_centroid_bounds", "pt_morton",       "pt_rs_histogram",
                            "pt_rs_scan",         "pt_rs_scatter",     "pt_karras",        "pt_leaves",
                            "pt_refit"};
@@ -476,6 +480,7 @@ struct TinyPathTracer::Impl {
           for (int a = 0; a < 3; ++a) shapes[i].emission[a] = sc.shapes[i].emission[a];
         }
         upload(shapes_buf, shapes.data(), shapes.size() * sizeof(PtShape));
+        rebuild_tri_lights();
       }
       return false;
     }
@@ -550,6 +555,7 @@ struct TinyPathTracer::Impl {
       }
     }
     upload(inst_shape, slot_shape.data(), slot_shape.size() * 4);
+    slot_shape_host = slot_shape;
 
     // the textures the shapes use, read back from OpenGL as RGBA8, rows from
     // v = 0 up as OpenGL has them
@@ -586,8 +592,25 @@ struct TinyPathTracer::Impl {
     upload(shapes_buf, shapes.data(), shapes.size() * sizeof(PtShape));
 
     have_prev_instances = false;
+    rebuild_tri_lights();
     reset();
     return true;
+  }
+
+  // the triangles of the instances of emissive meshes, to sample as lights
+  void rebuild_tri_lights() {
+    std::vector<int> ids;
+    for (int slot = 0; slot < num_instances && slot < int(slot_shape_host.size()); ++slot) {
+      const int shape = slot_shape_host[slot];
+      if (shape < 0 || shape >= int(shapes.size())) continue;
+      const PtShape& sh = shapes[shape];
+      if (sh.material != TINY_MATERIAL_EMISSIVE || sh.kind != 0) continue;
+      for (int k = 0; k < sh.num_tris; ++k) ids.insert(ids.end(), {slot, sh.tri_offset + k});
+    }
+    tri_light_count = int(ids.size() / 2);
+    upload(tri_light_ids, ids.data(), ids.size() * 4);
+    tri_lights.reserve(*driver, size_t(std::max(tri_light_count, 1)) * 64);
+    tri_light_cdf.reserve(*driver, size_t(std::max(tri_light_count, 1)) * 4);
   }
 
   // -- lights -----------------------------------------------------------------------------------------------
@@ -1083,6 +1106,17 @@ struct TinyPathTracer::Impl {
         }
       }
       if (num_instances > 0) build_tlas(scene);
+      scene.tri_light_count = tri_light_count;
+      scene.tri_lights = tri_lights.as<float>();
+      scene.tri_light_cdf = tri_light_cdf.as<float>();
+      if (tri_light_count > 0) {
+        const int* ids = tri_light_ids.as<int>();
+        float* lights = tri_lights.as<float>();
+        float* cdf = tri_light_cdf.as<float>();
+        int count = tri_light_count;
+        launch("pt_tri_lights", count, {&scene, &ids, &count, &lights});
+        launch_blocks("pt_tri_light_cdf", 1, 1, {&lights, &count, &cdf});
+      }
       scene.tlas_child = tlas_child.as<int>();
       scene.tlas_box = tlas_box.as<float>();
       scene.tlas_prim = tlas_prim.as<int>();

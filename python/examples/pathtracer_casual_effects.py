@@ -104,7 +104,16 @@ MODELS = {
         lamp=((3.43, 5.54, 3.32), (-1.30, 0.0, 0.0), (0.0, 0.0, -1.05), (15.0, 15.0, 15.0)),
         sky=None, tonemap="clamp", exposure=1.0),
 }
-DATA = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "data"))
+def data_dir():
+    """This repository's data folder, or the copy pip installs with pytinydiffsim (pytinydiffsim_data)."""
+    repo = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "data"))
+    if os.path.isdir(os.path.join(repo, "cornell")):
+        return repo
+    try:
+        import pytinydiffsim_data
+        return list(pytinydiffsim_data.__path__)[0]
+    except ImportError:
+        return repo
 
 
 # -- downloads ------------------------------------------------------------------------------------------------
@@ -169,7 +178,7 @@ def fetch(name):
     """The model's directory, downloaded and unpacked unless it already is."""
     model = MODELS[name]
     if "local" in model:
-        return os.path.join(DATA, model["local"])
+        return os.path.join(data_dir(), model["local"])
     dest = os.path.join(cache_dir(), name)
     if downloaded(name):
         return dest

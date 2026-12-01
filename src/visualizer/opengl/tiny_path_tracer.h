@@ -23,9 +23,9 @@
 //   (param: fuzz), glass (param: index of refraction; 1: a thin pane, which
 //   casts no shadow) or emissive (radiance).
 //   tiny_load_obj_shapes() (tiny_obj_shapes.h) sets them from .mtl files.
-//   Emissive surfaces are seen, and light the scene through the paths that
-//   hit them; for a quad light, set_lamp() over it samples it directly (much
-//   less noise), and then emissive surfaces are taken to be that lamp.
+//   Emissive meshes are lights: their triangles are sampled directly (by
+//   power, with shadow rays), unless there is a lamp (set_lamp()), which
+//   emissive surfaces are then taken to be.
 //
 // Lights: a sky (a gradient about the up axis), a sun (a cone, for soft
 // shadows) and a quad lamp. By default, a sun and a sky about the camera's up

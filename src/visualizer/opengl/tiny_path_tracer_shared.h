@@ -55,10 +55,14 @@ struct PtScene {
   const unsigned int* texels;
   const PtTexture* textures;
   const float* srgb_lut;
+  const float* tri_lights;
+  const float* tri_light_cdf;
   int num_instances;
   int tlas_leaves;
   float eps_abs;
   float eps_rel;
+  int tri_light_count;
+  int pad;
 };
 
 struct PtLights {

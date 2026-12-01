@@ -521,8 +521,50 @@ __device__ V3 eval_lamp_unoccluded(const PtLights& L, V3 pos, V3 normal, float l
   return ld3(L.lamp_emit) * geom;
 }
 
-// one shadowed sample of the lamp and one of the sun, from pos (already off
-// the surface): what a white Lambertian surface there reflects
+// The scene's emissive triangles, sampled as lights when there is no lamp
+// (with one, emitters are taken to be it): 16 floats each, the corner, two
+// edges, the radiance, the area and the power (luminance times area; 0 for a
+// hidden instance's), and tri_light_cdf, the running sum of the powers.
+__device__ __forceinline__ bool tri_lights_sampled(const PtScene& s, const PtLights& L) {
+  return s.tri_light_count > 0 && L.lamp_on == 0;
+}
+
+// A point on the emissive triangles, a triangle by its power then uniformly
+// over it (u0, u1, u2 in [0, 1)): what a white surface at pos (normal n)
+// reflects of the emitters, were all of them like this point (unoccluded,
+// divided by the sample's pdf), the direction and the distance to it.
+__device__ bool sample_tri_light(const PtScene& s, const PtLights& L, float u0, float u1, float u2, V3 pos, V3 n,
+                                 V3& l_dir, float& dist, V3& contrib) {
+  const int count = s.tri_light_count;
+  if (count <= 0 || L.lamp_on != 0) return false;
+  const float total = s.tri_light_cdf[count - 1];
+  if (!(total > 0.f)) return false;
+  const float x = u0 * total;
+  int lo = 0, hi = count - 1;
+  while (lo < hi) {
+    const int mid = (lo + hi) >> 1;
+    if (s.tri_light_cdf[mid] > x) hi = mid; else lo = mid + 1;
+  }
+  const float* t = s.tri_lights + 16 * lo;
+  if (!(t[13] > 0.f)) return false;
+  const float su = sqrtf(u1);
+  const V3 e1 = ld3(t + 3), e2 = ld3(t + 6);
+  const V3 p = ld3(t) + e1 * (su * (1.f - u2)) + e2 * (su * u2);
+  const V3 to = p - pos;
+  const float d2 = dot(to, to);
+  dist = sqrtf(d2);
+  l_dir = to / fmaxf(dist, 1e-12f);
+  const float cos_s = dot(n, l_dir), cos_l = fabsf(dot(normalize(cross(e1, e2)), l_dir));
+  if (cos_s <= 0.f || cos_l <= 0.f) return false;
+  const V3 emit = ld3(t + 9);
+  // the pdf over area: power / total / area = luminance(emit) / total
+  contrib = emit * (cos_s * cos_l * total / (PT_PI * fmaxf(d2, 1e-12f) * fmaxf(luminance(emit), 1e-12f)));
+  return true;
+}
+
+// one shadowed sample of the lamp (or of the emissive triangles) and one of
+// the sun, from pos (already off the surface): what a white Lambertian
+// surface there reflects
 __device__ V3 direct_light(const PtScene& s, const PtLights& L, V3 pos, V3 n, unsigned& rng) {
   V3 out = v3(0.f);
   if (L.lamp_on != 0) {
@@ -531,6 +573,14 @@ __device__ V3 direct_light(const PtScene& s, const PtLights& L, V3 pos, V3 n, un
     float l_dist;
     const V3 irr = eval_lamp_unoccluded(L, pos, n, lu, lv, l_dir, l_dist);
     if (luminance(irr) > 0.f && !trace_shadow(s, pos, l_dir, l_dist)) out = out + irr;
+  }
+  if (tri_lights_sampled(s, L)) {
+    const float u0 = randf(rng), u1 = randf(rng), u2 = randf(rng);
+    V3 l_dir, c;
+    float d;
+    if (sample_tri_light(s, L, u0, u1, u2, pos, n, l_dir, d, c) && !trace_shadow(s, pos, l_dir, d * 0.999f)) {
+      out = out + c;
+    }
   }
   if (L.sun_on != 0) {
     const V3 d = sample_cone(rng, ld3(L.sun_dir), L.sun_cos);
@@ -557,14 +607,22 @@ __device__ bool reproject(const PtScene& s, const PtFrame& f, const PtBuffers& b
   const float uf = dot(rel, ld3(f.prev.u)) * (f.prev.d / z) + f.width * 0.5f;
   const float vf = f.height * 0.5f - dot(rel, ld3(f.prev.v)) * (f.prev.d / z);
   if (!(uf >= 0.f && vf >= 0.f && uf < (float)f.width && vf < (float)f.height)) return false;
-  rx = (int)floorf(uf);
-  ry = (int)floorf(vf);
-  if (rx < 0 || rx >= f.width || ry < 0 || ry >= f.height) return false;
-  const int j = ry * f.width + rx;
-  if (b.prev_g_inst[j] != inst) return false;
-  if (dot(n_prev, ld4(b.prev_g_norm, j)) < 0.90f) return false;
-  if (length(p_prev - ld4(b.prev_g_pos, j)) > 0.025f * z) return false;
-  return true;
+  const int cx = (int)floorf(uf), cy = (int)floorf(vf);
+  // that pixel, or else one of its four neighbours: with the frames' jitter,
+  // a thin leaf or an edge is often a pixel off
+  const int dx[5] = {0, 1, -1, 0, 0}, dy[5] = {0, 0, 0, 1, -1};
+  for (int k = 0; k < 5; ++k) {
+    const int x = cx + dx[k], y = cy + dy[k];
+    if (x < 0 || x >= f.width || y < 0 || y >= f.height) continue;
+    const int j = y * f.width + x;
+    if (b.prev_g_inst[j] != inst) continue;
+    if (dot(n_prev, ld4(b.prev_g_norm, j)) < 0.90f) continue;
+    if (length(p_prev - ld4(b.prev_g_pos, j)) > 0.025f * z) continue;
+    rx = x;
+    ry = y;
+    return true;
+  }
+  return false;
 }
 
 // SHARC: a cell's size is a power of two near SHARC_CELL_PER_DISTANCE of its
@@ -745,7 +803,7 @@ extern "C" __global__ void pt_sharc_update(PtScene s, PtLights L, PtFrame f, PtB
     if (sf.mat == MAT_EMISSIVE) {
       // with a lamp, an emitter is the lamp, whose light the vertex had as direct light; without one,
       // emissive surfaces light the scene through the bounces that find them
-      if (nv > 0 && L.lamp_on == 0) tail = sf.emission;
+      if (nv > 0 && L.lamp_on == 0 && !(tri_lights_sampled(s, L) && h.prim >= 0)) tail = sf.emission;
       break;
     }
     V3 ng, n;
@@ -1022,6 +1080,13 @@ extern "C" __global__ void pt_shade(PtScene s, PtLights L, PtFrame f, PtBuffers 
 
   if (mtype == MAT_LAMBERTIAN) {
     const V3 pos_off = pos + n0 * offset_eps(s, pos);
+    // A pixel without history (just uncovered, a leaf in the jitter) takes 4
+    // samples of the bounce and of the emitters, the others 1: the samples go
+    // where nothing averages them yet (as Voxagon's blog spends half-resolution
+    // diffuse's savings on more samples).
+    int rx, ry;
+    const bool history = f.frame_idx > 0 && reproject(s, f, b, inst0, pos, n0, rx, ry);
+    const int spp = history ? 1 : 4;
     V3 direct = v3(0.f);
     const PtReservoir r = b.res_final[i];
     if (L.lamp_on != 0 && r.W > 0.f) {
@@ -1037,41 +1102,60 @@ extern "C" __global__ void pt_shade(PtScene s, PtLights L, PtFrame f, PtBuffers 
       const float c = dot(n0, d);
       if (c > 0.f && !trace_shadow(s, pos_off, d, 1e30f)) direct = direct + ld3(L.sun_radiance) * c;
     }
-    pixel_noise(px, py, f.frame_idx, 1, a, c2);
-    V3 ro = pos_off, rd = cosine_hemisphere(a, c2, n0);
-    V3 gi = v3(0.f), tp = v3(1.f);
-    for (int bounce = 0; bounce < 5; ++bounce) {
-      const Hit h = trace_closest(s, ro, rd);
-      if (h.inst < 0) { gi = gi + mul(tp, sky_radiance(L, rd)); break; }
-      const Surf sf = surface(s, ro, rd, h);
-      if (sf.mat == MAT_EMISSIVE) {
-        // seen through metal or glass it was no direct light; without a lamp, nothing samples emitters
-        if (bounce > 0 || L.lamp_on == 0) gi = gi + mul(tp, sf.emission);
-        break;
-      }
-      V3 ng, n;
-      face_forward(sf, rd, ng, n);
-      if (sf.mat == MAT_LAMBERTIAN) {
-        gi = gi + mul(tp, diffuse_hit(s, L, f, b, sf, ng, n, rng));
-        break;
-      } else if (sf.mat == MAT_DIELECTRIC) {
-        V3 nudge;
-        rd = refract_or_reflect(rng, rd, sf.ns, sf.param, nudge);
-        ro = sf.p + nudge * offset_eps(s, sf.p);
-      } else {
-        const V3 refl = rd - n * (2.f * dot(rd, n));
-        const V3 od = normalize(refl + random_unit_vec(rng) * sf.param);
-        if (dot(od, ng) <= 0.f) break;
-        tp = mul(tp, sf.albedo);
-        ro = sf.p + ng * offset_eps(s, sf.p);
-        rd = od;
+    const bool emitters = tri_lights_sampled(s, L);
+    if (emitters) {
+      for (int k = 0; k < spp; ++k) {
+        float u0, u1, u2, unused;
+        pixel_noise(px, py, f.frame_idx, 20 + 2 * k, u0, u1);
+        pixel_noise(px, py, f.frame_idx, 21 + 2 * k, u2, unused);
+        V3 l_dir, c;
+        float d;
+        if (sample_tri_light(s, L, u0, u1, u2, pos_off, n0, l_dir, d, c) &&
+            !trace_shadow(s, pos_off, l_dir, d * 0.999f)) {
+          direct = direct + c / (float)spp;
+        }
       }
     }
-    // fireflies: a bounce that found something far brighter than the scene's
-    // lighting (a lamp through glass, the sun off a corner) is clamped
-    const float lg = luminance(gi);
-    if (f.clamp_indirect > 0.f && lg > f.clamp_indirect) gi = gi * (f.clamp_indirect / lg);
-    st4(b.curr_diff, i, direct + gi);
+    V3 gi_sum = v3(0.f);
+    for (int k = 0; k < spp; ++k) {
+      pixel_noise(px, py, f.frame_idx, 1 + 2 * k, a, c2);
+      V3 ro = pos_off, rd = cosine_hemisphere(a, c2, n0);
+      V3 gi = v3(0.f), tp = v3(1.f);
+      for (int bounce = 0; bounce < 5; ++bounce) {
+        const Hit h = trace_closest(s, ro, rd);
+        if (h.inst < 0) { gi = gi + mul(tp, sky_radiance(L, rd)); break; }
+        const Surf sf = surface(s, ro, rd, h);
+        if (sf.mat == MAT_EMISSIVE) {
+          // seen through metal or glass it was no direct light; otherwise it is,
+          // if the lamp or the emitters' sampling covered it
+          if (bounce > 0 || (L.lamp_on == 0 && !(emitters && h.prim >= 0))) gi = gi + mul(tp, sf.emission);
+          break;
+        }
+        V3 ng, n;
+        face_forward(sf, rd, ng, n);
+        if (sf.mat == MAT_LAMBERTIAN) {
+          gi = gi + mul(tp, diffuse_hit(s, L, f, b, sf, ng, n, rng));
+          break;
+        } else if (sf.mat == MAT_DIELECTRIC) {
+          V3 nudge;
+          rd = refract_or_reflect(rng, rd, sf.ns, sf.param, nudge);
+          ro = sf.p + nudge * offset_eps(s, sf.p);
+        } else {
+          const V3 refl = rd - n * (2.f * dot(rd, n));
+          const V3 od = normalize(refl + random_unit_vec(rng) * sf.param);
+          if (dot(od, ng) <= 0.f) break;
+          tp = mul(tp, sf.albedo);
+          ro = sf.p + ng * offset_eps(s, sf.p);
+          rd = od;
+        }
+      }
+      // fireflies: a bounce that found something far brighter than the scene's
+      // lighting (a lamp through glass, the sun off a corner) is clamped
+      const float lg = luminance(gi);
+      if (f.clamp_indirect > 0.f && lg > f.clamp_indirect) gi = gi * (f.clamp_indirect / lg);
+      gi_sum = gi_sum + gi;
+    }
+    st4(b.curr_diff, i, direct + gi_sum / (float)spp);
     st4(b.curr_spec, i, v3(0.f));
     return;
   }
@@ -1153,6 +1237,9 @@ extern "C" __global__ void pt_atrous(PtFrame f, PtBuffers b, int step, const flo
   const V3 c_p = ld4(in_diff, i), n_p = ld4(b.g_norm, i);
   const float v_p = in_var[i], l_p = luminance(c_p), d_p = b.g_depth[i];
   const int s_p = b.g_inst[i];
+  // little history (just uncovered, a leaf): blur across instances and normals too
+  const bool young = b.hist_len[i] < 4.f;
+  const float n_pow = young ? 8.f : 64.f;
   const float sigma_l = 4.f * sqrtf(fmaxf(v_p, 1e-5f)) + 0.05f;
   const float sigma_z = 0.04f * fmaxf(d_p, 1e-6f);
   V3 sum_c = v3(0.f);
@@ -1166,9 +1253,9 @@ extern "C" __global__ void pt_atrous(PtFrame f, PtBuffers b, int step, const flo
       const int qx = px + dx * step;
       if (qx < 0 || qx >= f.width) continue;
       const int q = qy * f.width + qx;
-      if (b.g_mat[q] != MAT_LAMBERTIAN || b.g_inst[q] != s_p) continue;
+      if (b.g_mat[q] != MAT_LAMBERTIAN || (!young && b.g_inst[q] != s_p)) continue;
       const V3 c_q = ld4(in_diff, q);
-      const float w_n = powf(fmaxf(0.f, dot(n_p, ld4(b.g_norm, q))), 64.f);
+      const float w_n = powf(fmaxf(0.f, dot(n_p, ld4(b.g_norm, q))), n_pow);
       const float w_z = expf(-fabsf(d_p - b.g_depth[q]) / sigma_z);
       const float w_l = expf(-fabsf(l_p - luminance(c_q)) / sigma_l);
       const float w = wx * wy * w_n * w_z * w_l;
@@ -1322,6 +1409,39 @@ extern "C" __global__ void pt_instance_boxes(PtScene s, float* boxes) {
   const V3 wc = qrot(x.q, c) + x.p;
   o[0] = wc.x - we.x; o[1] = wc.y - we.y; o[2] = wc.z - we.z;
   o[3] = wc.x + we.x; o[4] = wc.y + we.y; o[5] = wc.z + we.z;
+}
+
+// the emissive triangles (instance slot, triangle) in world space, see
+// sample_tri_light()
+extern "C" __global__ void pt_tri_lights(PtScene s, const int* ids, int count, float* out) {
+  const int k = blockIdx.x * blockDim.x + threadIdx.x;
+  if (k >= count) return;
+  const int slot = ids[2 * k], tri = ids[2 * k + 1];
+  const Xf x = load_xf(s.inst_pos, s.inst_orn, s.inst_scale, slot);
+  V3 a, b, c;
+  tri_points(s, tri, a, b, c);
+  a = xf_from_local(x, a);
+  b = xf_from_local(x, b);
+  c = xf_from_local(x, c);
+  const V3 e1 = b - a, e2 = c - a;
+  const float area = 0.5f * length(cross(e1, e2));
+  const V3 emit = ld3(s.shapes[s.inst_shape[slot]].emission);
+  const float4 col = reinterpret_cast<const float4*>(s.inst_color)[slot];
+  float* o = out + 16 * k;
+  o[0] = a.x; o[1] = a.y; o[2] = a.z; o[3] = e1.x; o[4] = e1.y; o[5] = e1.z; o[6] = e2.x; o[7] = e2.y; o[8] = e2.z;
+  o[9] = emit.x; o[10] = emit.y; o[11] = emit.z;
+  o[12] = area;
+  o[13] = (col.w > 0.f && area > 0.f) ? luminance(emit) * area : 0.f;
+  o[14] = 0.f; o[15] = 0.f;
+}
+
+extern "C" __global__ void pt_tri_light_cdf(const float* lights, int count, float* cdf) {
+  if (threadIdx.x != 0 || blockIdx.x != 0) return;
+  float run = 0.f;
+  for (int k = 0; k < count; ++k) {
+    run += lights[16 * k + 13];
+    cdf[k] = run;
+  }
 }
 
 extern "C" __global__ void pt_bounds_init(unsigned* bounds) {
