@@ -3,14 +3,16 @@
     python -m pytinydiffsim_examples.pathtracer_hello          # or: tinyopengl3-pathtracer-hello
     python pathtracer_hello.py --headless 64 --egl-device 1 --save hello.png
 
-T toggles between the path tracer and pytinyopengl3's rasterizer; the mouse moves pytinyopengl3's camera. The
+T toggles between the path tracer and pytinyopengl3's rasterizer, G between one GPU and two (in a window, a
+second GPU traces part of each frame by default, if there is one); the mouse moves pytinyopengl3's camera. The
 path tracer needs an NVIDIA GPU (the window's), its driver, and NVRTC: the CUDA toolkit, or
-pip install "pytinydiffsim[cuda]". Without them, render_scene() rasterizes and says why.
+pip install "pytinydiffsim[cuda]" (asked for when missing). Without them, render_scene() rasterizes and says why.
 """
 
 import argparse
 import math
 import sys
+import time
 
 
 def main():
@@ -21,6 +23,9 @@ def main():
                         help="no window (EGL): render FRAMES frames, then exit")
     parser.add_argument("--egl-device", type=int, default=0, help="with --headless, the EGL device (GPU)")
     parser.add_argument("--cuda-device", type=int, default=0, help="the CUDA device: the window's GPU")
+    parser.add_argument("--second-gpu", type=int, default=None, metavar="CUDA_DEVICE",
+                        help="a second CUDA device that traces part of each frame (-1: none; default: in a window, "
+                             "the other of devices 0 and 1, if there is one)")
     parser.add_argument("--save", default="", help="with --headless, save the last frame to this PNG")
     args = parser.parse_args()
 
@@ -33,7 +38,7 @@ def main():
     if args.headless:
         app = p.TinyOpenGL3App("hello, path tracer", args.width, args.height, True, 2, args.egl_device)
     else:
-        app = p.TinyOpenGL3App("hello, path tracer  (T: rasterize)", args.width, args.height)
+        app = p.TinyOpenGL3App("hello, path tracer", args.width, args.height)
     r = app.renderer
     V, Q = p.TinyVector3f, p.TinyQuaternionf
 
@@ -66,6 +71,10 @@ def main():
 
     r.enable_path_tracer(True, args.cuda_device)   # render_scene() traces from now on
     tracer = r.path_tracer                         # its settings: scale, exposure, denoise, lights, ...
+    second = args.second_gpu
+    if second is None:
+        second = 1 - args.cuda_device if (not args.headless and args.cuda_device in (0, 1)) else -1
+    tracer.second_device = second                  # a second GPU traces part of each frame (if it is there)
 
     cam = p.TinyCamera()
     cam.set_camera_up_axis(1)
@@ -79,7 +88,8 @@ def main():
         r.update_camera(1)
         r.render_scene()
         if r.path_tracing:
-            app.draw_text("path tracer (T: rasterizer)", 12, 30, 0.3, [1, 1, 1, 1])
+            gpus = f"{tracer.gpu_count} GPU" + ("s" if tracer.gpu_count > 1 else "")
+            app.draw_text(f"path tracer, {gpus} (T: rasterizer, G: one GPU or two)", 12, 30, 0.3, [1, 1, 1, 1])
         else:
             app.draw_text("rasterizer (T: path tracer)" + (f"  -- {tracer.last_error}" if tracer.last_error else ""),
                           12, 30, 0.3, [1, 1, 1, 1])
@@ -99,13 +109,23 @@ def main():
     def on_key(key, down):
         if down and key in (ord("t"), ord("T")):
             r.enable_path_tracer(not r.path_tracing, args.cuda_device)
+        if down and key in (ord("g"), ord("G")):
+            tracer.second_device = -1 if tracer.second_device >= 0 else (second if second >= 0 else
+                                                                        1 - args.cuda_device)
         previous(key, down)
 
     app.window.set_keyboard_callback(on_key)
+    fps_t, fps_frames = time.perf_counter(), 0
     try:
         while not app.window.requested_exit():
             frame()
             app.swap_buffer()
+            fps_frames += 1
+            now = time.perf_counter()
+            if now - fps_t >= 1.0:   # the frame rate in the title, each second
+                mode = (f"{tracer.gpu_count} GPU" + ("s" if tracer.gpu_count > 1 else "")) if r.path_tracing else "rasterizer"
+                app.window.set_window_title(f"hello, path tracer  |  {fps_frames / (now - fps_t):.0f} FPS  |  {mode}")
+                fps_t, fps_frames = now, 0
     finally:
         app.window.set_keyboard_callback(previous)
     return 0
