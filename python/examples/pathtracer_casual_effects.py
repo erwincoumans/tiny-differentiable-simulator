@@ -1,16 +1,17 @@
 """Path-traced models from Morgan McGuire's Computer Graphics Archive (https://casual-effects.com/data).
 
-pytinyopengl3 loads each model (OBJ, MTL and textures, with tinyobjloader and stb_image) and traces it with
-TinyPathTracer (C++/CUDA, src/visualizer/opengl/tiny_path_tracer.h); the materials come from the .mtl files
-(tiny_obj_shapes.h). The models are not part of this repository: each is downloaded on first use into
-$TINY_CASUAL_EFFECTS_DIR, or ~/.cache/tinyopengl3/casual-effects, and reused from there.
+pytinyopengl3 loads the archive models (OBJ, MTL and textures) and renders them with TinyPathTracer.
+Archive downloads are cached in $TINY_CASUAL_EFFECTS_DIR or ~/.cache/tinyopengl3/casual-effects.
+The built-in atrium and hotel generate their geometry, material textures and lights locally.
 
     python pathtracer_casual_effects.py                   # a window: the cube, then the others from its menu
+    python pathtracer_casual_effects.py atrium            # the built-in marble atrium, framed at 16:9
+    python pathtracer_casual_effects.py hotel             # polished marble and a crystal sphere in the hotel lobby
     python pathtracer_casual_effects.py sponza            # start with Crytek Sponza (78 MB download)
     python pathtracer_casual_effects.py cornell --variant CornellBox-Original
     CUDA_VISIBLE_DEVICES=1 python pathtracer_casual_effects.py cube --headless 64 --egl-device 1 --save cube.png
 
-Controls: the menu at the top left (click a model), or N / B: next / previous model, 1 - 4: a model.
+Controls: the menu at the top left (click a model), or N / B: next / previous model, 1 - 9 / 0: a model.
 Free flight: W / S forward and back, A / D left and right, Q / E down and up (Shift: faster); left-drag looks
 around, right-drag pans, the wheel moves forward and back. V: denoiser on/off; T: trace at 1, 0.75 or 0.5 of the
 window's resolution; - / =: exposure; R: reset the camera; P: save a PNG; H: hide the menu.
@@ -21,8 +22,10 @@ credit them where renders are shown. --list prints each model's credit.
 """
 
 import argparse
+import functools
 import math
 import os
+import re
 import shutil
 import struct
 import sys
@@ -103,7 +106,17 @@ MODELS = {
         camera=dict(target=(2.78, 2.78, 2.78), distance=10.78, yaw=0.0, pitch=0.0, fov=40.0),
         lamp=((3.43, 5.54, 3.32), (-1.30, 0.0, 0.0), (0.0, 0.0, -1.05), (15.0, 15.0, 15.0)),
         sky=None, tonemap="clamp", exposure=1.0),
+    "atrium": dict(
+        build="atrium", credit="Procedural marble atrium, reconstructed from the reference image",
+        camera=dict(target=(6.89365, 4.03107, -11.94016), distance=14, yaw=150, pitch=10, fov=58.7155),
+        sky=None, tonemap="clamp", exposure=1.0),
+    "hotel": dict(
+        build="hotel", credit="Hotel lobby variation of the procedural atrium",
+        camera=dict(target=(6.983, 3.077, -12.095), distance=14, yaw=150, pitch=4.5, fov=58.7155),
+        sky=None, tonemap="aces", exposure=.93),
 }
+
+
 def data_dir():
     """This repository's data folder, or the copy pip installs with pytinydiffsim (pytinydiffsim_data)."""
     repo = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "data"))
@@ -125,7 +138,7 @@ def cache_dir():
 
 
 def downloaded(name):
-    return "local" in MODELS[name] or os.path.exists(os.path.join(cache_dir(), name, ".complete"))
+    return "build" in MODELS[name] or "local" in MODELS[name] or os.path.exists(os.path.join(cache_dir(), name, ".complete"))
 
 
 def read_local_entry(zip_path, info):
@@ -233,6 +246,386 @@ def srgb(c):
     return [12.92 * x if x <= 0.0031308 else 1.055 * x ** (1 / 2.4) - 0.055 for x in c]
 
 
+def atrium_textures(hotel):
+    """Seamless albedo maps in sRGB. The meshes supply UVs in architectural units."""
+    import numpy as np
+
+    rng = np.random.default_rng(76)
+    v, u = np.indices((512, 512), dtype=float) / 512
+
+    def noise(nx, ny, x=u, y=v):
+        grid = rng.uniform(-1, 1, (ny, nx))
+        x, y = x * nx, y * ny
+        ix, iy = np.floor(x).astype(int), np.floor(y).astype(int)
+        fx, fy = x - ix, y - iy
+        fx, fy = fx * fx * (3 - 2 * fx), fy * fy * (3 - 2 * fy)
+        a = grid[iy % ny, ix % nx] * (1 - fx) + grid[iy % ny, (ix + 1) % nx] * fx
+        b = grid[(iy + 1) % ny, ix % nx] * (1 - fx) + grid[(iy + 1) % ny, (ix + 1) % nx] * fx
+        return a * (1 - fy) + b * fy
+
+    def tint(rgb, value):
+        return np.clip(np.array(rgb) * value[..., None], 0, 255).astype(np.uint8)
+
+    fine = rng.normal(0, 0.022, u.shape)
+    plaster = 0.98 + 0.018 * noise(6, 6) + 0.025 * noise(35, 32) + 0.024 * noise(95, 4) + fine
+    # Fold several scales of noise into meandering mineral veins. Each floor
+    # tile takes a different cut through the stone.
+    tile = np.floor(4 * u) + 4 * np.floor(4 * v)
+    x = u + tile * 0.273 + 0.13 * noise(4, 5) + 0.033 * noise(17, 15) + 0.008 * noise(68, 64)
+    y = v + tile * 0.173 + 0.07 * noise(6, 4) + 0.027 * noise(24, 21) + 0.006 * noise(64, 69)
+    layer = noise(9, 5, x, y) + 0.18 * noise(29, 19, x, y) + 0.045 * noise(75, 68)
+    veins = np.exp(-8 * abs(layer)) + 0.45 * np.exp(-20 * abs(layer - 0.19))
+    grout = (np.minimum(u % 0.25, v % 0.25) < 1 / 512)
+    marble = 0.99 - 0.105 * veins + 0.037 * layer + fine - 0.03 * grout
+    grain_u = u + 0.017 * noise(4, 3) + 0.003 * noise(15, 3)
+    grain = (0.97 + 0.06 * noise(24, 2, grain_u, v) + 0.047 * noise(110, 4, grain_u, v)
+             + 0.034 * noise(225, 6, grain_u, v) + fine)
+    textures = dict(stone=tint((217, 218, 219), plaster), calcite=tint((249, 247, 242), plaster),
+                wall=tint((142, 143, 145), plaster),
+                floor=tint((228, 221, 212), marble), oak=tint((174, 148, 99), grain),
+                walnut=tint((104, 72, 47), grain))
+    if hotel:
+        # Bookmatched Calacatta slabs with a broken grey vein and ochre inclusions.
+        folded = abs(2 * u - 1)
+        warp = (0.14 * noise(4, 4, folded, v) + 0.042 * noise(13, 11, folded, v)
+                + 0.012 * noise(43, 32, folded, v) + 0.004 * noise(112, 93, folded, v))
+        strata = 1.25 * folded - 1.85 * v + warp
+        distance = abs((strata + 0.5) % 1 - 0.5)
+        vein = np.exp(-distance * 32) + .40 * np.exp(-abs(distance - .044) * 85)
+        ivory = tint((222, 215, 202), .985 + .042 * noise(6, 5, folded, v))
+        gold = np.exp(-abs(distance - .070) * 110) * (.5 + .45 * noise(9, 8, folded, v))
+        cutting = (np.minimum(u % .5, v % .5) < 1 / 512)
+        textures["floor"] = np.clip(ivory - vein[..., None] * (98, 94, 82)
+                                    - gold[..., None] * (28, 44, 61) - cutting[..., None] * 17, 0, 255).astype(np.uint8)
+    return textures
+
+
+class AtriumMesh:
+    """Collect triangles by finish, so repeated coffers share one draw call per material."""
+
+    def __init__(self):
+        self.parts = {}
+
+    def face(self, material, points, scale=3.0, along=None):
+        a, b, c = points[:3]
+        ab, ac = [v - u for u, v in zip(a, b)], [v - u for u, v in zip(a, c)]
+        cross = (ab[1] * ac[2] - ab[2] * ac[1], ab[2] * ac[0] - ab[0] * ac[2], ab[0] * ac[1] - ab[1] * ac[0])
+        length = math.hypot(*cross)
+        n = tuple(v / length for v in cross)
+        axis = max(range(3), key=lambda i: abs(n[i]))
+        # On vertical faces the grain runs up, on horizontal ones along the board.
+        uv = ((2, 1), (0, 2), (0, 1))[axis]
+        if uv[0] == along:
+            uv = uv[::-1]
+        vertices, indices = self.parts.setdefault(material, ([], []))
+        start = len(vertices) // 9
+        for pt in points:
+            vertices.extend((*pt, 1., *n, pt[uv[0]] / scale, pt[uv[1]] / scale))
+        for k in range(1, len(points) - 1):
+            indices.extend((start, start + k, start + k + 1))
+
+    def box(self, mat, x0, x1, y0, y1, z0, z1, along=None, bottom=None):
+        def quad(points):
+            self.face(mat, points, along=along)
+        quad([(x0, y0, z1), (x1, y0, z1), (x1, y1, z1), (x0, y1, z1)])
+        quad([(x1, y0, z0), (x0, y0, z0), (x0, y1, z0), (x1, y1, z0)])
+        quad([(x0, y0, z0), (x0, y0, z1), (x0, y1, z1), (x0, y1, z0)])
+        quad([(x1, y0, z1), (x1, y0, z0), (x1, y1, z0), (x1, y1, z1)])
+        quad([(x0, y1, z1), (x1, y1, z1), (x1, y1, z0), (x0, y1, z0)])
+        self.face(bottom or mat, [(x0, y0, z0), (x1, y0, z0), (x1, y0, z1), (x0, y0, z1)], along=along)
+
+    def column(self, mat, x, z, radius, bottom, top, sides):
+        ring = [(x + radius * math.cos(math.tau * k / sides),
+                 z + radius * math.sin(math.tau * k / sides)) for k in range(sides)]
+        for k, (ax, az) in enumerate(ring):
+            bx, bz = ring[k - 1]
+            self.face(mat, [(ax, bottom, az), (bx, bottom, bz), (bx, top, bz), (ax, top, az)])
+        self.face(mat, [(a, top, b) for a, b in reversed(ring)])
+
+    def sculpture(self):
+        # The bottom latitude is a flat seat on the timber drum. Individual
+        # quarried facets catch slightly different amounts of ceiling light.
+        x, y, z, r = 7.84, 3.50, -11.56, 1.95
+        def point(lat, lon):
+            return (x + r * math.cos(lat) * math.cos(lon), y + r * math.sin(lat),
+                    z + r * math.cos(lat) * math.sin(lon))
+        rings = [math.radians(a) for a in range(-70, 90, 10)]
+        for k in range(32):
+            a, b = math.tau * k / 32, math.tau * (k + 1) / 32
+            for low, high in zip(rings, rings[1:]):
+                self.face("orb", [point(low, b), point(low, a), point(high, a), point(high, b)])
+            self.face("orb", [point(rings[-1], b), point(rings[-1], a), (x, y + r, z)])
+        self.face("orb", [point(rings[0], math.tau * k / 32) for k in range(32)])
+
+    def upload(self, p, renderer, hotel):
+        textures = {name: renderer.register_texture(tex.ravel(), tex.shape[1], tex.shape[0], True)
+                    for name, tex in atrium_textures(hotel).items()}
+        finishes = {"orb": ("calcite", (1, 1, 1)), "burgundy": ("stone", (.69, .46, .52)),
+                    "amber": ("stone", (.87, .64, .38)), "green": ("stone", (.23, .53, .32)),
+                    "reveal": ("oak", (.33, .35, .39)), "frame": ("oak", (.65, .60, .53))}
+        emit = {"diffuser": (3.5, 3.55, 3.60), "diffuser_bright": (5.7, 5.65, 5.5),
+                "rose_light": (1.04, .115, .225), "rose_edge": (.75, .082, .18), "rose_cove": (2.65, .38, .58),
+                "amber_light": (2.7, 1.7, .83), "green_light": (.42, 1.7, .68),
+                "gallery_light": (3.85, 3.86, 3.88), "cove_light": (12.5, 12.45, 12.4)}
+        if hotel:
+            finishes.update(brass=(None, (.91, .79, .58)), cable=(None, (.31, .29, .26)),
+                            leather=("walnut", (.67, .56, .45)),
+                            velvet=("stone", (.29, .38, .29)), foliage=("stone", (.22, .47, .32)),
+                            soil=("walnut", (.28, .21, .18)), burgundy=("walnut", (.94, .89, .81)),
+                            green=("stone", (.53, .57, .48)), frame=("walnut", (1., .96, .91)),
+                            wall=("stone", (.59, .57, .54)))
+            emit.update(diffuser=(3.65, 3.15, 2.62), diffuser_bright=(5.5, 4.88, 4.03),
+                        rose_light=(1.8, .96, .46), rose_edge=(1.1, .59, .27), rose_cove=(2.4, 1.7, 1.18),
+                        green_light=(1.8, 1.6, 1.14), opal=(4.6, 2.95, 1.58),
+                        kick_light=(.52, .44, .33))
+        V = p.TinyVector3f
+        out = []
+        for mat, (vertices, indices) in self.parts.items():
+            tex, color = finishes.get(mat, (mat, (1., 1., 1.)))
+            shape = renderer.register_shape(vertices, indices, textures.get(tex, -1), False)
+            if mat == "polish":
+                renderer.set_shape_material(shape, p.MATERIAL_GLASS, 1.)
+            elif mat == "brass":
+                renderer.set_shape_material(shape, p.MATERIAL_METAL, .18)
+            elif mat in emit:
+                renderer.set_shape_material(shape, p.MATERIAL_EMISSIVE, 0., emit[mat])
+                color = tuple(min(1., v) for v in emit[mat])
+            instance = renderer.register_graphics_instance(shape, V(0, 0, 0), p.TinyQuaternionf(0, 0, 0, 1),
+                                                           V(*color), V(1, 1, 1), 1., True)
+            out.append((None, instance, color))
+        return out
+
+
+def cornell_glass_sphere(p, app, center, diameter):
+    renderer = app.renderer
+    shape = app.register_graphics_unit_sphere_shape(p.EnumSphereLevelOfDetail.SPHERE_LOD_HIGH, -1)
+    renderer.set_shape_material(shape, p.MATERIAL_GLASS, 1.5)
+    V = p.TinyVector3f
+    white = (1., 1., 1.)
+    instance = renderer.register_graphics_instance(shape, V(*center), p.TinyQuaternionf(0, 0, 0, 1),
+                                                   V(*white), V(diameter, diameter, diameter), 1., True)
+    return None, instance, white
+
+
+def furnish_hotel(m):
+    """The lobby fit-out, using the same shell and sightlines as the reference atrium."""
+    box = m.box
+    # Thin clear finish over the patterned stone. The tracer's index-one pane
+    # transmits direct light and adds Fresnel reflections towards grazing angles.
+    m.face("polish", [(-3, .009, 8), (19.5, .009, 8), (19.5, .009, -27), (-3, .009, -27)])
+    for x in (1.90, 2.02, 13.60, 13.72):
+        box("brass", x, x + .026, .010, .014, -26.95, 8)
+    # Bronze collars, gallery handrail and walnut joinery.
+    for z in (-7.86, -11.6, -15.35, -19.1, -22.85, -26.5):
+        m.column("brass", 1.015, z, .413, .018, .14, 36)
+        m.column("brass", 1.015, z, .413, 4.13, 4.29, 36)
+    for x in range(2, 15):
+        box("brass", x, x + .035, 5.43, 6.15, -17.97, -17.93)
+    box("brass", 1.63, 14.3, 6.14, 6.19, -17.99, -17.91)
+    for z in range(-17, -11):
+        box("brass", 14.17, 14.21, 5.43, 6.15, z, z + .035)
+    box("brass", 14.15, 14.23, 6.14, 6.19, -17.99, -12)
+
+    # Framed walnut panels with pairs of opal sconces.
+    for z in (-10.8, -8.4, -6, -3.6, -1.2, 1.2, 3.6, 6):
+        box("walnut", 19.39, 19.49, .14, 10.3, z - 1.18, z + 1.18)
+        box("brass", 19.374, 19.39, .14, 10.3, z - 1.16, z - 1.13)
+        box("brass", 19.36, 19.39, 5.0, 6.38, z - .15, z + .15)
+        for offset in (-.085, .085):
+            m.column("opal", 19.31, z + offset, .045, 5.08, 6.30, 12)
+    for z in (-24, -13.2, -8.9, -4.6, -.3):
+        box("brass", -2.99, -2.9, 1.48, 2.4, z - .17, z + .17)
+        m.column("opal", -2.85, z, .09, 1.56, 2.32, 16)
+
+    # A floating ring chandelier frames the orb; its illuminated undersides
+    # are also visible in the marble and the crystal.
+    cx, cz = 7.84, -11.56
+    for radius, y in [(2.1, 7.50), (1.26, 6.94)]:
+        for k in range(80):
+            a, b = math.tau * k / 80, math.tau * (k + 1) / 80
+            def arc(r, h, angle):
+                return (cx + r * math.cos(angle), h, cz + r * math.sin(angle))
+            inside = radius - .10
+            m.face("brass", [arc(radius, y, b), arc(radius, y, a), arc(radius, y + .11, a), arc(radius, y + .11, b)])
+            m.face("brass", [arc(inside, y, a), arc(inside, y, b), arc(inside, y + .11, b), arc(inside, y + .11, a)])
+            m.face("brass", [arc(inside, y + .11, a), arc(inside, y + .11, b), arc(radius, y + .11, b), arc(radius, y + .11, a)])
+            m.face("opal", [arc(inside, y, b), arc(inside, y, a), arc(radius, y, a), arc(radius, y, b)])
+        for k in range(3):
+            angle = math.tau * k / 3 + .45
+            # A satin sheath and a two-pixel silhouette at the lobby entrance
+            # keep the suspension legible as the subpixel camera samples move.
+            m.column("cable", cx + radius * math.cos(angle), cz + radius * math.sin(angle), .030, y + .11, 11.05, 16)
+
+    # Honed stone counter, reeded timber front, and an illuminated toe kick.
+    box("calcite", 1.64, 6.56, .012, .25, -25.51, -24.70)
+    box("walnut", 1.6, 6.6, .25, 1.18, -25.55, -24.45)
+    # Recess a broad, low-radiance diffuser behind the lip so both the light
+    # and its marble reflection cover several pixels from the lobby entrance.
+    box("walnut", 1.6, 6.6, .14, .25, -24.53, -24.45)
+    m.face("kick_light", [(1.68, .025, -24.695), (6.52, .025, -24.695),
+                          (6.52, .165, -24.695), (1.68, .165, -24.695)])
+    for k in range(46):
+        x = 1.62 + k * .108
+        box("oak", x, x + .065, .14, 1.11, -24.46, -24.40)
+    box("calcite", 1.48, 6.72, 1.14, 1.26, -25.62, -24.34)
+    for x in (2.15, 5.85):
+        m.column("brass", x, -24.96, .11, 1.26, 1.31, 24)
+        m.column("brass", x, -24.96, .028, 1.31, 1.60, 16)
+        m.column("opal", x, -24.96, .18, 1.60, 1.74, 32)
+
+    # Moss velvet banquettes with separate piped cushions and a recessed brass base.
+    for x, z in [(2.72, -5.1), (10.15, -5.45), (11.15, -22.6)]:
+        box("brass", x + .16, x + 2.12, .018, .14, z - .79, z - .12)
+        box("leather", x, x + 2.28, .14, .31, z - .91, z)
+        for k in range(3):
+            left = x + k * .76 + .015
+            box("velvet", left, left + .732, .31, .48, z - .72, z - .018)
+            box("velvet", left, left + .732, .34, .84, z - .91, z - .725)
+        box("leather", x - .065, x + .045, .27, .66, z - .91, z - .035)
+        box("leather", x + 2.24, x + 2.35, .27, .66, z - .91, z - .035)
+    # Splayed palm fronds break up the straight gallery lines.
+    for px, pz in [(1.83, -16.6), (12.85, -8.15), (7.5, -24.5)]:
+        m.column("brass", px, pz, .30, .015, .52, 36)
+        m.column("soil", px, pz, .286, .52, .525, 32)
+        for leaf in range(12):
+            az = leaf * 2.40
+            reach = .57 + .18 * math.sin(leaf * 5.12)
+            rise = .83 + .34 * math.cos(leaf * 1.49)
+            def frond(t, width):
+                d = reach * t * t
+                return (px + d * math.cos(az) - width * math.sin(az), .51 + rise * math.sin(2.05 * t),
+                        pz + d * math.sin(az) + width * math.cos(az))
+            for k in range(7):
+                t, u = k / 7, (k + 1) / 7
+                w0, w1 = .07 * math.sin(math.pi * t), .07 * math.sin(math.pi * u)
+                corners = [frond(t, -w0), frond(u, -w1), frond(u, w1), frond(t, w0)]
+                if k == 0:
+                    corners.pop()
+                if k == 6:
+                    corners.pop(2)
+                m.face("foliage", corners)
+
+
+def build_atrium(p, app, hotel=False):
+    """Reconstruct the reference atrium in meters, with Y up and the rear portal at negative Z."""
+    m = AtriumMesh()
+    box = m.box
+    m.face("floor", [(-3, 0, 8), (19.5, 0, 8), (19.5, 0, -27), (-3, 0, -27)], scale=6.5)
+    box("wall", -3, 19.5, 0, 11.25, 8, 8.2)
+    box("wall", -3, 19.5, 11.1, 11.3, -27, 8)
+
+    # Back wall and deep rose hall. The glazing sits above a short flight of stairs.
+    box("wall", -3, .35, 0, 11.1, -27.3, -27)
+    box("wall", 10.74, 19.5, 0, 11.1, -27.3, -27)
+    box("wall", .35, 10.74, 9.04, 11.1, -27.3, -27)
+    for x in (.35, 10.24):
+        box("frame", x, x + .5, 0, 9.04, -27.55, -26.98)
+    box("frame", .85, 10.24, 8.57, 9.04, -27.55, -26.98)
+    box("burgundy", .33, .85, 0, 8.6, -35, -27.55)
+    box("burgundy", 10.24, 10.75, 0, 8.6, -35, -27.55)
+    box("burgundy", .35, 10.74, 8.58, 8.75, -35, -27.5)
+    box("burgundy", .35, 10.74, -.2, 0, -35, -27)
+    box("burgundy", .35, 10.74, 0, 8.6, -35.3, -35)
+    box("burgundy", .85, 10.24, 8.20, 8.60, -27.55, -27.44)
+    m.face("rose_cove", [(.86, 8.20, -27.56), (10.21, 8.20, -27.56),
+                         (10.21, 8.57, -27.56), (.86, 8.57, -27.56)])
+    for k in range(4):
+        box("burgundy", 1.6, 9.42, 0, (k + 1) * .36, -35, -28.55 - k * .78)
+    for col in range(6):
+        for row in range(6):
+            x, y = 1.15 + col * 1.25, 1.48 + row * 1.15
+            m.face("rose_edge", [(x, y, -34.96), (x + 1.18, y, -34.96),
+                                  (x + 1.18, y + 1.08, -34.96), (x, y + 1.08, -34.96)])
+
+            m.face("rose_light", [(x + .06, y + .06, -34.955), (x + 1.12, y + .06, -34.955),
+                                  (x + 1.12, y + 1.02, -34.955), (x + .06, y + 1.02, -34.955)])
+
+    # Side walls have openings at both gallery and ground level.
+    box("wall", -3.25, -3, 0, 11.1, -27, -20.15)
+    box("wall", -3.25, -3, 0, 11.1, -16.7, 8)
+    box("wall", -3.25, -3, 3.38, 11.1, -20.15, -16.7)
+    box("frame", -3.27, -3.02, 0, 3.38, -20.15, -16.7)
+    box("frame", -3.02, -3.01, 0, 3.14, -19.97, -16.88)
+    for za, zb in [(-27, -20.9), (-16.4, -15.05), (-12.35, 8)]:
+        box("wall", 19.5, 19.8, 0, 11.1, za, zb)
+    box("wall", 19.5, 19.8, 3.18, 11.1, -20.9, -16.4)
+    box("wall", 19.5, 19.8, 0, 5.42, -15.05, -12.35)
+    box("wall", 19.5, 19.8, 8.03, 11.1, -15.05, -12.35)
+    for za, zb, bottom, top, end, finish, light in [
+            (-20.9, -16.4, 0, 3.18, 21.75, "amber", "amber_light"), (-15.05, -12.35, 5.42, 8.03, 20.70, "green", "green_light")]:
+        box("frame", 19.48, 20.05, bottom, top, za, za + .18)
+        box("frame", 19.48, 20.05, bottom, top, zb - .18, zb)
+        box("frame", 19.48, 20.05, top - .18, top, za + .18, zb - .18)
+        box(finish, 19.5, end, bottom - .12, bottom, za, zb)
+        box(finish, 20.05, end, bottom, top, za, za + .18)
+        box(finish, 20.05, end, bottom, top, zb - .18, zb)
+        box(finish, 19.8, end, top, top + .1, za, zb)
+        box(finish, end, end + .1, bottom, top, za, zb)
+        m.face(light, [(end - .82, top - .04, za + .2), (end - .08, top - .04, za + .2),
+                       (end - .08, top - .04, zb - .2), (end - .82, top - .04, zb - .2)])
+
+    box("stone", -3, 1.62, 4.30, 5.43, -27, -7.35)
+    box("calcite", 1.62, 19.5, 4.30, 5.43, -20.7, -17.9)
+    box("calcite", 14.12, 19.5, 4.30, 5.43, -17.9, -12.0)
+    box("stone", 14.61, 19.5, 4.30, 5.43, -12, -11.04)
+    # Linear fixtures on the inside fascia throw a grazing light across the
+    # sculpture. A cove along the landing washes the wall above the ramp.
+    m.face("gallery_light", [(1.625, 4.65, -17.85), (1.625, 4.65, -7.50),
+                             (1.625, 5.12, -7.50), (1.625, 5.12, -17.85)])
+
+    for z in (-7.86, -11.6, -15.35, -19.1, -22.85, -26.5):
+        m.column("stone", 1.015, z, .395, 0, 4.30, 10)
+    for z in (-12.35, -16.95, -20.3):
+        box("stone", 14.12, 14.67, 0, 4.3, z - .31, z + .31)
+
+    # A solid inclined access ramp joins the upper landing on the right.
+    # The narrow outer cheek rises above the walking surface.
+    for x0, x1, foot in [(14.61, 14.83, .08), (14.83, 19.5, -1.45)]:
+        for x in (x0, x1):
+            face = [(x, 0, -11.04), (x, 0, foot), (x, 5.43, -11.04)]
+            m.face("stone", face if x == x0 else face[::-1])
+        m.face("stone", [(x0, 0, foot), (x1, 0, foot), (x1, 5.43, -11.04), (x0, 5.43, -11.04)])
+
+    # Wall-facing strips in stone channels, level on the landing and pitched on the ramp.
+    for za, ya, zb, yb in [(-17.88, 5.43, -11.04, 5.43), (-11.04, 5.43, -1.45, 0)]:
+        for x, material in [(15.07, "stone"), (15.15, "cove_light")]:
+            m.face(material, [(x, ya, za), (x, yb, zb), (x, yb + .22, zb), (x, ya + .22, za)])
+        m.face("stone", [(15.07, ya + .22, za), (15.07, yb + .22, zb),
+                         (15.15, yb + .22, zb), (15.15, ya + .22, za)])
+
+    box("stone", 5.49, 10.16, 0, .39, -13.82, -9.31)
+    box("stone", 6.04, 9.61, .39, .79, -13.27, -9.86)
+    m.column("walnut", 7.84, -11.56, .63, .79, 1.70, 16)
+    if hotel:
+        furnish_hotel(m)
+    else:
+        m.sculpture()
+        for x, z in [(2.91, -5.22), (10.12, -5.08), (3.23, -21.64), (10.66, -22.74)]:
+            box("oak", x + .27, x + 1.61, 0, .065, z - .56, z - .21)
+            box("oak", x, x + 1.88, .065, .497, z - .77, z)
+
+    # Three bays across. Deep timber reveals occlude the edges of the luminous
+    # panels at grazing angles. Narrow mullions split each diffuser into four.
+    for i in range(4):
+        x = 1.68 + 4 * i
+        box("reveal", x, x + .8, 10.15, 11.06, -24.42, 8.38, along=2, bottom="oak")
+    for i in range(3):
+        x = 2.48 + 4 * i
+        for j in range(9):
+            z = -24.42 + 4 * j
+            box("reveal", x, x + 3.2, 10.15, 11.06, z, z + .8, along=0, bottom="oak")
+            if j == 8:
+                break
+            za, zb = z + .8, z + 4
+            m.face("diffuser_bright" if j in (1, 2) else "diffuser", [(x, 11.05, za), (x + 3.2, 11.05, za), (x + 3.2, 11.05, zb), (x, 11.05, zb)])
+            box("stone", x + 1.565, x + 1.635, 11.02, 11.045, za, zb)
+            box("stone", x, x + 3.2, 11.02, 11.045, za + 1.565, za + 1.635)
+    built = m.upload(p, app.renderer, hotel)
+    if hotel:
+        built.append(cornell_glass_sphere(p, app, (7.84, 3.60, -11.56), 3.88))
+    return built
+
+
 class Viewer:
     """The window's scene: one model at a time. Each model is loaded once, its instances too; the others' are
     hidden (alpha 0, which neither the path tracer nor the rasterizer draws), so switching back is immediate.
@@ -244,19 +637,23 @@ class Viewer:
         self.name = None
         self.camera = None
 
-    def build_cornell_vehicles(self, directory):
+    def build_atrium(self):
+        return build_atrium(self.p, self.app)
+
+    def build_hotel(self):
+        return build_atrium(self.p, self.app, hotel=True)
+
+    def build_cornell_vehicles(self):
         """The Cornell box (meters, y up), a glass sphere and three vehicles, as opengl_pathtracer_cornell.cpp
         places them: [(shape, instance, color)]."""
         p, r = self.p, self.r
         V, Q = p.TinyVector3f, p.TinyQuaternionf
+        directory = fetch("cornell_vehicles")
         out = []
         for s in p.load_obj(self.app, os.path.join(directory, "cornell_box.obj")):
             out.append((s, r.register_graphics_instance(s.shape, V(0, 0, 0), Q(0, 0, 0, 1), V(*s.color),
                                                         V(1, 1, 1), 1.0, True), s.color))
-        sphere = self.app.register_graphics_unit_sphere_shape(p.EnumSphereLevelOfDetail.SPHERE_LOD_HIGH, -1)
-        r.set_shape_material(sphere, p.MATERIAL_GLASS, 1.5)
-        out.append((None, r.register_graphics_instance(sphere, V(1.9, 0.9, 1.9), Q(0, 0, 0, 1), V(1, 1, 1),
-                                                       V(1.8, 1.8, 1.8), 1.0, True), [1.0, 1.0, 1.0]))
+        out.append(cornell_glass_sphere(p, self.app, (1.9, .9, 1.9), 1.8))
         car = 220.0 / 489.44
         for obj, scale, yaw_deg, centre, at in [
                 ("Lamborghini_Aventador.obj", car, 215.0, (-19.54, 58.82, -27.05), (430.0, 117.55 * car / 2, 128.0)),
@@ -283,7 +680,7 @@ class Viewer:
         V, Q = p.TinyVector3f, p.TinyQuaternionf
         if name not in self.loaded and "build" in model:
             t0 = time.time()
-            built = getattr(self, "build_" + model["build"])(fetch(name))
+            built = getattr(self, "build_" + model["build"])()
             self.loaded[name] = ([s for s, _, _ in built if s is not None], [(i, c) for _, i, c in built])
             print(f"{name}: {len(built)} instances in {time.time() - t0:.1f} s")
         if name not in self.loaded:
@@ -454,6 +851,48 @@ class FlyCamera:
 
 
 
+@functools.lru_cache(maxsize=4)
+def atrium_hud_runs(height):
+    """Pixel-font runs in framebuffer coordinates, anchored to the lower left."""
+
+    glyphs = {
+        "H": (17, 17, 17, 31, 17, 17, 17), "E": (31, 16, 16, 30, 16, 16, 31),
+        "A": (14, 17, 17, 17, 31, 17, 17), "L": (16, 16, 16, 16, 16, 16, 31),
+        "T": (31, 4, 4, 4, 4, 4, 4), "1": (4, 12, 4, 4, 4, 4, 31),
+        "0": (14, 17, 19, 21, 25, 17, 14),
+    }
+    scale = height / 720
+    batches = []
+    for label, x, y, pixel, color in [
+            ("HEALTH", 23, 630, 2, (.72, .71, .68, 1)), ("100", 22, 660, 4, (.45, .90, .43, 1))]:
+        for offset, ink in [(pixel, (.05, .05, .045, 1)), (0, color)]:
+            rects = []
+            for i, ch in enumerate(label):
+                for row, bits in enumerate(glyphs[ch]):
+                    left = x + pixel * 7 * i + offset
+                    top = round((y + row * pixel + offset) * scale)
+                    bottom = round((y + (row + 1) * pixel + offset) * scale)
+                    for run in re.finditer("1+", f"{bits:05b}"):
+                        x0 = round((left + run.start() * pixel) * scale)
+                        x1 = round((left + run.end() * pixel) * scale)
+                        rects.append((x0, height - bottom, x1 - x0, bottom - top))
+            batches.append((ink, rects))
+    return batches
+
+
+def draw_atrium_hud(height):
+    from OpenGL import GL
+
+    GL.glEnable(GL.GL_SCISSOR_TEST)
+    try:
+        for ink, rects in atrium_hud_runs(height):
+            for rect in rects:
+                GL.glScissor(*rect)
+                GL.glClearBufferfv(GL.GL_COLOR, 0, ink)
+    finally:
+        GL.glDisable(GL.GL_SCISSOR_TEST)
+
+
 class Menu:
     """A menu drawn with pytinyopengl3's text over the frame: the models (click one), the settings, the keys."""
 
@@ -468,7 +907,7 @@ class Menu:
         out = [("Scenes (click, or N / B):", None)]
         for k, name in enumerate(self.names):
             note = "" if name in v.loaded or downloaded(name) else "   (downloads)"
-            out.append((f"{'>' if name == v.name else ' '} {k + 1}  {name}{note}", name))
+            out.append((f"{'>' if name == v.name else ' '} {(k + 1) % 10}  {name}{note}", name))
         out += [("", None),
                 (f"V  denoiser: {'on' if t.denoise else 'off'}", None),
                 (f"T  scale: {t.scale:g}  ({t.width}x{t.height})", None),
@@ -504,8 +943,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("model", nargs="?", choices=list(MODELS), default="cube", help="the first model shown")
     parser.add_argument("--variant", help="cornell: another of the zip's OBJ files, such as CornellBox-Original")
-    parser.add_argument("--width", type=int, default=1024)
-    parser.add_argument("--height", type=int, default=768)
+    parser.add_argument("--width", type=int)
+    parser.add_argument("--height", type=int)
     parser.add_argument("--headless", type=int, default=0, metavar="FRAMES",
                         help="no window (EGL): render FRAMES frames, print the time per frame, then exit")
     parser.add_argument("--egl-device", type=int, default=0, help="with --headless, the EGL device (GPU)")
@@ -520,9 +959,15 @@ def main():
     vsync.add_argument("--no-vsync", dest="vsync", action="store_false", help="draw as fast as possible")
     parser.add_argument("--list", action="store_true", help="list the models and their credits")
     args = parser.parse_args()
+    if args.width is None:
+        args.width = 1280 if args.model in ("atrium", "hotel") else 1024
+    if args.height is None:
+        args.height = 720 if args.model in ("atrium", "hotel") else 768
     if args.list:
         for name, model in MODELS.items():
-            where = "data/" + model["local"] if "local" in model else f"{ARCHIVE}/{model['path']}/{model['zip']}"
+            where = "built in"
+            if "local" in model or "path" in model:
+                where = "data/" + model["local"] if "local" in model else f"{ARCHIVE}/{model['path']}/{model['zip']}"
             print(f"{name:16} {where}\n                 {model['credit']}")
         return
 
@@ -552,12 +997,12 @@ def main():
 
     def save(path):
         from PIL import Image
-        if args.raster:
+        if args.raster or viewer.name == "atrium":
             import numpy as np
             from OpenGL import GL
             w, h = app.window.get_width(), app.window.get_height()
-            px = np.frombuffer(GL.glReadPixels(0, 0, w, h, GL.GL_RGB, GL.GL_UNSIGNED_BYTE), np.uint8)
-            Image.fromarray(px.reshape(h, w, 3)[::-1]).save(path)
+            px = np.frombuffer(GL.glReadPixels(0, 0, w, h, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE), np.uint8)
+            Image.fromarray(px.reshape(h, w, 4)[::-1, :, :3]).save(path)
         else:
             Image.fromarray(tracer.read_pixels()[..., :3]).save(path)
         print(f"saved {path}")
@@ -571,6 +1016,8 @@ def main():
                 t0, n0 = time.perf_counter(), i
             frame()
             if i == args.headless - 1 and args.save:
+                if viewer.name == "atrium":
+                    draw_atrium_hud(app.window.get_height())
                 save(args.save)
             app.swap_buffer()
         GL.glFinish()
@@ -581,6 +1028,7 @@ def main():
 
     names = list(MODELS)
     menu = Menu(app, viewer, tracer, names)
+    menu.visible = args.model not in ("atrium", "hotel")
     fly = FlyCamera(p, app)
     fly.reset(viewer.camera)
     state = dict(save=False, switch=None)
@@ -600,7 +1048,9 @@ def main():
                 state["switch"] = names[(i + 1) % len(names)]
             elif ch == "b":
                 state["switch"] = names[(i - 1) % len(names)]
-            elif ch.isdigit() and 1 <= int(ch) <= min(9, len(names)):
+            elif ch == "0" and len(names) >= 10:
+                state["switch"] = names[9]
+            elif ch in "123456789" and int(ch) <= len(names):
                 state["switch"] = names[int(ch) - 1]
             elif ch == "v":
                 tracer.denoise = not tracer.denoise
@@ -640,6 +1090,8 @@ def main():
                 fly.reset(viewer.camera)
             fly.update()
             frame()
+            if viewer.name == "atrium":
+                draw_atrium_hud(window.get_height())
             if state["save"]:
                 state["save"] = False
                 save(os.path.abspath(f"{viewer.name}_{int(time.time())}.png"))
