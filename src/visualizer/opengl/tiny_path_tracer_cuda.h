@@ -224,6 +224,39 @@ __device__ __forceinline__ bool ray_box(const float* b, V3 o, V3 inv, float tmax
   return tn <= tf;
 }
 
+// the slab test of a box given as its 6 floats (min x y z, max x y z)
+__device__ __forceinline__ bool ray_box6(float lx, float ly, float lz, float hx, float hy, float hz, V3 o, V3 inv,
+                                         float tmax, float& tnear) {
+  const float t0x = ((inv.x >= 0.f ? lx : hx) - o.x) * inv.x;
+  const float t1x = ((inv.x >= 0.f ? hx : lx) - o.x) * inv.x;
+  const float t0y = ((inv.y >= 0.f ? ly : hy) - o.y) * inv.y;
+  const float t1y = ((inv.y >= 0.f ? hy : ly) - o.y) * inv.y;
+  const float t0z = ((inv.z >= 0.f ? lz : hz) - o.z) * inv.z;
+  const float t1z = ((inv.z >= 0.f ? hz : lz) - o.z) * inv.z;
+  const float tn = fmaxf(fmaxf(t0x, t0y), fmaxf(t0z, 0.f));
+  const float tf = fminf(fminf(t1x, t1y), fminf(t1z, tmax));
+  tnear = tn;
+  return tn <= tf;
+}
+
+// Moller-Trumbore, both sides, with the edges e1 = b - a, e2 = c - a; the hit
+// is (1 - u - v) a + u b + v c
+__device__ __forceinline__ bool ray_triangle_edges(V3 o, V3 d, V3 a, V3 e1, V3 e2, float tmax, float& t, float& u,
+                                                   float& v) {
+  const V3 p = cross(d, e2);
+  const float det = dot(e1, p);
+  if (det == 0.f) return false;
+  const float inv = 1.f / det;
+  const V3 tv = o - a;
+  u = dot(tv, p) * inv;
+  if (u < 0.f || u > 1.f) return false;
+  const V3 q = cross(tv, e1);
+  v = dot(d, q) * inv;
+  if (v < 0.f || u + v > 1.f) return false;
+  t = dot(e2, q) * inv;
+  return t > 0.f && t < tmax;
+}
+
 // Moller-Trumbore, both sides; the hit is (1 - u - v) a + u b + v c
 __device__ __forceinline__ bool ray_triangle(V3 o, V3 d, V3 a, V3 b, V3 c, float tmax, float& t, float& u,
                                              float& v) {
@@ -286,14 +319,17 @@ __device__ bool opaque_at(const PtScene& s, int tex, int tri, float u, float v) 
 }
 
 // A shape's BVH: internal nodes node_offset .. node_offset + n - 2, leaves
-// after them, a triangle each. any: stop at the first hit (shadow rays).
-// Hits in an alpha-tested texture's holes do not count.
+// after them, a triangle each, read from the packed nodes (blas_node): an
+// internal node holds its children's boxes, a leaf its triangle, so that a
+// visit reads one cache line instead of five. any: stop at the first hit
+// (shadow rays). Hits in an alpha-tested texture's holes do not count.
 template <bool any>
 __device__ bool blas_trace(const PtScene& s, const PtShape& sh, V3 o, V3 d, Hit& hit, int inst) {
   const int n = sh.num_tris;
   if (n <= 0) return false;
   const V3 inv = v3(1.f / d.x, 1.f / d.y, 1.f / d.z);
   const int first_leaf = sh.node_offset + n - 1;
+  const float4* packed = reinterpret_cast<const float4*>(s.blas_node);
   int stack[PT_STACK];
   float stack_t[PT_STACK];
   int sp = 0;
@@ -302,20 +338,23 @@ __device__ bool blas_trace(const PtScene& s, const PtShape& sh, V3 o, V3 d, Hit&
   if (!ray_box(s.blas_box + 6 * node, o, inv, hit.t, tn)) return false;
   for (;;) {
     if (node >= first_leaf) {
-      const int tri = s.blas_prim[node];
-      V3 a, b, c;
-      tri_points(s, tri, a, b, c);
+      const float4 q0 = __ldg(packed + 4 * node), q1 = __ldg(packed + 4 * node + 1);
+      const float4 q2 = __ldg(packed + 4 * node + 2);
+      const int tri = __float_as_int(q2.y);
       float t, u, v;
-      if (ray_triangle(o, d, a, b, c, hit.t, t, u, v) &&
+      if (ray_triangle_edges(o, d, v3(q0.x, q0.y, q0.z), v3(q0.w, q1.x, q1.y), v3(q1.z, q1.w, q2.x), hit.t, t, u,
+                             v) &&
           (!sh.alpha_test || opaque_at(s, sh.texture, tri, u, v))) {
         hit.t = t; hit.inst = inst; hit.prim = tri; hit.b1 = u; hit.b2 = v;
         if (any) return true;
       }
     } else {
-      int c0 = s.blas_child[2 * node], c1 = s.blas_child[2 * node + 1];
+      const float4 q0 = __ldg(packed + 4 * node), q1 = __ldg(packed + 4 * node + 1);
+      const float4 q2 = __ldg(packed + 4 * node + 2), q3 = __ldg(packed + 4 * node + 3);
+      int c0 = __float_as_int(q3.x), c1 = __float_as_int(q3.y);
       float t0, t1;
-      const bool h0 = ray_box(s.blas_box + 6 * c0, o, inv, hit.t, t0);
-      const bool h1 = ray_box(s.blas_box + 6 * c1, o, inv, hit.t, t1);
+      const bool h0 = ray_box6(q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, o, inv, hit.t, t0);
+      const bool h1 = ray_box6(q1.z, q1.w, q2.x, q2.y, q2.z, q2.w, o, inv, hit.t, t1);
       if (h0 && h1) {
         if (t1 < t0) { const int ci = c0; c0 = c1; c1 = ci; const float tt = t0; t0 = t1; t1 = tt; }
         if (sp < PT_STACK) { stack[sp] = c1; stack_t[sp] = t1; ++sp; }
@@ -1522,16 +1561,24 @@ extern "C" __global__ void pt_triangle_boxes(const float* vertices, const int* t
 }
 
 // the leaves' boxes of all shapes' BVHs from the vertex buffer as it is now
+// each leaf's box, and its packed record: the triangle as a, b - a, c - a
+// and its index
 extern "C" __global__ void pt_blas_leaf_boxes(const float* vertices, const int* tri_vertices, const int* leaves,
-                                              int count, const int* prim, float* box) {
+                                              int count, const int* prim, float* box, float* packed) {
   const int k = blockIdx.x * blockDim.x + threadIdx.x;
   if (k >= count) return;
   const int node = leaves[k];
-  const int* tv = tri_vertices + 3 * prim[node];
+  const int tri = prim[node];
+  const int* tv = tri_vertices + 3 * tri;
   const V3 a = ld3(vertices + 9 * tv[0]), b = ld3(vertices + 9 * tv[1]), c = ld3(vertices + 9 * tv[2]);
   float* o = box + 6 * node;
   o[0] = fminf(fminf(a.x, b.x), c.x); o[1] = fminf(fminf(a.y, b.y), c.y); o[2] = fminf(fminf(a.z, b.z), c.z);
   o[3] = fmaxf(fmaxf(a.x, b.x), c.x); o[4] = fmaxf(fmaxf(a.y, b.y), c.y); o[5] = fmaxf(fmaxf(a.z, b.z), c.z);
+  const V3 e1 = b - a, e2 = c - a;
+  float4* q = reinterpret_cast<float4*>(packed) + 4 * node;
+  q[0] = make_float4(a.x, a.y, a.z, e1.x);
+  q[1] = make_float4(e1.y, e1.z, e2.x, e2.y);
+  q[2] = make_float4(e2.z, __int_as_float(tri), 0.f, 0.f);
 }
 
 // each instance's world box: its shape's box (its BVH's root, or the unit
@@ -1587,10 +1634,27 @@ extern "C" __global__ void pt_tri_lights(PtScene s, const int* ids, int count, f
   o[14] = 0.f; o[15] = 0.f;
 }
 
+// the running sum of the emitters' powers, in one block of PT_CDF_THREADS:
+// each thread sums its chunk, a scan of the chunks' sums gives each chunk's
+// start, then each thread writes its chunk's running sums
+#define PT_CDF_THREADS 1024
 extern "C" __global__ void pt_tri_light_cdf(const float* lights, int count, float* cdf) {
-  if (threadIdx.x != 0 || blockIdx.x != 0) return;
-  float run = 0.f;
-  for (int k = 0; k < count; ++k) {
+  __shared__ float part[PT_CDF_THREADS];
+  const int t = threadIdx.x;
+  const int chunk = (count + PT_CDF_THREADS - 1) / PT_CDF_THREADS;
+  const int lo = min(t * chunk, count), hi = min(lo + chunk, count);
+  float sum = 0.f;
+  for (int k = lo; k < hi; ++k) sum += lights[16 * k + 13];
+  part[t] = sum;
+  __syncthreads();
+  for (int off = 1; off < PT_CDF_THREADS; off <<= 1) {
+    const float add = t >= off ? part[t - off] : 0.f;
+    __syncthreads();
+    part[t] += add;
+    __syncthreads();
+  }
+  float run = t > 0 ? part[t - 1] : 0.f;
+  for (int k = lo; k < hi; ++k) {
     run += lights[16 * k + 13];
     cdf[k] = run;
   }
@@ -1783,9 +1847,11 @@ extern "C" __global__ void pt_leaves(const unsigned* vals, const float* prim_box
 }
 
 // Internal nodes' boxes from their children's, bottom up: a thread climbs
-// from each leaf, the second to reach a node goes on. flags start at 0.
+// from each leaf, the second to reach a node goes on. flags start at 0. With
+// packed (the BLAS), each internal node's packed record too: its children's
+// boxes and ids.
 extern "C" __global__ void pt_refit(const int* leaves, int first_leaf, int count, const int* parent,
-                                    const int* child, float* box, int* flags) {
+                                    const int* child, float* box, int* flags, float* packed) {
   const int k = blockIdx.x * blockDim.x + threadIdx.x;
   if (k >= count) return;
   int node = leaves ? leaves[k] : first_leaf + k;
@@ -1799,6 +1865,13 @@ extern "C" __global__ void pt_refit(const int* leaves, int first_leaf, int count
     for (int c = 0; c < 3; ++c) {
       o[c] = fminf(a[c], b[c]);
       o[3 + c] = fmaxf(a[3 + c], b[3 + c]);
+    }
+    if (packed) {
+      float4* q = reinterpret_cast<float4*>(packed) + 4 * p;
+      q[0] = make_float4(a[0], a[1], a[2], a[3]);
+      q[1] = make_float4(a[4], a[5], b[0], b[1]);
+      q[2] = make_float4(b[2], b[3], b[4], b[5]);
+      q[3] = make_float4(__int_as_float(child[2 * p]), __int_as_float(child[2 * p + 1]), 0.f, 0.f);
     }
     p = parent[p];
   }

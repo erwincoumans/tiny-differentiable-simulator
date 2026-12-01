@@ -49,6 +49,9 @@ struct PtScene {
   const int* blas_child;
   const float* blas_box;
   const int* blas_prim;
+  // per BLAS node, 16 floats: an internal node's children's boxes and ids,
+  // a leaf's triangle (a, b - a, c - a and its index); one cache line a visit
+  const float* blas_node;
   const int* tlas_child;
   const float* tlas_box;
   const int* tlas_prim;

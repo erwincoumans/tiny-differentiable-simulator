@@ -198,7 +198,7 @@ struct TinyPathTracer::Impl {
   bool blas_built{false};
   std::vector<int> mesh_shapes;  // the shapes with a BVH
   DeviceBuffer shapes_buf, inst_shape, tri_vertices;
-  DeviceBuffer blas_child, blas_box, blas_prim, blas_parent, blas_flags, blas_leaves;
+  DeviceBuffer blas_child, blas_box, blas_prim, blas_parent, blas_flags, blas_leaves, blas_node;
   DeviceBuffer texels, textures, srgb_lut;
   // the emissive triangles: (slot, triangle) pairs, their world-space data, the running power
   DeviceBuffer tri_light_ids, tri_lights, tri_light_cdf;
@@ -403,10 +403,10 @@ struct TinyPathTracer::Impl {
   }
 
   void refit(const int* leaves, int first_leaf, int count, const int* parent, const int* child, float* box,
-             DeviceBuffer& flags) {
+             DeviceBuffer& flags, float* packed = nullptr) {
     memset8(flags, 0);
     int* fp = flags.as<int>();
-    launch("pt_refit", count, {&leaves, &first_leaf, &count, &parent, &child, &box, &fp});
+    launch("pt_refit", count, {&leaves, &first_leaf, &count, &parent, &child, &box, &fp, &packed});
   }
 
   void build_blas(const float* vertices) {
@@ -421,9 +421,8 @@ struct TinyPathTracer::Impl {
       build_tree(n, sh.node_offset, sh.tri_offset, blas_child.as<int>(), blas_parent.as<int>(),
                  blas_prim.as<int>(), blas_box.as<float>());
     }
-    const int* leaves = blas_leaves.as<int>();
-    refit(leaves, 0, num_leaves, blas_parent.as<int>(), blas_child.as<int>(), blas_box.as<float>(), blas_flags);
     blas_built = true;
+    refit_blas(vertices);  // the boxes and the packed nodes
   }
 
   void refit_blas(const float* vertices) {
@@ -432,9 +431,10 @@ struct TinyPathTracer::Impl {
     const int* leaves = blas_leaves.as<int>();
     const int* prim = blas_prim.as<int>();
     float* box = blas_box.as<float>();
+    float* packed = blas_node.as<float>();
     int count = num_leaves;
-    launch("pt_blas_leaf_boxes", count, {&vertices, &tv, &leaves, &count, &prim, &box});
-    refit(leaves, 0, count, blas_parent.as<int>(), blas_child.as<int>(), box, blas_flags);
+    launch("pt_blas_leaf_boxes", count, {&vertices, &tv, &leaves, &count, &prim, &box, &packed});
+    refit(leaves, 0, count, blas_parent.as<int>(), blas_child.as<int>(), box, blas_flags, packed);
   }
 
   void build_tlas(const PtScene& scene) {
@@ -545,6 +545,7 @@ struct TinyPathTracer::Impl {
     blas_prim.reserve(*driver, n_nodes * 4);
     blas_parent.reserve(*driver, n_nodes * 4);
     blas_flags.reserve(*driver, n_nodes * 4);
+    blas_node.reserve(*driver, n_nodes * 64);
     blas_built = false;
 
     // which shape each instance slot draws
@@ -1080,6 +1081,7 @@ struct TinyPathTracer::Impl {
     scene.blas_child = blas_child.as<int>();
     scene.blas_box = blas_box.as<float>();
     scene.blas_prim = blas_prim.as<int>();
+    scene.blas_node = blas_node.as<float>();
     scene.texels = texels.as<unsigned>();
     scene.textures = textures.as<PtTexture>();
     scene.srgb_lut = srgb_lut.as<float>();
@@ -1131,7 +1133,7 @@ struct TinyPathTracer::Impl {
         float* cdf = tri_light_cdf.as<float>();
         int count = tri_light_count;
         launch("pt_tri_lights", count, {&scene, &ids, &count, &lights});
-        launch_blocks("pt_tri_light_cdf", 1, 1, {&lights, &count, &cdf});
+        launch_blocks("pt_tri_light_cdf", 1, 1024, {&lights, &count, &cdf});
       }
       scene.tlas_child = tlas_child.as<int>();
       scene.tlas_box = tlas_box.as<float>();
