@@ -66,6 +66,9 @@ struct PtScene {
   float eps_rel;
   int tri_light_count;
   int pad;
+  // tiled rendering: the instances the pixel's tile sees (a bit each), or
+  // null: all of them
+  const unsigned* tile_mask;
 };
 
 struct PtLights {
@@ -134,6 +137,24 @@ struct PtFrame {
   // and whether something changed this frame (the camera, the settings)
   int converge_delay;
   int still_reset;
+  // Tiled rendering (render_tiled): vp_tiles tiles, each with a camera and a
+  // rectangle of the image (b.tile_*); in a kernel, the pixel's tile (or -1),
+  // its rectangle (x0, y0, w, h: pixels, top down, maybe partly off the image)
+  // and the part of it in the image (cx0, cy0 .. cx1, cy1, exclusive), and the
+  // radiance cache's cells it uses (vp_cache: -1, the shared ones; else its
+  // own, for a tile that sees only some instances). Without tiles: the image.
+  int vp_tiles;
+  int vp_tile;
+  int vp_cache;
+  int vp_x0;
+  int vp_y0;
+  int vp_w;
+  int vp_h;
+  int vp_cx0;
+  int vp_cy0;
+  int vp_cx1;
+  int vp_cy1;
+  int vp_hist;  // whether the tile's last frame is history (it did not move on the image)
 };
 
 struct PtReservoir {
@@ -191,6 +212,18 @@ struct PtBuffers {
   // what moves: this frame's hashes of the vertices and of the instances, last
   // frame's, and the frames since anything changed (pt_still)
   unsigned long long* still;
+  // tiled rendering: each pixel's tile (-1: none); each tile's camera, last
+  // frame's, its rectangles (12 ints: x0, y0, w, h, cx0, cy0, cx1, cy1, whether
+  // it sees all instances, 3 unused), its projection's entries 10 and 14, and
+  // the instances it sees (tile_words words of bits a tile)
+  const int* tile_of;
+  const PtCamera* tile_cam;
+  const PtCamera* tile_prev;
+  const int* tile_info;
+  const float* tile_proj;
+  const unsigned* tile_vis;
+  int tile_words;
+  int tile_pad;
 };
 
 )

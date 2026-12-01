@@ -180,6 +180,7 @@ uniform sampler2D u_depth;
 out vec4 frag_color;
 void main() {
   frag_color = texture(u_color, uv);
+  if (frag_color.a < 0.5) discard;  // (tiled rendering: in no tile, what is there shows)
   gl_FragDepth = texture(u_depth, uv).r;
 }
 )";
@@ -267,6 +268,19 @@ struct TinyPathTracer::Impl {
   // each frame (page-locked: the copy does not wait). The settings that
   // change the image, last frame's; the time between frames.
   DeviceBuffer still_buf, mean;
+  // Tiled rendering (render_tiled): this frame's tiles, as the kernels take
+  // them (PtBuffers::tile_*), and what they were last frame; the pixels'
+  // tiles and what each sees are made again only when the layout changes.
+  struct Tiles {
+    bool active{false}, was_active{false};
+    int count{0}, words{0};
+    std::vector<PtCamera> cams, prev, last_cams;
+    std::vector<int> info, last_rects;
+    std::vector<float> proj;
+    unsigned long long layout{0};
+    bool have_layout{false}, moved{false};
+  } tiles;
+  DeviceBuffer tile_of_buf, tile_cam_buf, tile_prev_buf, tile_info_buf, tile_proj_buf, tile_vis_buf;
   unsigned long long* still_host{nullptr};
   std::array<float, 20> last_knobs{};
   bool have_knobs{false};
@@ -1072,6 +1086,15 @@ struct TinyPathTracer::Impl {
     b.shade_packed_spec = nullptr;
     b.g_coat = g_coat.as<float>();
     b.still = still_buf.as<unsigned long long>();
+    if (tiles.active) {
+      b.tile_of = tile_of_buf.as<int>();
+      b.tile_cam = tile_cam_buf.as<PtCamera>();
+      b.tile_prev = tile_prev_buf.as<PtCamera>();
+      b.tile_info = tile_info_buf.as<int>();
+      b.tile_proj = tile_proj_buf.as<float>();
+      b.tile_vis = tile_vis_buf.as<unsigned>();
+      b.tile_words = tiles.words;
+    }
     return b;
   }
 
@@ -1166,6 +1189,82 @@ struct TinyPathTracer::Impl {
 
   // The frame. With a worker (wscene its scene), each GPU traces its part
   // of the cache paths and of the shading; see `worker`.
+  // Tiled rendering: the tiles of an image of width x height (the OpenGL
+  // viewport, at vp_x, vp_y): their cameras, rectangles (their viewport_dims,
+  // OpenGL's: from the bottom; here from the top, and maybe partly off the
+  // image) and the instances each sees (internal_visual_instances, the
+  // renderer's slots; none listed: all), to the GPU. A tile keeps last frame
+  // as its history while its rectangle stays where it was.
+  void set_tiles(const std::vector<TinyViewportTile>& vt, int width, int height, int vp_x, int vp_y) {
+    Tiles& T = tiles;
+    const int n = int(vt.size());
+    T.cams.resize(n);
+    T.prev.resize(n);
+    T.info.assign(size_t(n) * 12, 0);
+    T.proj.resize(size_t(n) * 2);
+    unsigned long long layout = 1469598103934665603ull;
+    auto mix = [&layout](long long v) { layout = (layout ^ (unsigned long long)v) * 1099511628211ull; };
+    mix(width);
+    mix(height);
+    mix(num_instances);
+    std::vector<int> rects(size_t(n) * 4);
+    bool moved = !T.was_active || int(T.last_cams.size()) != n;
+    for (int t = 0; t < n; ++t) {
+      const TinyViewportTile& tile = vt[t];
+      const int tw = std::max(1, tile.viewport_dims[2]), th = std::max(1, tile.viewport_dims[3]);
+      const int x0 = tile.viewport_dims[0] - vp_x, y0 = height - (tile.viewport_dims[1] - vp_y + th);
+      const int cx0 = std::max(x0, 0), cy0 = std::max(y0, 0);
+      const int cx1 = std::min(x0 + tw, width), cy1 = std::min(y0 + th, height);
+      const bool all = tile.visual_instances.empty();
+      const bool same_place = T.was_active && int(T.last_rects.size()) == 4 * n && T.last_rects[4 * t] == x0 &&
+                              T.last_rects[4 * t + 1] == y0 && T.last_rects[4 * t + 2] == tw &&
+                              T.last_rects[4 * t + 3] == th;
+      T.cams[t] = camera(tile.view_matrix.data(), tile.projection_matrix.data(), tw, th);
+      T.prev[t] = same_place && frame_idx > 0 ? T.last_cams[t] : T.cams[t];
+      moved |= !same_place || std::memcmp(&T.cams[t], &T.prev[t], sizeof(PtCamera)) != 0;
+      int* in = &T.info[size_t(t) * 12];
+      in[0] = x0; in[1] = y0; in[2] = tw; in[3] = th;
+      in[4] = cx0; in[5] = cy0; in[6] = std::max(cx0, cx1); in[7] = std::max(cy0, cy1);
+      in[8] = all ? 1 : 0;
+      in[9] = same_place ? 1 : 0;
+      T.proj[2 * t] = tile.projection_matrix[10];
+      T.proj[2 * t + 1] = tile.projection_matrix[14];
+      rects[4 * t] = x0; rects[4 * t + 1] = y0; rects[4 * t + 2] = tw; rects[4 * t + 3] = th;
+      for (int a = 0; a < 4; ++a) mix(rects[4 * t + a]);
+      mix(all ? -1 : (long long)tile.internal_visual_instances.size());
+      if (!all) {
+        for (int slot : tile.internal_visual_instances) mix(slot);
+      }
+    }
+    T.count = n;
+    T.moved = moved;
+    T.last_rects = rects;
+    T.last_cams = T.cams;
+    if (!T.have_layout || layout != T.layout) {
+      // the pixels' tiles (a later tile over an earlier one) and the instances each sees
+      std::vector<int> tile_of(size_t(width) * height, -1);
+      for (int t = 0; t < n; ++t) {
+        const int* in = &T.info[size_t(t) * 12];
+        for (int y = in[5]; y < in[7]; ++y) std::fill(&tile_of[size_t(y) * width + in[4]], &tile_of[size_t(y) * width + in[6]], t);
+      }
+      upload(tile_of_buf, tile_of.data(), tile_of.size() * 4);
+      T.words = std::max(1, (num_instances + 31) / 32);
+      std::vector<unsigned> vis(size_t(n) * T.words, 0u);
+      for (int t = 0; t < n; ++t) {
+        for (int slot : vt[t].internal_visual_instances) {
+          if (slot >= 0 && slot < num_instances) vis[size_t(t) * T.words + slot / 32] |= 1u << (slot % 32);
+        }
+      }
+      upload(tile_vis_buf, vis.data(), vis.size() * 4);
+      T.layout = layout;
+      T.have_layout = true;
+    }
+    upload(tile_cam_buf, T.cams.data(), T.cams.size() * sizeof(PtCamera));
+    upload(tile_prev_buf, T.prev.data(), T.prev.size() * sizeof(PtCamera));
+    upload(tile_info_buf, T.info.data(), T.info.size() * 4);
+    upload(tile_proj_buf, T.proj.data(), T.proj.size() * 4);
+  }
+
   // the settings that change the traced image (not the exposure, the
   // tonemapping or the view, which come after the averaging)
   static std::array<float, 20> knobs(const TinyPathTracer& t) {
@@ -1198,6 +1297,20 @@ struct TinyPathTracer::Impl {
     f.spec_history_frames = std::max(settings.spec_history_frames, 1.f);
     f.spec_bounces = std::min(std::max(settings.specular_bounces, 1), 32);
     f.view = settings.view;
+    // tiled rendering: the kernels take each pixel's tile's camera and
+    // rectangle (tile_view); the frame's are the first tile's, and the image
+    f.vp_tiles = tiles.active ? tiles.count : 0;
+    f.vp_tile = -1;
+    f.vp_cache = -1;
+    f.vp_x0 = 0; f.vp_y0 = 0; f.vp_w = w; f.vp_h = h;
+    f.vp_cx0 = 0; f.vp_cy0 = 0; f.vp_cx1 = w; f.vp_cy1 = h;
+    f.vp_hist = 1;
+    if (tiles.active != tiles.was_active) have_prev_cam = false;  // (from or to tiles: no history)
+    if (tiles.active && tiles.count > 0) {
+      f.cam = tiles.cams[0];
+      f.proj_m10 = tiles.proj[0];
+      f.proj_m14 = tiles.proj[1];
+    }
     if (have_prev_cam) {
       f.prev = prev_cam;
       float moved = 0.f, eye = 0.f, dir = 0.f;
@@ -1207,6 +1320,7 @@ struct TinyPathTracer::Impl {
         dir += f.cam.w[i] * prev_cam.w[i];
       }
       f.cam_moved = (std::sqrt(moved) > 1e-6f * std::max(1.f, std::sqrt(eye)) || dir < 0.99999f) ? 1 : 0;
+      if (tiles.active) f.cam_moved = tiles.moved ? 1 : 0;
     } else {
       f.prev = f.cam;
       f.cam_moved = 0;
@@ -1231,7 +1345,8 @@ struct TinyPathTracer::Impl {
       have_knobs = true;
       // (any change of the camera: cam_moved overlooks turns under a quarter
       // degree a frame, which averaging would smear)
-      const bool cam_changed = !have_prev_cam || std::memcmp(&f.cam, &prev_cam, sizeof(PtCamera)) != 0;
+      const bool cam_changed = !have_prev_cam || std::memcmp(&f.cam, &prev_cam, sizeof(PtCamera)) != 0 ||
+                               (tiles.active && tiles.moved);
       f.still_reset = (frame_idx == 0 || cam_changed || knobs_changed) ? 1 : 0;
       f.converge_delay = settings.converge
                              ? int(std::ceil(std::max(settings.converge_after, 0.f) / std::max(frame_period, 1e-4)))
@@ -1785,7 +1900,8 @@ struct TinyPathTracer::Impl {
     copy(prev_scale.ptr, inst + 3 * inst_bytes, inst_bytes);
   }
 
-  void render(TinyGLInstancingRenderer& renderer, const TinyPathTracer& settings) {
+  void render(TinyGLInstancingRenderer& renderer, const TinyPathTracer& settings,
+              const std::vector<TinyViewportTile>* vt = nullptr) {
     init();
     driver->make_current();
     TinyPathTracerScene sc;
@@ -1793,18 +1909,23 @@ struct TinyPathTracer::Impl {
     GLint vp[4] = {0, 0, 0, 0};
     glGetIntegerv(GL_VIEWPORT, vp);
     if (vp[2] <= 0 || vp[3] <= 0) return;
-    const float scale = settings.scale > 0.f ? settings.scale : 1.f;
+    // tiles: traced at the viewport's resolution, on one GPU
+    const bool tiled = vt && !vt->empty();
+    const float scale = tiled ? 1.f : (settings.scale > 0.f ? settings.scale : 1.f);
     const int width = std::max(1, int(std::lround(vp[2] * scale)));
     const int height = std::max(1, int(std::lround(vp[3] * scale)));
     update_lights(sc.up_axis);
     update_scene(sc);
     setup_worker(settings.second_device);
+    tiles.was_active = tiles.active;
+    tiles.active = tiled;
+    if (tiled) set_tiles(*vt, vp[2], vp[3], vp[0], vp[1]);
 
     const size_t inst_bytes = size_t(num_instances) * 16;
     CUdeviceptr base = 0;
     size_t size = 0;
     map_vbo(sc.vbo, base, size);
-    Impl* wk = worker.get();
+    Impl* wk = tiled ? nullptr : worker.get();
     try {
       if (size_t(sc.vertex_bytes) + 4 * inst_bytes > size) {
         throw std::runtime_error("the renderer's vertex buffer is smaller than its instances need");
@@ -1875,6 +1996,20 @@ struct TinyPathTracer::Impl {
 TinyPathTracer::TinyPathTracer(int cuda_device) : impl_(new Impl) { impl_->device = cuda_device; }
 
 TinyPathTracer::~TinyPathTracer() = default;
+
+bool TinyPathTracer::render_tiled(TinyGLInstancingRenderer& renderer, const std::vector<TinyViewportTile>& tiles) {
+  Impl& m = *impl_;
+  if (m.failed) return false;
+  try {
+    m.render(renderer, *this, &tiles);
+    return true;
+  } catch (const std::exception& e) {
+    m.error = e.what();
+    m.failed = true;
+    fprintf(stderr, "TinyPathTracer: %s\nTinyPathTracer: rasterizing instead.\n", e.what());
+    return false;
+  }
+}
 
 bool TinyPathTracer::render(TinyGLInstancingRenderer& renderer) {
   Impl& m = *impl_;

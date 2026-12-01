@@ -2274,6 +2274,15 @@ for (int tile = 0; tile< tiles.size();tile++)
     }
 }                        
 }
+  // Path tracing (enable_path_tracer): the tiles are traced instead, each with
+  // its camera, rectangle and instances (TinyPathTracer::render_tiled); the
+  // shadow map and reflection passes are not needed, a segmentation mask is
+  // still rasterized.
+  if (m_pathTracing && !tiles.empty() && orgRenderMode != B3_SEGMENTATION_MASK_RENDERMODE) {
+    if (orgRenderMode != B3_DEFAULT_RENDERMODE && orgRenderMode != B3_USE_SHADOWMAP_RENDERMODE) return;
+    if (get_path_tracer().render_tiled(*this, tiles)) return;
+    m_pathTracing = false;  // it failed and said why: rasterize from now on
+  }
   //	glEnable(GL_DEPTH_TEST);
 
   GLint dims[4];

@@ -45,6 +45,7 @@
 #include "math/tiny/tiny_float_utils.h"
 
 class TinyGLInstancingRenderer;
+struct TinyViewportTile;
 
 enum TinyPathTracerMaterial {
   TINY_MATERIAL_LAMBERTIAN = 0,
@@ -122,6 +123,15 @@ class TinyPathTracer {
   // viewport and draws it there, with depth. False (with the reason in
   // last_error()) if CUDA, NVRTC or the interop are not available.
   bool render(TinyGLInstancingRenderer& renderer);
+  // Tiled rendering, as TinyGLInstancingRenderer::render_scene_internal()
+  // rasterizes tiles (render_scene_tiled, OpenGLUrdfVisualizer::render_tiled:
+  // these call it while path tracing): each tile its rectangle of the viewport
+  // (viewport_dims: x, y from the bottom left, width, height; it may reach past
+  // the viewport), its view and projection matrices, and the instances it shows
+  // (visual_instances; none: all of them). One BVH for all tiles: a tile's rays
+  // skip the instances it does not show. Traced at the viewport's resolution
+  // (scale 1) on one GPU; outside the tiles the viewport keeps what it has.
+  bool render_tiled(TinyGLInstancingRenderer& renderer, const std::vector<TinyViewportTile>& tiles);
 
   // the fraction of the viewport's resolution traced (0.5: half); below 1, the
   // frame is upscaled to the viewport's over time (temporal upscaling, from

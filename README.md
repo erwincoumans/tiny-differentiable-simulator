@@ -180,6 +180,17 @@ help page (`panel.set_help(text)`) and a page of items to click
 (`panel.set_choices("scenes", names, current)`, `panel.take_choice()`), as
 the demo does for its keys and scenes.
 
+Tiled rendering works as it does for the rasterizer: with the path tracer on,
+`renderer.render_scene_tiled(tiles, p.DEFAULT_RENDERMODE)` (and
+`OpenGLUrdfVisualizer.render_tiled()`) traces the `TinyViewportTile`s, each a
+rectangle of the viewport with its own view and projection matrices and the
+instances it shows (`visual_instances`; none listed: all of them). All tiles
+share one BVH: a tile's rays skip the instances it does not show, so
+environments that overlap in space each see only their own. Tiles that show
+everything share the radiance cache; the others keep cells of their own.
+`python/examples/pathtracer_tiled.py` shows the Bistro in a grid of tiles,
+each with a camera of its own (the tile under the mouse flies).
+
 ### MeshCat Visualization
 
 * [MeshCat](https://github.com/rdeits/meshcat), a web-based visualizer that uses WebGL
