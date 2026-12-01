@@ -999,7 +999,7 @@ struct TinyPathTracer::Impl {
   void gbuffer_restir(PtScene& scene, const PtLights& L, const PtFrame& f, PtBuffers& b) {
     const long long pixels = (long long)w * h;
     launch("pt_gbuffer", pixels, {&scene, &L, &f, &b});
-    if (L.lamp_on) {
+    if (L.lamp_on || scene.tri_light_count > 0) {  // ReSTIR: the lamp, or the emissive triangles
       launch("pt_restir_initial", pixels, {&scene, &L, &f, &b});
       launch("pt_restir_reuse", pixels, {&scene, &L, &f, &b});
       std::swap(res_a.ptr, res_b.ptr);

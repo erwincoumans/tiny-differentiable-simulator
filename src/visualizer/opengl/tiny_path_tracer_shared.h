@@ -130,6 +130,7 @@ struct PtReservoir {
   float W;
   float M;
   float target_pdf;
+  int light;  // the emissive triangle (tri_lights' index), or -1 (the lamp)
 };
 
 struct PtBuffers {

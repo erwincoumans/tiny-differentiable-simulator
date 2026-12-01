@@ -623,6 +623,44 @@ __device__ bool sample_tri_light(const PtScene& s, const PtLights& L, float u0, 
   return true;
 }
 
+// ReSTIR's light samples: the lamp's point (u, v), or emissive triangle
+// `light`'s (its point by u, v as sample_tri_light places it). The light a
+// white surface at pos reflects from it, unoccluded, per unit of (u, v)
+// (the lamp's as eval_lamp_unoccluded gives it; a triangle's times its area),
+// with its direction and distance.
+__device__ V3 light_sample_f(const PtScene& s, const PtLights& L, int light, float u, float v, V3 pos, V3 n,
+                             V3& l_dir, float& dist) {
+  if (L.lamp_on != 0) return eval_lamp_unoccluded(L, pos, n, u, v, l_dir, dist);
+  if (light < 0 || light >= s.tri_light_count) return v3(0.f);
+  const float* t = s.tri_lights + 16 * light;
+  const float su = sqrtf(u);
+  const V3 e1 = ld3(t + 3), e2 = ld3(t + 6);
+  const V3 p = ld3(t) + e1 * (su * (1.f - v)) + e2 * (su * v);
+  const V3 to = p - pos;
+  const float d2 = dot(to, to);
+  dist = sqrtf(d2);
+  l_dir = to / fmaxf(dist, 1e-12f);
+  const float cos_s = dot(n, l_dir), cos_l = fabsf(dot(normalize(cross(e1, e2)), l_dir));
+  if (cos_s <= 0.f || cos_l <= 0.f) return v3(0.f);
+  return ld3(t + 9) * (cos_s * cos_l * t[12] / (PT_PI * fmaxf(d2, 1e-12f)));
+}
+// the chance that power sampling picks emissive triangle `light`
+__device__ __forceinline__ float tri_light_pick_pdf(const PtScene& s, int light) {
+  const float total = s.tri_light_cdf[s.tri_light_count - 1];
+  return total > 0.f ? s.tri_lights[16 * light + 13] / total : 0.f;
+}
+// an emissive triangle picked by power (u0 in 0..1), as sample_tri_light does
+__device__ __forceinline__ int pick_tri_light(const PtScene& s, float u0) {
+  const int count = s.tri_light_count;
+  const float x = u0 * s.tri_light_cdf[count - 1];
+  int lo = 0, hi = count - 1;
+  while (lo < hi) {
+    const int mid = (lo + hi) >> 1;
+    if (s.tri_light_cdf[mid] > x) hi = mid; else lo = mid + 1;
+  }
+  return lo;
+}
+
 // one shadowed sample of the lamp (or of the emissive triangles) and one of
 // the sun, from pos (already off the surface): what a white Lambertian
 // surface there reflects
@@ -1036,24 +1074,32 @@ extern "C" __global__ void pt_restir_initial(PtScene s, PtLights L, PtFrame f, P
   const int i = pixel_index(f, px, py);
   if (i < 0) return;
   PtReservoir r;
-  r.light_u = 0.5f; r.light_v = 0.5f; r.w_sum = 0.f; r.W = 0.f; r.M = 0.f; r.target_pdf = 0.f;
+  r.light_u = 0.5f; r.light_v = 0.5f; r.w_sum = 0.f; r.W = 0.f; r.M = 0.f; r.target_pdf = 0.f; r.light = -1;
   if (b.g_mat[i] != MAT_LAMBERTIAN) { b.res_init[i] = r; return; }
   const V3 pos = ld4(b.g_pos, i), n = ld4(b.g_norm, i);
   const V3 pos_off = pos + n * offset_eps(s, pos);
   unsigned rng = rand_init(314159 + f.frame_idx * 10007, py * f.width + px);
   V3 l_dir;
   float l_dist;
+  // 8 candidates: the lamp's points (uniform), or emissive triangles by power
+  // and points on them; each weighed by its light here over its chance
+  const bool lamp = L.lamp_on != 0;
   for (int k = 0; k < 8; ++k) {
+    const int light = lamp ? -1 : pick_tri_light(s, randf(rng));
     const float lu = randf(rng), lv = randf(rng);
-    const float p_hat = luminance(eval_lamp_unoccluded(L, pos_off, n, lu, lv, l_dir, l_dist));
-    r.w_sum += p_hat;
+    const float p_hat = luminance(light_sample_f(s, L, light, lu, lv, pos_off, n, l_dir, l_dist));
+    const float pdf = lamp ? 1.f : tri_light_pick_pdf(s, light);
+    const float w = pdf > 0.f ? p_hat / pdf : 0.f;
+    r.w_sum += w;
     r.M += 1.f;
-    if (r.w_sum > 0.f && randf(rng) * r.w_sum < p_hat) { r.light_u = lu; r.light_v = lv; r.target_pdf = p_hat; }
+    if (r.w_sum > 0.f && randf(rng) * r.w_sum < w) {
+      r.light_u = lu; r.light_v = lv; r.target_pdf = p_hat; r.light = light;
+    }
   }
   if (r.target_pdf > 0.f && r.M > 0.f) {
     r.W = r.w_sum / (r.M * r.target_pdf);
-    eval_lamp_unoccluded(L, pos_off, n, r.light_u, r.light_v, l_dir, l_dist);
-    if (trace_shadow(s, pos_off, l_dir, l_dist)) { r.W = 0.f; r.w_sum = 0.f; }
+    light_sample_f(s, L, r.light, r.light_u, r.light_v, pos_off, n, l_dir, l_dist);
+    if (trace_shadow(s, pos_off, l_dir, lamp ? l_dist : l_dist * 0.999f)) { r.W = 0.f; r.w_sum = 0.f; }
   }
   b.res_init[i] = r;
 }
@@ -1072,7 +1118,7 @@ extern "C" __global__ void pt_restir_reuse(PtScene s, PtLights L, PtFrame f, PtB
   unsigned rng = rand_init(271828 + f.frame_idx * 7907, py * f.width + px);
   const PtReservoir c = b.res_init[i];
   PtReservoir out;
-  out.light_u = c.light_u; out.light_v = c.light_v; out.target_pdf = c.target_pdf;
+  out.light_u = c.light_u; out.light_v = c.light_v; out.target_pdf = c.target_pdf; out.light = c.light;
   out.w_sum = c.target_pdf * c.W * c.M; out.M = c.M; out.W = 0.f;
   V3 l_dir;
   float l_dist;
@@ -1081,12 +1127,12 @@ extern "C" __global__ void pt_restir_reuse(PtScene s, PtLights L, PtFrame f, PtB
     const PtReservoir p = b.res_prev[ry * f.width + rx];
     const float m_prev = fminf(p.M, 20.f);
     if (m_prev > 0.f) {
-      const float p_hat = luminance(eval_lamp_unoccluded(L, pos_off, n, p.light_u, p.light_v, l_dir, l_dist));
+      const float p_hat = luminance(light_sample_f(s, L, p.light, p.light_u, p.light_v, pos_off, n, l_dir, l_dist));
       const float w = p_hat * p.W * m_prev;
       out.w_sum += w;
       out.M += m_prev;
       if (out.w_sum > 0.f && randf(rng) * out.w_sum < w) {
-        out.light_u = p.light_u; out.light_v = p.light_v; out.target_pdf = p_hat;
+        out.light_u = p.light_u; out.light_v = p.light_v; out.target_pdf = p_hat; out.light = p.light;
       }
     }
   }
@@ -1100,12 +1146,12 @@ extern "C" __global__ void pt_restir_reuse(PtScene s, PtLights L, PtFrame f, PtB
     const PtReservoir nb = b.res_init[j];
     const float m_nb = fminf(nb.M, 8.f);
     if (m_nb <= 0.f) continue;
-    const float p_hat = luminance(eval_lamp_unoccluded(L, pos_off, n, nb.light_u, nb.light_v, l_dir, l_dist));
+    const float p_hat = luminance(light_sample_f(s, L, nb.light, nb.light_u, nb.light_v, pos_off, n, l_dir, l_dist));
     const float w = p_hat * nb.W * m_nb;
     out.w_sum += w;
     out.M += m_nb;
     if (out.w_sum > 0.f && randf(rng) * out.w_sum < w) {
-      out.light_u = nb.light_u; out.light_v = nb.light_v; out.target_pdf = p_hat;
+      out.light_u = nb.light_u; out.light_v = nb.light_v; out.target_pdf = p_hat; out.light = nb.light;
     }
   }
   if (out.target_pdf > 0.f && out.M > 0.f) out.W = out.w_sum / (out.M * out.target_pdf);
@@ -1299,43 +1345,40 @@ extern "C" __global__ void pt_shade(PtScene s, PtLights L, PtFrame f, PtBuffers 
     const bool history = f.frame_idx > 0 && reproject(s, f, b, inst0, pos, n0, rx, ry);
     const int spp = history ? 1 : 4;
     V3 direct = v3(0.f);
+    // the lamp or the emissive triangles: ReSTIR's sample (res_final), its
+    // light here, unoccluded, times its weight
     const PtReservoir r = b.res_final[i];
-    if (L.lamp_on != 0 && r.W > 0.f) {
-      V3 l_dir;
-      float l_dist;
-      const V3 irr = eval_lamp_unoccluded(L, pos_off, n0, r.light_u, r.light_v, l_dir, l_dist);
-      if (luminance(irr) > 0.f && !trace_shadow(s, pos_off, l_dir, l_dist)) direct = irr * r.W;
-    }
-    float a, c2;
     const bool emitters = tri_lights_sampled(s, L);
-    if (L.sun_on != 0 && emitters) {
-      // one shadow ray a sample, for the sun or an emitter (sun_or_emitter)
-      for (int k = 0; k < spp; ++k) {
-        float u0, u1, u2, pick;
-        pixel_noise(px, py, f.frame_idx, k == 0 ? 0 : 40 + k, a, c2);
-        white_noise(px, py, f.frame_idx, 20 + 2 * k, u0, u1);
-        white_noise(px, py, f.frame_idx, 21 + 2 * k, u2, pick);
-        const V3 sd = cone(a, c2, ld3(L.sun_dir), L.sun_cos);
-        direct = direct + sun_or_emitter(s, L, pos_off, n0, sd, u0, u1, u2, pick) / (float)spp;
-      }
-    } else if (L.sun_on != 0) {
-      pixel_noise(px, py, f.frame_idx, 0, a, c2);
-      const V3 d = cone(a, c2, ld3(L.sun_dir), L.sun_cos);
-      const float c = dot(n0, d);
-      if (c > 0.f && !trace_shadow(s, pos_off, d, 1e30f)) direct = direct + ld3(L.sun_radiance) * c;
+    V3 res_c = v3(0.f), res_dir = v3(0.f);
+    float res_dist = 0.f;
+    if (r.W > 0.f && (L.lamp_on != 0 || (emitters && r.light >= 0))) {
+      res_c = light_sample_f(s, L, r.light, r.light_u, r.light_v, pos_off, n0, res_dir, res_dist) * r.W;
     }
-    if (emitters && L.sun_on == 0) {
-      for (int k = 0; k < spp; ++k) {
-        float u0, u1, u2, unused;
-        white_noise(px, py, f.frame_idx, 20 + 2 * k, u0, u1);
-        white_noise(px, py, f.frame_idx, 21 + 2 * k, u2, unused);
-        V3 l_dir, c;
-        float d;
-        if (sample_tri_light(s, L, u0, u1, u2, pos_off, n0, l_dir, d, c) &&
-            !trace_shadow(s, pos_off, l_dir, d * 0.999f)) {
-          direct = direct + c / (float)spp;
+    const float res_shadow = L.lamp_on != 0 ? res_dist : res_dist * 0.999f;
+    float a, c2;
+    if (L.sun_on != 0) {
+      pixel_noise(px, py, f.frame_idx, 0, a, c2);
+      const V3 sd = cone(a, c2, ld3(L.sun_dir), L.sun_cos);
+      const float cos_s = dot(n0, sd);
+      const V3 cs = cos_s > 0.f ? ld3(L.sun_radiance) * cos_s : v3(0.f);
+      const float ws = luminance(cs), we = luminance(res_c);
+      if (emitters && we > 0.f) {
+        // one shadow ray, toward the sun or the emitters' sample, chosen in
+        // proportion to what each brings unoccluded (the chosen one's light
+        // over its chance)
+        float pick, unused;
+        white_noise(px, py, f.frame_idx, 21, pick, unused);
+        if (pick * (ws + we) < ws) {
+          if (!trace_shadow(s, pos_off, sd, 1e30f)) direct = direct + cs * ((ws + we) / ws);
+        } else if (!trace_shadow(s, pos_off, res_dir, res_shadow)) {
+          direct = direct + res_c * ((ws + we) / we);
         }
+      } else {
+        if (ws > 0.f && !trace_shadow(s, pos_off, sd, 1e30f)) direct = direct + cs;
+        if (we > 0.f && !trace_shadow(s, pos_off, res_dir, res_shadow)) direct = direct + res_c;
       }
+    } else if (luminance(res_c) > 0.f && !trace_shadow(s, pos_off, res_dir, res_shadow)) {
+      direct = direct + res_c;
     }
     V3 gi_sum = v3(0.f);
     for (int k = 0; k < spp; ++k) {
