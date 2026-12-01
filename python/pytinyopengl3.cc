@@ -430,6 +430,13 @@ PYBIND11_MODULE(pytinyopengl3, m) {
       .def("draw_grid", (void (TinyOpenGL3App::*)(DrawGridData)) & TinyOpenGL3App::draw_grid)
       .def("draw_text_3d", (void (TinyOpenGL3App::*)(const char*, float [3], float[4], float[4], float, int)) &TinyOpenGL3App::draw_text_3d)
       .def("draw_text_3d", (void (TinyOpenGL3App::*)(const char*, float, float, float, float)) &TinyOpenGL3App::draw_text_3d)
+      .def("draw_text",
+           [](TinyOpenGL3App& app, const std::string& text, int x, int y, float size, std::array<float, 4> color) {
+               app.draw_text(text.c_str(), x, y, size, color.data());
+           },
+           py::arg("text"), py::arg("x"), py::arg("y"), py::arg("size") = 0.3f,
+           py::arg("color") = std::array<float, 4>{1.f, 1.f, 1.f, 1.f},
+           "2D text over the frame: x, y in pixels from the top left, a font of 64 * size pixels")
       .def_readwrite("renderer",&TinyOpenGL3App::m_renderer)
       .def_readwrite("window",&TinyOpenGL3App::m_window)
       ;
@@ -803,6 +810,10 @@ PYBIND11_MODULE(pytinyopengl3, m) {
            "a parallelogram lamp, emitting toward cross(edge_u, edge_v)")
       .def("disable_lamp", &TinyPathTracer::disable_lamp)
       .def("set_default_lights", &TinyPathTracer::set_default_lights, py::arg("sun") = 1.f, py::arg("sky") = 1.f)
+      .def("set_background", [tv](TinyPathTracer& t, V3 tl, V3 tr, V3 bl, V3 br) { t.set_background(tv(tl), tv(tr), tv(bl), tv(br)); },
+           py::arg("top_left"), py::arg("top_right"), py::arg("bottom_left"), py::arg("bottom_right"),
+           "what camera rays that miss show instead of the sky (linear RGB, interpolated between the corners)")
+      .def("disable_background", &TinyPathTracer::disable_background)
       .def("reset", &TinyPathTracer::reset, "drop the accumulated history")
       .def_property_readonly("frame_index", &TinyPathTracer::frame_index)
       .def_property_readonly("width", &TinyPathTracer::width)

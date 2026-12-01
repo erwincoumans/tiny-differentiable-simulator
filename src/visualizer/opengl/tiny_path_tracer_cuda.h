@@ -231,8 +231,31 @@ __device__ __forceinline__ void tri_points(const PtScene& s, int tri, V3& a, V3&
   c = ld3(s.vertices + 9 * tv[2]);
 }
 
+__device__ __forceinline__ int wrap_index(int i, int n) {
+  const int r = i % n;
+  return r < 0 ? r + n : r;
+}
+
+// Whether the triangle's texture is opaque at the hit (u, v): an RGBA
+// texture's alpha below 0.5 is a hole (nearest texel).
+__device__ bool opaque_at(const PtScene& s, int tex, int tri, float u, float v) {
+  const int* tv = s.tri_vertices + 3 * tri;
+  const float* a = s.vertices + 9 * tv[0];
+  const float* b = s.vertices + 9 * tv[1];
+  const float* c = s.vertices + 9 * tv[2];
+  const float w0 = 1.f - u - v;
+  float tu = a[7] * w0 + b[7] * u + c[7] * v, tv_ = a[8] * w0 + b[8] * u + c[8] * v;
+  const PtTexture t = s.textures[tex];
+  if (t.width <= 0 || t.height <= 0) return true;
+  if (!(fabsf(tu) < 1e6f)) tu = 0.f;
+  if (!(fabsf(tv_) < 1e6f)) tv_ = 0.f;
+  const int x = wrap_index((int)floorf(tu * t.width), t.width), y = wrap_index((int)floorf(tv_ * t.height), t.height);
+  return (s.texels[t.offset + y * t.width + x] >> 24) >= 128u;
+}
+
 // A shape's BVH: internal nodes node_offset .. node_offset + n - 2, leaves
 // after them, a triangle each. any: stop at the first hit (shadow rays).
+// Hits in an alpha-tested texture's holes do not count.
 template <bool any>
 __device__ bool blas_trace(const PtScene& s, const PtShape& sh, V3 o, V3 d, Hit& hit, int inst) {
   const int n = sh.num_tris;
@@ -251,7 +274,8 @@ __device__ bool blas_trace(const PtScene& s, const PtShape& sh, V3 o, V3 d, Hit&
       V3 a, b, c;
       tri_points(s, tri, a, b, c);
       float t, u, v;
-      if (ray_triangle(o, d, a, b, c, hit.t, t, u, v)) {
+      if (ray_triangle(o, d, a, b, c, hit.t, t, u, v) &&
+          (!sh.alpha_test || opaque_at(s, sh.texture, tri, u, v))) {
         hit.t = t; hit.inst = inst; hit.prim = tri; hit.b1 = u; hit.b2 = v;
         if (any) return true;
       }
@@ -352,10 +376,6 @@ __device__ __forceinline__ bool trace_shadow(const PtScene& s, V3 ro, V3 rd, flo
 
 // Textures as pytinyopengl3 samples them: repeating, bilinear (or nearest),
 // rows from v = 0 up; the texels are sRGB, filtered here in linear.
-__device__ __forceinline__ int wrap_index(int i, int n) {
-  const int r = i % n;
-  return r < 0 ? r + n : r;
-}
 __device__ __forceinline__ V3 texel(const PtScene& s, const PtTexture& t, int x, int y) {
   const unsigned c = s.texels[t.offset + y * t.width + x];
   return v3(s.srgb_lut[c & 255u], s.srgb_lut[(c >> 8) & 255u], s.srgb_lut[(c >> 16) & 255u]);
@@ -627,7 +647,16 @@ __device__ __forceinline__ V3 camera_ray(const PtCamera& c, float x, float y) {
 // Passes 1-3: G-buffer, radiance cache, ReSTIR DI
 // ---------------------------------------------------------------------------
 R"TINYPT(
-// a miss stores the sky (with the sun's disc) as its albedo, which the
+// what a camera ray that misses shows: the background (its corners top
+// left, top right, bottom left, bottom right, interpolated across the frame),
+// or else the sky with the sun's disc
+__device__ __forceinline__ V3 camera_miss(const PtLights& L, const PtFrame& f, V3 rd, float x, float y) {
+  if (L.bg_on == 0) return sky_with_sun(L, rd);
+  const float u = fminf(fmaxf(x / f.width, 0.f), 1.f), v = fminf(fmaxf(y / f.height, 0.f), 1.f);
+  return lerp3(lerp3(ld3(L.bg), ld3(L.bg + 3), u), lerp3(ld3(L.bg + 6), ld3(L.bg + 9), u), v);
+}
+
+// a miss stores what the camera sees there as its albedo, which the
 // composite shows
 extern "C" __global__ void pt_gbuffer(PtScene s, PtLights L, PtFrame f, PtBuffers b) {
   int px, py;
@@ -639,7 +668,7 @@ extern "C" __global__ void pt_gbuffer(PtScene s, PtLights L, PtFrame f, PtBuffer
   if (h.inst < 0) {
     st4(b.g_pos, i, v3(0.f));
     st4(b.g_norm, i, v3(0.f));
-    st4(b.g_albedo, i, sky_with_sun(L, rd));
+    st4(b.g_albedo, i, camera_miss(L, f, rd, px + f.jitter_x, py + f.jitter_y));
     b.g_depth[i] = -1.f;
     b.g_inst[i] = -1;
     b.g_mat[i] = -1;
@@ -947,9 +976,11 @@ extern "C" __global__ void pt_temporal(PtScene s, PtFrame f, PtBuffers b) {
   const float l_d = luminance(d_in);
   int rx = px, ry = py;
   const bool valid = f.frame_idx > 0 && reproject(s, f, b, b.g_inst[i], ld4(b.g_pos, i), ld4(b.g_norm, i), rx, ry);
+  const V3 a_in = ld4(b.g_albedo, i);
   if (!valid) {
     st4(b.hist_diff, i, d_in);
     st4(b.hist_spec, i, s_in);
+    st4(b.hist_albedo, i, a_in);
     b.hist_mom[2 * i] = l_d;
     b.hist_mom[2 * i + 1] = l_d * l_d;
     b.hist_len[i] = 1.f;
@@ -965,6 +996,9 @@ extern "C" __global__ void pt_temporal(PtScene s, PtFrame f, PtBuffers b) {
   const float alpha_s = fmaxf(1.f / n_s, 0.025f);
   st4(b.hist_diff, i, ld4(b.prev_hist_diff, j) * (1.f - alpha) + d_in * alpha);
   st4(b.hist_spec, i, ld4(b.prev_hist_spec, j) * (1.f - alpha_s) + s_in * alpha_s);
+  // the albedo too, which the composite multiplies in: textures and edges, averaged over the jittered frames,
+  // are anti-aliased (one sample a frame would leave a fine texture's weave flickering)
+  st4(b.hist_albedo, i, ld4(b.prev_hist_albedo, j) * (1.f - alpha) + a_in * alpha);
   const float m1 = b.prev_hist_mom[2 * j] * (1.f - alpha) + l_d * alpha;
   const float m2 = b.prev_hist_mom[2 * j + 1] * (1.f - alpha) + l_d * l_d * alpha;
   b.hist_mom[2 * i] = m1;
@@ -1029,7 +1063,7 @@ extern "C" __global__ void pt_composite(PtFrame f, PtBuffers b, const float* fin
   if (i < 0) return;
   const int mt = b.g_mat[i];
   V3 lin = ld4(b.g_albedo, i);
-  if (mt == MAT_LAMBERTIAN) lin = mul(lin, ld4(final_diff, i));
+  if (mt == MAT_LAMBERTIAN) lin = mul(ld4(b.hist_albedo, i), ld4(final_diff, i));
   else if (mt >= 0) lin = ld4(b.hist_spec, i);
   lin = lin * f.exposure;
   if (f.tonemap == TONEMAP_ACES) lin = v3(aces(lin.x), aces(lin.y), aces(lin.z));

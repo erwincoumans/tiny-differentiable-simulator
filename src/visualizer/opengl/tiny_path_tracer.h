@@ -17,7 +17,8 @@
 //   instance buffer, every frame; an instance of alpha 0 is not traced;
 // - the shapes' textures (read back from OpenGL when the scene changes),
 //   sampled as the rasterizer does: instance color times texel, repeating,
-//   bilinear;
+//   bilinear; an RGBA texture's alpha below 0.5 is a hole that rays pass
+//   (register_texture_rgba(), map_d in .mtl files);
 // - each shape's material, set_shape_material(): Lambertian (default), metal
 //   (param: fuzz), glass (param: index of refraction) or emissive (radiance).
 //   tiny_load_obj_shapes() (tiny_obj_shapes.h) sets them from .mtl files.
@@ -78,6 +79,7 @@ struct TinyPathTracerTextureDesc {
   int height{0};
   bool filtering{true};
   int version{0};
+  bool alpha{false};  // RGBA: alpha below 0.5 is a hole
 };
 
 struct TinyPathTracerScene {
@@ -125,6 +127,11 @@ class TinyPathTracer {
   // back to the default: a sun 50 degrees up and a sky, about the camera's up
   // axis, scaled by sun and sky
   void set_default_lights(float sun = 1.f, float sky = 1.f);
+  // What camera rays that miss show, instead of the sky (which still lights
+  // the scene): a gradient between the frame's corners (linear RGB).
+  void set_background(const ::TINY::TinyVector3f& top_left, const ::TINY::TinyVector3f& top_right,
+                      const ::TINY::TinyVector3f& bottom_left, const ::TINY::TinyVector3f& bottom_right);
+  void disable_background();
 
   // drops the accumulated history (temporal accumulation, the radiance cache)
   void reset();

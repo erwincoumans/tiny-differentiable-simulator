@@ -24,7 +24,7 @@ struct PtShape {
   int material;
   float param;
   float emission[3];
-  int pad;
+  int alpha_test;
 };
 
 struct PtTexture {
@@ -78,6 +78,8 @@ struct PtLights {
   float lamp_n[3];
   float lamp_area;
   float lamp_emit[3];
+  int bg_on;
+  float bg[12];
 };
 
 struct PtCamera {
@@ -140,6 +142,8 @@ struct PtBuffers {
   float* hist_mom;
   float* hist_len;
   float* var;
+  const float* prev_hist_albedo;
+  float* hist_albedo;
   unsigned long long* sharc_keys;
   float* sharc_rad;
   float* sharc_hist;

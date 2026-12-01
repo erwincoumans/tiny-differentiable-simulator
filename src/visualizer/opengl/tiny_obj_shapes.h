@@ -24,13 +24,17 @@ struct TinyObjShape {
 };
 
 // Loads an OBJ file with tinyobjloader, its .mtl and the materials' map_Kd
-// images (stb_image) into renderer shapes and textures, and sets each shape's
+// images (stb_image) into renderer shapes and textures (RGBA where an image
+// has an alpha channel with holes, or a map_d mask, which the path tracer
+// cuts out), and sets each shape's
 // path tracer material (TinyGLInstancingRenderer::set_shape_material()) from
 // its .mtl material:
 //   Ke above 0                                -> emissive, radiance Ke
 //   d (dissolve) below 1, or illum 4, 6, 7, 9 -> glass, index of refraction Ni
 //                                                (1.5 when Ni is not above 1)
-//   Pm (metallic) above 0.5, or illum 3       -> metal, fuzz Pr (roughness)
+//   Pm (metallic) above 0.5, or illum 3, 5    -> metal, fuzz Pr (roughness); with
+//                                                illum 3, 5 and Ks above Kd, of
+//                                                color Ks (a mirror)
 //   otherwise                                 -> Lambertian
 // The shapes have no instances yet. Returns an empty list if the file cannot
 // be read.

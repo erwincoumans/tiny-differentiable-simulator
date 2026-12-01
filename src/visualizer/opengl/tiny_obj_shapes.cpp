@@ -27,12 +27,57 @@ void path_tracer_material(const tinyobj::material_t& m, TinyObjShape& out) {
   } else if (m.dissolve < 1.f || m.illum == 4 || m.illum == 6 || m.illum == 7 || m.illum == 9) {
     out.material = TINY_MATERIAL_GLASS;
     out.param = m.ior > 1.f ? m.ior : 1.5f;
-  } else if (m.metallic > 0.5f || m.illum == 3) {
+  } else if (m.metallic > 0.5f || m.illum == 3 || m.illum == 5) {
     out.material = TINY_MATERIAL_METAL;
     out.param = m.roughness < 0.f ? 0.f : (m.roughness > 1.f ? 1.f : m.roughness);
+    // a classic mirror (illum 3, 5) has its color in Ks, its Kd near black
+    const float ks = std::max(m.specular[0], std::max(m.specular[1], m.specular[2]));
+    const float kd = std::max(m.diffuse[0], std::max(m.diffuse[1], m.diffuse[2]));
+    if (m.metallic <= 0.5f && ks > kd) {
+      for (int a = 0; a < 3; ++a) out.color[a] = linear_to_srgb(m.specular[a]);
+    }
   } else {
     out.material = TINY_MATERIAL_LAMBERTIAN;
   }
+}
+
+// A map_Kd image as a renderer texture: RGBA when it has an alpha channel or
+// a map_d mask (alpha below 0.5 is a hole to the path tracer), else RGB.
+int load_texture(TinyGLInstancingRenderer& renderer, const std::string& file, const std::string& mask,
+                 const std::string& obj_filename) {
+  int width = 0, height = 0, channels = 0;
+  unsigned char* rgba = stbi_load(file.c_str(), &width, &height, &channels, 4);
+  if (!rgba) {
+    fprintf(stderr, "tiny_load_obj_shapes(%s): cannot read %s\n", obj_filename.c_str(), file.c_str());
+    return -1;
+  }
+  const size_t n = size_t(width) * height;
+  if (!mask.empty()) {
+    int mw = 0, mh = 0, mc = 0;
+    unsigned char* m = stbi_load(mask.c_str(), &mw, &mh, &mc, 1);
+    if (m && mw > 0 && mh > 0) {
+      // the mask's texel at each texel (nearest), whatever its size
+      for (int y = 0; y < height; ++y)
+        for (int x = 0; x < width; ++x)
+          rgba[4 * (size_t(y) * width + x) + 3] = m[size_t(y * mh / height) * mw + size_t(x * mw / width)];
+    } else {
+      fprintf(stderr, "tiny_load_obj_shapes(%s): cannot use the mask %s\n", obj_filename.c_str(), mask.c_str());
+    }
+    if (m) stbi_image_free(m);
+  }
+  bool holes = false;
+  for (size_t i = 0; i < n && !holes; ++i) holes = rgba[4 * i + 3] < 128;
+  int index;
+  if (holes) {
+    index = renderer.register_texture_rgba(rgba, width, height);
+  } else {
+    std::vector<unsigned char> rgb(3 * n);
+    for (size_t i = 0; i < n; ++i)
+      for (int c = 0; c < 3; ++c) rgb[3 * i + c] = rgba[4 * i + c];
+    index = renderer.register_texture(rgb.data(), width, height);
+  }
+  stbi_image_free(rgba);
+  return index;
 }
 
 }  // namespace
@@ -93,21 +138,21 @@ std::vector<TinyObjShape> tiny_load_obj_shapes(TinyGLInstancingRenderer& rendere
         const tinyobj::material_t& mat = materials[m];
         out.material_name = mat.name;
         for (int a = 0; a < 3; ++a) out.color[a] = linear_to_srgb(mat.diffuse[a]);
-        path_tracer_material(mat, out);
+        path_tracer_material(mat, out);  // after the color, which a mirror replaces
         if (!mat.diffuse_texname.empty()) {
-          const std::string file = std::string(basepath) + mat.diffuse_texname;
-          auto t = textures.find(file);
+          std::string name = mat.diffuse_texname;
+#ifndef _WIN32
+          std::replace(name.begin(), name.end(), '\\', '/');  // .mtl files written on Windows
+#endif
+          const std::string file = std::string(basepath) + name;
+          std::string mask_name = mat.alpha_texname;
+#ifndef _WIN32
+          std::replace(mask_name.begin(), mask_name.end(), '\\', '/');
+#endif
+          const std::string mask = mask_name.empty() ? std::string() : std::string(basepath) + mask_name;
+          auto t = textures.find(file + "|" + mask);
           if (t == textures.end()) {
-            int width = 0, height = 0, channels = 0;
-            unsigned char* image = stbi_load(file.c_str(), &width, &height, &channels, 3);
-            int index = -1;
-            if (image) {
-              index = renderer.register_texture(image, width, height);
-              stbi_image_free(image);
-            } else {
-              fprintf(stderr, "tiny_load_obj_shapes(%s): cannot read %s\n", obj_filename.c_str(), file.c_str());
-            }
-            t = textures.emplace(file, index).first;
+            t = textures.emplace(file + "|" + mask, load_texture(renderer, file, mask, obj_filename)).first;
           }
           out.texture = t->second;
         }

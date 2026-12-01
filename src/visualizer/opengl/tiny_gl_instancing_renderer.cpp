@@ -219,6 +219,7 @@ struct InternalTextureHandle {
   int m_height;
   int m_enableFiltering;
   int m_version;  // counts update_texture() calls, for TinyPathTracer
+  int m_channels;  // 3: RGB, 4: RGBA (register_texture_rgba)
 };
 
 struct TinyPublicGraphicsInstanceData {
@@ -1055,6 +1056,15 @@ void TinyGLInstancingRenderer::remove_texture(int textureIndex) {
   }
 }
 
+int TinyGLInstancingRenderer::register_texture_rgba(const unsigned char* texels,
+                                                    int width, int height,
+                                                    bool flipPixelsY) {
+  const int index = register_texture(nullptr, width, height, flipPixelsY);
+  m_data->m_textureHandles[index].m_channels = 4;
+  if (texels) update_texture(index, texels, flipPixelsY);
+  return index;
+}
+
 int TinyGLInstancingRenderer::register_texture(const unsigned char* texels,
                                                int width, int height,
                                                bool flipPixelsY) {
@@ -1074,6 +1084,7 @@ int TinyGLInstancingRenderer::register_texture(const unsigned char* texels,
   h.m_height = height;
   h.m_enableFiltering = true;
   h.m_version = 0;
+  h.m_channels = 3;
   m_data->m_textureHandles.push_back(h);
   if (texels) {
     update_texture(textureIndex, texels, flipPixelsY);
@@ -1104,28 +1115,27 @@ void TinyGLInstancingRenderer::update_texture(int textureIndex,
     glBindTexture(GL_TEXTURE_2D, h.m_glTexture);
     assert(glGetError() == GL_NO_ERROR);
 
+    const int channels = h.m_channels == 4 ? 4 : 3;
+    const GLenum format = channels == 4 ? GL_RGBA : GL_RGB;
     if (flipPixelsY) {
       // textures need to be flipped for OpenGL...
       std::vector<unsigned char> flippedTexels;
-      flippedTexels.resize(h.m_width * h.m_height * 3);
+      const size_t row = size_t(h.m_width) * channels;
+      flippedTexels.resize(row * h.m_height);
 
       for (int j = 0; j < h.m_height; j++) {
-        for (int i = 0; i < h.m_width; i++) {
-          flippedTexels[(i + j * h.m_width) * 3] =
-              texels[(i + (h.m_height - 1 - j) * h.m_width) * 3];
-          flippedTexels[(i + j * h.m_width) * 3 + 1] =
-              texels[(i + (h.m_height - 1 - j) * h.m_width) * 3 + 1];
-          flippedTexels[(i + j * h.m_width) * 3 + 2] =
-              texels[(i + (h.m_height - 1 - j) * h.m_width) * 3 + 2];
-        }
+        memcpy(&flippedTexels[row * j], &texels[row * (h.m_height - 1 - j)], row);
       }
 
-      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, h.m_width, h.m_height, 0, GL_RGB,
+      glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+      glTexImage2D(GL_TEXTURE_2D, 0, format, h.m_width, h.m_height, 0, format,
                    GL_UNSIGNED_BYTE, &flippedTexels[0]);
     } else {
-      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, h.m_width, h.m_height, 0, GL_RGB,
+      glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+      glTexImage2D(GL_TEXTURE_2D, 0, format, h.m_width, h.m_height, 0, format,
                    GL_UNSIGNED_BYTE, &texels[0]);
     }
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
     assert(glGetError() == GL_NO_ERROR);
     h.m_version++;
     if (h.m_enableFiltering) {
@@ -3374,5 +3384,6 @@ void TinyGLInstancingRenderer::get_path_tracer_scene(TinyPathTracerScene& scene)
     d.height = h.m_height;
     d.filtering = h.m_enableFiltering != 0;
     d.version = h.m_version;
+    d.alpha = h.m_channels == 4;
   }
 }

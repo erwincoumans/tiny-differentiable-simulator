@@ -131,6 +131,11 @@ app.renderer.path_tracer.set_lamp(corner, edge_u, edge_v, radiance)
 ```
 
 `examples/opengl_pathtracer_cornell.cpp` is a C++ example, without Python.
+`python/examples/pathtracer_casual_effects.py` is a viewer with free flight
+(WASD/QE, mouse) and a menu of scenes: models from Morgan McGuire's Computer
+Graphics Archive (the cube, the Cornell box, Crytek Sponza, the Mori knob),
+downloaded on first use into `~/.cache/tinyopengl3/casual-effects`, and the
+Cornell box with vehicles from `data/cornell`.
 
 ### MeshCat Visualization
 

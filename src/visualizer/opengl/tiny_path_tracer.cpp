@@ -183,6 +183,8 @@ struct TinyPathTracer::Impl {
   PtLights lights{};
   bool default_lights{true};
   float default_sun{1.f}, default_sky{1.f};
+  bool background_on{false};
+  float background[12]{};
   int lights_axis{-1};
 
   // the scene's static part: shapes, triangles, their BVHs, textures
@@ -222,7 +224,7 @@ struct TinyPathTracer::Impl {
   DeviceBuffer g_albedo, g_depth, g_mat;
   DeviceBuffer res_init, res_a, res_b;
   DeviceBuffer curr_diff, curr_spec;
-  DeviceBuffer hist_diff[2], hist_spec[2], hist_mom[2], hist_len[2];
+  DeviceBuffer hist_diff[2], hist_spec[2], hist_mom[2], hist_len[2], hist_albedo[2];
   DeviceBuffer var_a, var_b, den_a, den_b;
   const float* final_diff{nullptr};
 
@@ -272,7 +274,8 @@ struct TinyPathTracer::Impl {
     std::string source = tiny_pt_shared_source;
     source += "\n";
     for (const char* piece : tiny_path_tracer_cuda_sources) source += piece;
-    const Nvrtc& nvrtc = Nvrtc::get();
+    const Nvrtc* nvrtc_ = &Nvrtc::get();  // a static instance
+    const Nvrtc& nvrtc = *nvrtc_;
     const int cc = driver->compute_capability();
     const std::vector<std::string> options = {"-DTINY_PATH_TRACER=1"};
     std::string key = std::to_string(cc) + "-" + std::to_string(nvrtc.version());
@@ -492,9 +495,11 @@ struct TinyPathTracer::Impl {
       s.kind = -1;
       s.vertex_offset = d.vertex_offset;
       s.texture = (d.texture >= 0 && d.texture < int(sc.textures.size())) ? d.texture : -1;
+      s.alpha_test = (s.texture >= 0 && sc.textures[s.texture].alpha) ? 1 : 0;
       s.material = d.material;
       s.param = d.param;
       for (int a = 0; a < 3; ++a) s.emission[a] = d.emission[a];
+      if (d.num_instances <= 0) continue;  // nothing draws it: no BVH, no texture
       if (d.sphere) {
         s.kind = 1;
         continue;
@@ -556,7 +561,7 @@ struct TinyPathTracer::Impl {
     glPixelStorei(GL_PACK_ALIGNMENT, 4);
     for (size_t i = 0; i < sc.textures.size(); ++i) {
       bool used = false;
-      for (const auto& s : shapes) used |= s.texture == int(i);
+      for (const auto& s : shapes) used |= s.kind >= 0 && s.texture == int(i);
       const TinyPathTracerTextureDesc& d = sc.textures[i];
       if (!used || !d.gl_texture || !glIsTexture(d.gl_texture)) continue;
       glBindTexture(GL_TEXTURE_2D, d.gl_texture);
@@ -676,6 +681,7 @@ struct TinyPathTracer::Impl {
       g_inst[k].reserve(d, n * 4);
       hist_diff[k].reserve(d, n * 16);
       hist_spec[k].reserve(d, n * 16);
+      hist_albedo[k].reserve(d, n * 16);
       hist_mom[k].reserve(d, n * 8);
       hist_len[k].reserve(d, n * 4);
     }
@@ -722,6 +728,8 @@ struct TinyPathTracer::Impl {
     b.hist_mom = hist_mom[1 - hi].as<float>();
     b.hist_len = hist_len[1 - hi].as<float>();
     b.var = var_a.as<float>();
+    b.prev_hist_albedo = hist_albedo[hi].as<float>();
+    b.hist_albedo = hist_albedo[1 - hi].as<float>();
     b.sharc_keys = sharc_keys.as<unsigned long long>();
     b.sharc_rad = sharc_rad.as<float>();
     b.sharc_hist = sharc_hist.as<float>();
@@ -761,7 +769,9 @@ struct TinyPathTracer::Impl {
     f.jitter_x = halton(frame_idx % 16 + 1, 2);
     f.jitter_y = halton(frame_idx % 16 + 1, 3);
     const long long pixels = (long long)w * h;
-    const PtLights& L = lights;
+    PtLights L = lights;
+    L.bg_on = background_on ? 1 : 0;
+    for (int k = 0; k < 12; ++k) L.bg[k] = background[k];
     PtBuffers b = buffers();
 
     // 1. G-buffer
@@ -811,6 +821,7 @@ struct TinyPathTracer::Impl {
   void composite(unsigned* rgba, float* depth) {
     PtBuffers b = buffers();
     b.hist_spec = hist_spec[hi].as<float>();
+    b.hist_albedo = hist_albedo[hi].as<float>();
     PtFrame f = last_frame;
     const float* fd = final_diff;
     launch("pt_composite", (long long)w * h, {&f, &b, &fd, &rgba, &depth});
@@ -1165,6 +1176,23 @@ void TinyPathTracer::set_default_lights(float sun, float sky) {
   impl_->default_sun = sun;
   impl_->default_sky = sky;
   impl_->lights_axis = -1;
+  impl_->reset();
+}
+
+void TinyPathTracer::set_background(const ::TINY::TinyVector3f& top_left, const ::TINY::TinyVector3f& top_right,
+                                    const ::TINY::TinyVector3f& bottom_left,
+                                    const ::TINY::TinyVector3f& bottom_right) {
+  Impl& m = *impl_;
+  m.background_on = true;
+  copy3(m.background, top_left);
+  copy3(m.background + 3, top_right);
+  copy3(m.background + 6, bottom_left);
+  copy3(m.background + 9, bottom_right);
+  m.reset();
+}
+
+void TinyPathTracer::disable_background() {
+  impl_->background_on = false;
   impl_->reset();
 }
 
