@@ -823,17 +823,20 @@ extern "C" __global__ void pt_gbuffer(PtScene s, PtLights L, PtFrame f, PtBuffer
 }
 
 // A path of up to 4 diffuse vertices (metal and glass redirect it without
-// making one) from one pixel of each SHARC_TILE x SHARC_TILE tile. Its tail is
-// the cache at the 5th vertex, or the sky; every vertex's white-surface
-// radiance is added to its cell: the first vertex's at the distance along the
-// path (a surface in a mirror is as far as it looks), the others' at their
-// distance from the camera, which is how the shading looks them up. A sample
-// over 4 times the firefly clamp is scaled down to that, since a cell that
-// caught one would show as a bright square for frames.
+// making one) from one pixel of each SHARC_TILE x SHARC_TILE tile (of the tile
+// rows f.tile_y0 .. f.tile_y1). Its tail is the cache at the 5th vertex, or
+// the sky; every vertex's white-surface radiance is a sample of its cell,
+// written to b.sharc_samples for pt_sharc_insert: the first vertex's at the
+// distance along the path (a surface in a mirror is as far as it looks), the
+// others' at their distance from the camera, which is how the shading looks
+// them up. A sample over 4 times the firefly clamp is scaled down to that,
+// since a cell that caught one would show as a bright square for frames.
 extern "C" __global__ void pt_sharc_update(PtScene s, PtLights L, PtFrame f, PtBuffers b) {
   const int tw = (f.width + SHARC_TILE - 1) / SHARC_TILE, th = (f.height + SHARC_TILE - 1) / SHARC_TILE;
-  const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= tw * th) return;
+  const int i = f.tile_y0 * tw + blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= min(f.tile_y1, th) * tw) return;
+  float4* rec = reinterpret_cast<float4*>(b.sharc_samples) + 12 * i;
+  for (int k = 0; k < 4; ++k) rec[3 * k + 1] = make_float4(0.f, 0.f, 0.f, 0.f);
   const int px = (i % tw) * SHARC_TILE + f.frame_idx % SHARC_TILE;
   const int py = (i / tw) * SHARC_TILE + (f.frame_idx / SHARC_TILE) % SHARC_TILE;
   if (px >= f.width || py >= f.height) return;
@@ -895,9 +898,41 @@ extern "C" __global__ void pt_sharc_update(PtScene s, PtLights L, PtFrame f, PtB
     V3 e = D[k] + incoming;
     const float le = luminance(e);
     if (f.clamp_indirect > 0.f && le > 4.f * f.clamp_indirect) e = e * (4.f * f.clamp_indirect / le);
-    sharc_insert(P[k], N[k], R[k], e, b);
+    rec[3 * k] = make_float4(P[k].x, P[k].y, P[k].z, R[k]);
+    rec[3 * k + 1] = make_float4(N[k].x, N[k].y, N[k].z, 1.f);
+    rec[3 * k + 2] = make_float4(e.x, e.y, e.z, 0.f);
     incoming = mul(A[k], e);
   }
+}
+
+// the cache paths' samples (count vertices, of all tiles) into the cache
+extern "C" __global__ void pt_sharc_insert(PtBuffers b, int count) {
+  const int j = blockIdx.x * blockDim.x + threadIdx.x;
+  if (j >= count) return;
+  const float4* rec = reinterpret_cast<const float4*>(b.sharc_samples) + 3 * j;
+  const float4 q1 = rec[1];
+  if (q1.w <= 0.f) return;
+  const float4 q0 = rec[0], q2 = rec[2];
+  sharc_insert(v3(q0.x, q0.y, q0.z), v3(q1.x, q1.y, q1.z), q0.w, v3(q2.x, q2.y, q2.z), b);
+}
+
+// A hash of n 32-bit words (a sum of mixed (word, index) pairs, so the order
+// the threads add them in does not matter), added to *out: whether the
+// vertices changed since the last frame.
+extern "C" __global__ void pt_hash_words(const unsigned* words, long long n, unsigned long long* out) {
+  unsigned long long h = 0ull;
+  const long long stride = (long long)gridDim.x * blockDim.x;
+  for (long long k = (long long)blockIdx.x * blockDim.x + threadIdx.x; k < n; k += stride) {
+    unsigned long long x = ((unsigned long long)words[k] << 32) ^ ((unsigned long long)k * 0x9E3779B97F4A7C15ull);
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdull;
+    x ^= x >> 33;
+    x *= 0xc4ceb9fe1a85ec53ull;
+    x ^= x >> 33;
+    h += x;
+  }
+  for (int off = 16; off > 0; off >>= 1) h += __shfl_xor_sync(0xffffffffu, h, off);
+  if ((threadIdx.x & 31) == 0) atomicAdd(out, h);
 }
 
 // blend each cell's samples from this frame in, over up to 20 frames; count
@@ -1145,17 +1180,40 @@ __device__ V3 specular_radiance(const PtScene& s, const PtLights& L, const PtFra
 // Lambertian pixels: what a white surface there reflects (direct light, then
 // one diffuse bounce into the cache or the sky), the albedo applied in the
 // composite. Metal, glass and lamps: their radiance (specular_radiance()).
+// a pixel's shading: its diffuse light and its specular light (at most one
+// of them is not 0), or, on the second of two GPUs, their sum, packed
+__device__ __forceinline__ void shade_out(const PtBuffers& b, int i, V3 diff, V3 spec) {
+  if (b.shade_packed) {
+    st4(b.shade_packed, i, diff + spec);
+  } else {
+    st4(b.curr_diff, i, diff);
+    st4(b.curr_spec, i, spec);
+  }
+}
+
+// the second GPU's packed shading (rows f.shade_y0 .. f.shade_y1) back into
+// curr_diff and curr_spec: Lambertian pixels' is diffuse, the others' specular
+extern "C" __global__ void pt_unpack_shade(PtFrame f, PtBuffers b, const float* packed) {
+  const int i = f.shade_y0 * f.width + blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= f.shade_y1 * f.width) return;
+  const V3 v = ld4(packed, i);
+  const bool diffuse = b.g_mat[i] == MAT_LAMBERTIAN;
+  st4(b.curr_diff, i, diffuse ? v : v3(0.f));
+  st4(b.curr_spec, i, diffuse ? v3(0.f) : v);
+}
+
 extern "C" __global__ void pt_shade(PtScene s, PtLights L, PtFrame f, PtBuffers b) {
-  int px, py;
-  const int i = pixel_index(f, px, py);
-  if (i < 0) return;
+  // the rows f.shade_y0 .. f.shade_y1
+  const int i = f.shade_y0 * f.width + blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= f.shade_y1 * f.width) return;
+  const int px = i % f.width, py = i / f.width;
   const int mtype = b.g_mat[i];
-  if (mtype < 0) { st4(b.curr_diff, i, v3(0.f)); st4(b.curr_spec, i, v3(0.f)); return; }
+  if (mtype < 0) { shade_out(b, i, v3(0.f), v3(0.f)); return; }
   const int inst0 = b.g_inst[i];
   const PtShape& sh0 = s.shapes[s.inst_shape[inst0]];
   const V3 pos = ld4(b.g_pos, i), n0 = ld4(b.g_norm, i);
   unsigned rng = rand_init(555123 + f.frame_idx * 12997, py * f.width + px);
-  if (mtype == MAT_EMISSIVE) { st4(b.curr_diff, i, v3(0.f)); st4(b.curr_spec, i, ld3(sh0.emission)); return; }
+  if (mtype == MAT_EMISSIVE) { shade_out(b, i, v3(0.f), ld3(sh0.emission)); return; }
 
   if (mtype == MAT_LAMBERTIAN) {
     const V3 pos_off = pos + n0 * offset_eps(s, pos);
@@ -1234,8 +1292,7 @@ extern "C" __global__ void pt_shade(PtScene s, PtLights L, PtFrame f, PtBuffers 
       if (f.clamp_indirect > 0.f && lg > f.clamp_indirect) gi = gi * (f.clamp_indirect / lg);
       gi_sum = gi_sum + gi;
     }
-    st4(b.curr_diff, i, direct + gi_sum / (float)spp);
-    st4(b.curr_spec, i, v3(0.f));
+    shade_out(b, i, direct + gi_sum / (float)spp, v3(0.f));
     return;
   }
 
@@ -1262,8 +1319,7 @@ extern "C" __global__ void pt_shade(PtScene s, PtLights L, PtFrame f, PtBuffers 
       }
     }
   }
-  st4(b.curr_diff, i, v3(0.f));
-  st4(b.curr_spec, i, spec / (float)spp);
+  shade_out(b, i, v3(0.f), spec / (float)spp);
 }
 
 extern "C" __global__ void pt_temporal(PtScene s, PtFrame f, PtBuffers b) {

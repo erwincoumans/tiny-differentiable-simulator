@@ -113,6 +113,12 @@ struct PtFrame {
   float clamp_indirect;
   PtCamera cam;
   PtCamera prev;
+  // the rows this GPU shades (with two GPUs, each its part), and the rows of
+  // SHARC tiles whose cache paths it traces (all of them, on each GPU)
+  int shade_y0;
+  int shade_y1;
+  int tile_y0;
+  int tile_y1;
 };
 
 struct PtReservoir {
@@ -156,6 +162,13 @@ struct PtBuffers {
   float* sharc_hist;
   float* sharc_accum;
   int* sharc_cnt;
+  // the cache paths' vertices, 4 a SHARC tile, 3 float4 each: position and
+  // distance, normal and whether the vertex is one, radiance
+  float* sharc_samples;
+  // with two GPUs, where the second's shading goes: a pixel's diffuse or
+  // specular light (it has one of them), which the first GPU puts back in
+  // curr_diff or curr_spec by its material
+  float* shade_packed;
 };
 
 )

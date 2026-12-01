@@ -14,7 +14,10 @@ The built-in atrium and hotel generate their geometry, material textures and lig
 Controls: the menu at the top left (click a model), or N / B: next / previous model, 1 - 9 / 0: a model.
 Free flight: W / S forward and back, A / D left and right, Q / E down and up (Shift: faster); left-drag looks
 around, right-drag pans, the wheel moves forward and back. V: denoiser on/off; T: trace at 1, 0.75 or 0.5 of the
-window's resolution; - / =: exposure; R: reset the camera; P: save a PNG; H: hide the menu.
+window's resolution; G: one GPU or two; - / =: exposure; R: reset the camera; P: save a PNG; H: hide the menu.
+
+With two GPUs (--second-gpu, on by default in a window when there is a second one), the second traces part of
+each frame: they split the rows by their shading times and give the same image as one.
 
 Licenses: the cube is CC0 (Morgan McGuire); the Cornell box (Guedis Cardenas, Morgan McGuire, Michael Mara; from
 Cornell University's data), Crytek Sponza (Frank Meinl, Crytek) and the Mori knob (Yasutoshi Mori) are CC BY 3.0:
@@ -911,6 +914,8 @@ class Menu:
         out += [("", None),
                 (f"V  denoiser: {'on' if t.denoise else 'off'}", None),
                 (f"T  scale: {t.scale:g}  ({t.width}x{t.height})", None),
+                (f"G  GPUs: {t.gpu_count}" + (f"  (rows {t.split:.0%} / {1 - t.split:.0%})" if t.gpu_count > 1 else ""),
+                 None),
                 (f"- =  exposure: {t.exposure:.2f}", None),
                 ("WASD QE  fly    drag  look    R  camera", None),
                 ("P  save PNG    H  hide menu", None),
@@ -949,6 +954,9 @@ def main():
                         help="no window (EGL): render FRAMES frames, print the time per frame, then exit")
     parser.add_argument("--egl-device", type=int, default=0, help="with --headless, the EGL device (GPU)")
     parser.add_argument("--cuda-device", type=int, default=0, help="the CUDA device: the window's GPU")
+    parser.add_argument("--second-gpu", type=int, default=None, metavar="CUDA_DEVICE",
+                        help="a second CUDA device that traces part of each frame (-1: none; default: in a window, "
+                             "the other of devices 0 and 1, if there is one)")
     parser.add_argument("--save", default="", help="with --headless, save the last frame to this PNG")
     parser.add_argument("--raster", action="store_true", help="rasterize instead (to compare)")
     parser.add_argument("--vertex-mb", type=int, default=512,
@@ -985,6 +993,10 @@ def main():
     viewer = Viewer(p, app, args.variant)
     viewer.show(args.model)
     tracer = app.renderer.path_tracer
+    second = args.second_gpu
+    if second is None:
+        second = 1 - args.cuda_device if (not args.headless and args.cuda_device in (0, 1)) else -1
+    tracer.second_device = second  # tried at the first frame; one GPU if it is not there
 
     def frame():
         app.renderer.update_camera(1)
@@ -1056,6 +1068,9 @@ def main():
                 tracer.denoise = not tracer.denoise
             elif ch == "t":
                 tracer.scale = {1.0: 0.75, 0.75: 0.5}.get(tracer.scale, 1.0)
+            elif ch == "g":
+                tracer.second_device = -1 if tracer.second_device >= 0 else (second if second >= 0 else
+                                                                            1 - args.cuda_device)
             elif ch == "-":
                 tracer.exposure = tracer.exposure / 1.25
             elif ch == "=":
@@ -1101,7 +1116,8 @@ def main():
             now = time.perf_counter()
             if now - fps_t >= 1.0:
                 menu.fps = fps_frames / (now - fps_t)
-                window.set_window_title(f"{title}  |  {menu.fps:.0f} FPS")
+                gpus = "  |  2 GPUs" if tracer.gpu_count > 1 else ""
+                window.set_window_title(f"{title}  |  {menu.fps:.0f} FPS{gpus}")
                 fps_t, fps_frames = now, 0
     finally:
         window.set_keyboard_callback(previous["key"])

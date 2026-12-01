@@ -30,6 +30,7 @@ class CudaDriver {
   using CUstream = struct CUstream_st*;
   using CUdeviceptr = unsigned long long;
   using CUgraphicsResource = struct CUgraphicsResource_st*;
+  using CUevent = struct CUevent_st*;
 
   // The driver of the device, loaded on first use. Throws if there is no
   // CUDA driver or device.
@@ -56,6 +57,20 @@ class CudaDriver {
   }
 
   int device_ordinal() const { return device_ordinal_; }
+  CUcontext context() const { return context_; }
+  CUdevice device() const { return device_; }
+
+  // Lets this device's context read and write the peer's memory directly
+  // (peer to peer, over NVLink or PCIe), if the devices can. Copies between
+  // them (cuMemcpyPeerAsync) work either way, through the host if need be.
+  bool enable_peer_access(const CudaDriver& peer) const {
+    if (!cuDeviceCanAccessPeer || !cuCtxEnablePeerAccess) return false;
+    int can = 0;
+    if (cuDeviceCanAccessPeer(&can, device_, peer.device_) != 0 || !can) return false;
+    make_current();
+    const CUresult r = cuCtxEnablePeerAccess(peer.context_, 0);
+    return r == 0 || r == 704;  // CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED
+  }
   const std::string& device_name() const { return device_name_; }
   // compute capability, such as 120 for sm_120
   int compute_capability() const { return compute_capability_; }
@@ -173,6 +188,19 @@ class CudaDriver {
                               CUstream) = nullptr;
   CUresult (*cuMemsetD32Async)(CUdeviceptr, unsigned, size_t,
                                CUstream) = nullptr;
+  // events and copies between devices, nullptr if the driver does not have
+  // them
+  CUresult (*cuEventCreate)(CUevent*, unsigned) = nullptr;
+  CUresult (*cuEventDestroy)(CUevent) = nullptr;
+  CUresult (*cuEventRecord)(CUevent, CUstream) = nullptr;
+  CUresult (*cuEventElapsedTime)(float*, CUevent, CUevent) = nullptr;
+  CUresult (*cuStreamWaitEvent)(CUstream, CUevent, unsigned) = nullptr;
+  CUresult (*cuStreamCreate)(CUstream*, unsigned) = nullptr;
+  CUresult (*cuStreamDestroy)(CUstream) = nullptr;
+  CUresult (*cuMemcpyPeerAsync)(CUdeviceptr, CUcontext, CUdeviceptr,
+                                CUcontext, size_t, CUstream) = nullptr;
+  CUresult (*cuDeviceCanAccessPeer)(int*, CUdevice, CUdevice) = nullptr;
+  CUresult (*cuCtxEnablePeerAccess)(CUcontext, unsigned) = nullptr;
 
  private:
   DynamicLibrary library_;
@@ -229,6 +257,16 @@ class CudaDriver {
                   "cuGraphicsResourceGetMappedPointer_v2");
     library_.load(cuMemsetD8Async, "cuMemsetD8Async");
     library_.load(cuMemsetD32Async, "cuMemsetD32Async");
+    library_.load(cuEventCreate, "cuEventCreate");
+    library_.load(cuEventDestroy, "cuEventDestroy_v2");
+    library_.load(cuEventRecord, "cuEventRecord");
+    library_.load(cuEventElapsedTime, "cuEventElapsedTime");
+    library_.load(cuStreamWaitEvent, "cuStreamWaitEvent");
+    library_.load(cuStreamCreate, "cuStreamCreate");
+    library_.load(cuStreamDestroy, "cuStreamDestroy_v2");
+    library_.load(cuMemcpyPeerAsync, "cuMemcpyPeerAsync");
+    library_.load(cuDeviceCanAccessPeer, "cuDeviceCanAccessPeer");
+    library_.load(cuCtxEnablePeerAccess, "cuCtxEnablePeerAccess");
     check(cuInit(0), "cuInit");
     cuDriverGetVersion(&driver_version_);
     int count = 0;

@@ -115,6 +115,14 @@ class TinyPathTracer {
   // a pixel's bounce light (white-surface radiance) above this is scaled down
   // to it: fewer fireflies, dimmer caustics; 0: no clamp
   float firefly_clamp{6.f};
+  // A second CUDA device that traces part of each frame (-1: none). Both
+  // GPUs build the same scene, BVHs and G-buffer and feed their radiance
+  // caches the same samples; the second traces the cache paths of, and
+  // shades, the rows below split() and copies its shading to the first,
+  // peer to peer where the devices can, which denoises and shows the whole
+  // frame: a pixel comes out the same on either GPU, so there is no seam.
+  // The rows are balanced by each GPU's time.
+  int second_device{-1};
 
   // Lights. Setting any of them stops the default sun and sky; lights are in
   // linear RGB, a sun's radiance is what a white surface facing it reflects.
@@ -141,6 +149,9 @@ class TinyPathTracer {
   void reset();
 
   int frame_index() const;
+  // the GPUs tracing (1 or 2), and the fraction of the rows the first traces
+  int gpu_count() const;
+  float split() const;
   int width() const;
   int height() const;
   const std::string& last_error() const;

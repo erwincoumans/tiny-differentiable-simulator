@@ -150,6 +150,15 @@ Cornell box with vehicles from `data/cornell`.
 Without a CUDA toolkit, `pip install nvidia-cuda-nvrtc-cu12` (the `cuda`
 extra) provides NVRTC, which pytinyopengl3 then finds by itself.
 
+With two GPUs, `tracer.second_device = 1` (C++: `TinyPathTracer::second_device`)
+lets the second trace part of each frame: both build the same BVHs, G-buffer
+and radiance cache, the second shades its rows and copies them to the window's
+GPU (peer to peer where the GPUs can), which denoises the whole frame, so the
+image is the same as with one GPU. The rows are balanced by each GPU's shading
+time. Two RTX 5090s at 1600x900: the Bistro 86 -> 57 ms a frame, Sponza
+16.4 -> 13.0, the living room 12.0 -> 10.3; small scenes gain little. The demo
+viewer uses the second GPU by default in a window (`--second-gpu`, G toggles it).
+
 ### MeshCat Visualization
 
 * [MeshCat](https://github.com/rdeits/meshcat), a web-based visualizer that uses WebGL

@@ -38,6 +38,10 @@ using CUdeviceptr = CudaDriver::CUdeviceptr;
 
 const int kSharcTableSize = 1 << 20;
 const int kSharcTile = 4;
+const size_t kSharcTileBytes = 4 * 48;  // a tile's cache path: 4 vertices of 3 float4
+// the second GPU shades its rows in bands, each copied to the first while it
+// shades the next
+const int kShadeBands = 4;
 const int kRadixTile = 256 * 16;  // RS_TILE
 // CU_GRAPHICS_REGISTER_FLAGS_READ_ONLY, _WRITE_DISCARD
 const unsigned kRegisterReadOnly = 1;
@@ -236,24 +240,68 @@ struct TinyPathTracer::Impl {
   const float* final_spec{nullptr};
   const float* final_color{nullptr};
 
-  // the radiance cache
-  DeviceBuffer sharc_keys, sharc_rad, sharc_hist, sharc_accum, sharc_cnt;
+  // the radiance cache, and this frame's samples of it
+  DeviceBuffer sharc_keys, sharc_rad, sharc_hist, sharc_accum, sharc_cnt, sharc_samples;
+  int cache_epoch{0};  // counts the times the cache was emptied
 
   int frame_idx{0};
   bool have_prev_cam{false};
   PtCamera prev_cam{};
   bool rendered{false};
 
-  ~Impl() { release_gl(); }
+  // A second GPU: a worker Impl on another device, with the same scene,
+  // BVHs, G-buffer and radiance cache (each GPU traces all of its paths:
+  // there are too few, one a SHARC tile, to fill one GPU, so that splitting
+  // them saves no time, and both caches get the same samples), which shades
+  // the rows below the split. All copies between the GPUs are on this (the
+  // first) GPU's stream; each GPU waits for the other's events.
+  std::unique_ptr<Impl> worker;
+  bool is_worker{false};
+  int worker_device{-1};
+  int failed_worker_device{-1};
+  bool peer_direct{false};
+  float split_frac{0.5f};
+  int static_version{0}, worker_static_version{-1}, worker_cache_epoch{-1};
+  DeviceBuffer vbo_copy;  // the worker's copy of the renderer's vertex buffer
+  DeviceBuffer hash_buf;
+  unsigned long long vertex_hash{0};
+  bool vertex_hash_known{false};
+  CudaDriver::CUevent ev_scene{nullptr}, ev_done{nullptr}, ev_end{nullptr};
+  CudaDriver::CUevent ev_time[2]{nullptr, nullptr};  // the shading's start and end
+  // the worker's: a stream for the copies of its shading to the first GPU,
+  // the bands' events, the copies' end; its packed shading, and where the
+  // first GPU receives it
+  CudaDriver::CUstream copy_stream{nullptr};
+  CudaDriver::CUevent ev_band[kShadeBands]{};
+  CudaDriver::CUevent ev_copied{nullptr};
+  DeviceBuffer shade_packed, shade_in;
+  bool timed{false};
+
+  ~Impl() {
+    worker.reset();
+    release_gl();
+    if (driver && driver->cuEventDestroy) {
+      driver->make_current();
+      for (CudaDriver::CUevent e : {ev_scene, ev_done, ev_end, ev_time[0], ev_time[1], ev_copied}) {
+        if (e) driver->cuEventDestroy(e);
+      }
+      for (CudaDriver::CUevent e : ev_band) {
+        if (e) driver->cuEventDestroy(e);
+      }
+      if (copy_stream && driver->cuStreamDestroy) driver->cuStreamDestroy(copy_stream);
+    }
+  }
 
   // -- CUDA --------------------------------------------------------------------------------------------------
 
   void init() {
     if (driver) return;
     driver = &CudaDriver::get(device);
-    if (!driver->cuGraphicsGLRegisterBuffer || !driver->cuMemsetD32Async || !driver->cuMemsetD8Async) {
+    if ((!is_worker && !driver->cuGraphicsGLRegisterBuffer) || !driver->cuMemsetD32Async ||
+        !driver->cuMemsetD8Async) {
       throw std::runtime_error("the CUDA driver has no OpenGL interop or memset");
     }
+    driver->make_current();
     load_module();
     const char* names[] = {"pt_gbuffer",         "pt_sharc_update",   "pt_sharc_resolve", "pt_restir_initial",
                            "pt_restir_reuse",    "pt_shade",          "pt_temporal",      "pt_atrous",
@@ -261,8 +309,23 @@ struct TinyPathTracer::Impl {
                            "pt_instance_boxes", "pt_tri_lights",      "pt_tri_light_cdf",
                            "pt_bounds_init",     "pt_centroid_bounds", "pt_morton",       "pt_rs_histogram",
                            "pt_rs_scan",         "pt_rs_scatter",     "pt_karras",        "pt_leaves",
-                           "pt_refit"};
+                           "pt_refit",           "pt_sharc_insert",   "pt_hash_words",    "pt_unpack_shade"};
     for (const char* name : names) functions[name] = driver->function(module, name);
+    if (driver->cuEventCreate) {
+      driver->make_current();
+      const unsigned no_timing = 2;  // CU_EVENT_DISABLE_TIMING
+      for (CudaDriver::CUevent* e : {&ev_scene, &ev_done, &ev_end}) {
+        driver->check(driver->cuEventCreate(e, no_timing), "cuEventCreate");
+      }
+      for (auto& e : ev_time) driver->check(driver->cuEventCreate(&e, 0), "cuEventCreate");
+      if (is_worker) {
+        if (!driver->cuStreamCreate) throw std::runtime_error("the CUDA driver has no streams");
+        const unsigned non_blocking = 1;  // CU_STREAM_NON_BLOCKING
+        driver->check(driver->cuStreamCreate(&copy_stream, non_blocking), "cuStreamCreate");
+        for (auto& e : ev_band) driver->check(driver->cuEventCreate(&e, no_timing), "cuEventCreate");
+        driver->check(driver->cuEventCreate(&ev_copied, no_timing), "cuEventCreate");
+      }
+    }
     std::vector<float> lut(256);
     for (int i = 0; i < 256; ++i) {
       const float c = i / 255.f;
@@ -316,19 +379,43 @@ struct TinyPathTracer::Impl {
     module = driver->load_module(image.data());
   }
 
+  // (each makes this GPU's context current: with two GPUs, the calls alternate)
   void upload(DeviceBuffer& buf, const void* data, size_t bytes) {
     buf.reserve(*driver, bytes);
+    driver->make_current();
     if (bytes) driver->check(driver->cuMemcpyHtoDAsync(buf.ptr, data, bytes, nullptr), "cuMemcpyHtoD");
   }
   void memset8(DeviceBuffer& buf, unsigned char value, size_t bytes = size_t(-1)) {
     if (bytes == size_t(-1)) bytes = buf.bytes;
+    driver->make_current();
     if (bytes) driver->check(driver->cuMemsetD8Async(buf.ptr, value, bytes, nullptr), "cuMemsetD8");
   }
   void memset32(CUdeviceptr ptr, unsigned value, size_t count) {
+    driver->make_current();
     if (count) driver->check(driver->cuMemsetD32Async(ptr, value, count, nullptr), "cuMemsetD32");
   }
   void copy(CUdeviceptr dst, CUdeviceptr src, size_t bytes) {
+    driver->make_current();
     if (bytes) driver->check(driver->cuMemcpyDtoDAsync(dst, src, bytes, nullptr), "cuMemcpyDtoD");
+  }
+  // a copy between this GPU and the worker's (either way), on a stream of this
+  // GPU (its default one unless given)
+  void peer_copy(CUdeviceptr dst, const CudaDriver& dst_driver, CUdeviceptr src, const CudaDriver& src_driver,
+                 size_t bytes, CudaDriver::CUstream stream = nullptr) {
+    driver->make_current();
+    if (bytes) {
+      driver->check(driver->cuMemcpyPeerAsync(dst, dst_driver.context(), src, src_driver.context(), bytes, stream),
+                    "cuMemcpyPeerAsync");
+    }
+  }
+  void record(CudaDriver::CUevent e, CudaDriver::CUstream stream = nullptr) {
+    driver->make_current();
+    driver->check(driver->cuEventRecord(e, stream), "cuEventRecord");
+  }
+  // a stream of this GPU waits for the event (of either GPU)
+  void wait(CudaDriver::CUevent e, CudaDriver::CUstream stream = nullptr) {
+    driver->make_current();
+    driver->check(driver->cuStreamWaitEvent(stream, e, 0), "cuStreamWaitEvent");
   }
 
   void launch(const char* name, long long threads, std::initializer_list<const void*> args, int block = 128) {
@@ -351,6 +438,7 @@ struct TinyPathTracer::Impl {
       memset8(sharc_keys, 0);
       memset8(sharc_rad, 0);
       memset8(sharc_hist, 0);
+      ++cache_epoch;
     }
   }
 
@@ -484,6 +572,7 @@ struct TinyPathTracer::Impl {
         }
         upload(shapes_buf, shapes.data(), shapes.size() * sizeof(PtShape));
         rebuild_tri_lights();
+        ++static_version;
       }
       return false;
     }
@@ -598,6 +687,7 @@ struct TinyPathTracer::Impl {
     have_prev_instances = false;
     rebuild_tri_lights();
     reset();
+    ++static_version;
     return true;
   }
 
@@ -732,6 +822,9 @@ struct TinyPathTracer::Impl {
     color.reserve(d, n * 16);
     taa[0].reserve(d, n * 16);
     taa[1].reserve(d, n * 16);
+    const size_t tiles = size_t((w + kSharcTile - 1) / kSharcTile) * ((h + kSharcTile - 1) / kSharcTile);
+    sharc_samples.reserve(d, tiles * kSharcTileBytes);
+    (is_worker ? shade_packed : shade_in).reserve(d, n * 16);
     frame_idx = 0;
     have_prev_cam = false;
   }
@@ -769,12 +862,52 @@ struct TinyPathTracer::Impl {
     b.sharc_hist = sharc_hist.as<float>();
     b.sharc_accum = sharc_accum.as<float>();
     b.sharc_cnt = sharc_cnt.as<int>();
+    b.sharc_samples = sharc_samples.as<float>();
+    b.shade_packed = nullptr;
     return b;
   }
 
-  void trace(PtScene& scene, const TinyPathTracerScene& sc, int width, int height, int tonemap, float exposure,
-             bool use_denoiser, float clamp_indirect) {
+  // G-buffer and ReSTIR, of the whole frame (on each GPU: the same)
+  void gbuffer_restir(PtScene& scene, const PtLights& L, const PtFrame& f, PtBuffers& b) {
+    const long long pixels = (long long)w * h;
+    launch("pt_gbuffer", pixels, {&scene, &L, &f, &b});
+    if (L.lamp_on) {
+      launch("pt_restir_initial", pixels, {&scene, &L, &f, &b});
+      launch("pt_restir_reuse", pixels, {&scene, &L, &f, &b});
+      std::swap(res_a.ptr, res_b.ptr);
+      std::swap(res_a.bytes, res_b.bytes);
+      b = buffers();
+    }
+  }
+  void timer(int k) {
+    if (ev_time[k]) record(ev_time[k]);
+  }
+  // the time from event a to b, last frame (ms), or -1 if not there yet
+  float elapsed(int a, int b) {
+    if (!ev_time[a] || !ev_time[b] || !driver->cuEventElapsedTime) return -1.f;
+    driver->make_current();
+    float ms = 0.f;
+    return driver->cuEventElapsedTime(&ms, ev_time[a], ev_time[b]) == 0 ? ms : -1.f;
+  }
+  // moves the split toward equal shading times on the two GPUs, from last
+  // frame's (rows cost what is in them: sky is cheap, glass is not)
+  void balance() {
+    if (!timed || !worker) return;
+    const float mine_ms = elapsed(0, 1), theirs_ms = worker->elapsed(0, 1);
+    if (mine_ms < 0.f || theirs_ms < 0.f) return;
+    const float mine = std::max(mine_ms, 1e-3f) / std::max(split_frac, 1e-3f);  // for all the rows
+    const float theirs = std::max(theirs_ms, 1e-3f) / std::max(1.f - split_frac, 1e-3f);
+    const float target = theirs / (mine + theirs);
+    split_frac = std::min(0.95f, std::max(0.05f, 0.75f * split_frac + 0.25f * target));
+  }
+
+  // The frame. With a worker (wscene its scene), each GPU traces its part
+  // of the cache paths and of the shading; see `worker`.
+  void trace(PtScene& scene, PtScene* wscene, const TinyPathTracerScene& sc, int width, int height, int tonemap,
+             float exposure, bool use_denoiser, float clamp_indirect) {
+    Impl* wk = wscene ? worker.get() : nullptr;
     resize(width, height);
+    if (wk) wk->resize(width, height);
     PtFrame f{};
     f.width = w;
     f.height = h;
@@ -800,35 +933,85 @@ struct TinyPathTracer::Impl {
       frame_idx = 0;
     }
     if (frame_idx > 0) gi = 1 - gi;  // last frame's G-buffer is what this one reprojects into
+    if (wk) wk->gi = gi;
     f.frame_idx = frame_idx;
     f.jitter_x = halton(frame_idx % 16 + 1, 2);
     f.jitter_y = halton(frame_idx % 16 + 1, 3);
     const long long pixels = (long long)w * h;
+    const int tw = (w + kSharcTile - 1) / kSharcTile, th = (h + kSharcTile - 1) / kSharcTile;
+    f.shade_y0 = 0;
+    f.shade_y1 = h;
+    f.tile_y0 = 0;
+    f.tile_y1 = th;
     PtLights L = lights;
     L.bg_on = background_on ? 1 : 0;
     for (int k = 0; k < 12; ++k) L.bg[k] = background[k];
     PtBuffers b = buffers();
+    PtBuffers wb{};
+    if (wk) wb = wk->buffers();
 
-    // 1. G-buffer
-    launch("pt_gbuffer", pixels, {&scene, &L, &f, &b});
-    // 2. the radiance cache
-    const long long tiles = (long long)((w + kSharcTile - 1) / kSharcTile) * ((h + kSharcTile - 1) / kSharcTile);
-    launch("pt_sharc_update", tiles, {&scene, &L, &f, &b});
-    launch("pt_sharc_resolve", kSharcTableSize, {&b}, 256);
-    // 3. ReSTIR DI, for the lamp
-    if (L.lamp_on) {
-      launch("pt_restir_initial", pixels, {&scene, &L, &f, &b});
-      launch("pt_restir_reuse", pixels, {&scene, &L, &f, &b});
-      std::swap(res_a.ptr, res_b.ptr);
-      std::swap(res_a.bytes, res_b.bytes);
-      b = buffers();
+    // this GPU's rows, and the worker's
+    PtFrame mine = f, theirs = f;
+    if (wk && h >= 2) {
+      balance();
+      const int rows = std::min(h - 1, std::max(1, int(std::lround(split_frac * h))));
+      mine.shade_y1 = theirs.shade_y0 = rows;
+    } else {
+      wk = nullptr;
     }
-    // 4. shading
-    launch("pt_shade", pixels, {&scene, &L, &f, &b});
-    // 5. temporal accumulation
+
+    // 1. G-buffer, and ReSTIR DI for the lamp: the whole frame, on each GPU
+    if (wk) wk->gbuffer_restir(*wscene, L, f, wb);
+    gbuffer_restir(scene, L, f, b);
+    // 2. the radiance cache: all its paths, on each GPU (the same samples)
+    if (wk) wk->launch("pt_sharc_update", (long long)tw * th, {wscene, &L, &f, &wb});
+    launch("pt_sharc_update", (long long)tw * th, {&scene, &L, &f, &b});
+    int samples = tw * th * 4;
+    if (wk) {
+      wk->launch("pt_sharc_insert", samples, {&wb, &samples});
+      wk->launch("pt_sharc_resolve", kSharcTableSize, {&wb}, 256);
+    }
+    launch("pt_sharc_insert", samples, {&b, &samples});
+    launch("pt_sharc_resolve", kSharcTableSize, {&b}, 256);
+    // 3. shading: each GPU its rows. The worker's, packed (a float4 a pixel),
+    // go in bands to this GPU on its copy stream as it shades the next band;
+    // this GPU unpacks them into curr_diff and curr_spec.
+    if (wk) {
+      PtBuffers packed = wb;
+      packed.shade_packed = wk->shade_packed.as<float>();
+      const int y0 = theirs.shade_y0, y1 = theirs.shade_y1;
+      const int bands = std::max(1, std::min(kShadeBands, y1 - y0));
+      wk->timer(0);
+      for (int k = 0; k < bands; ++k) {
+        PtFrame band = theirs;
+        band.shade_y0 = y0 + (y1 - y0) * k / bands;
+        band.shade_y1 = y0 + (y1 - y0) * (k + 1) / bands;
+        wk->launch("pt_shade", (long long)w * (band.shade_y1 - band.shade_y0), {wscene, &L, &band, &packed});
+        wk->record(wk->ev_band[k]);
+        wk->wait(wk->ev_band[k], wk->copy_stream);
+        const size_t from = size_t(band.shade_y0) * w * 16, bytes = size_t(band.shade_y1 - band.shade_y0) * w * 16;
+        wk->peer_copy(shade_in.ptr + from, *driver, wk->shade_packed.ptr + from, *wk->driver, bytes,
+                      wk->copy_stream);
+      }
+      wk->timer(1);
+      wk->record(wk->ev_copied, wk->copy_stream);
+    }
+    timer(0);
+    launch("pt_shade", (long long)w * (mine.shade_y1 - mine.shade_y0), {&scene, &L, &mine, &b});
+    timer(1);
+    if (wk) {
+      wait(wk->ev_copied);
+      const float* in = shade_in.as<float>();
+      launch("pt_unpack_shade", (long long)w * (theirs.shade_y1 - theirs.shade_y0), {&theirs, &b, &in});
+      record(ev_done);
+      timed = true;
+    } else {
+      timed = false;
+    }
+    // 4. temporal accumulation (the rest on this GPU, of the whole frame)
     launch("pt_temporal", pixels, {&scene, &f, &b});
     hi = 1 - hi;
-    // 6. a-trous
+    // 5. a-trous
     const float* src = hist_diff[hi].as<float>();
     const float* var_in = var_a.as<float>();
     if (use_denoiser) {
@@ -906,6 +1089,7 @@ struct TinyPathTracer::Impl {
   }
 
   void map_vbo(unsigned buffer, CUdeviceptr& base, size_t& size) {
+    driver->make_current();
     if (buffer != vbo || !vbo_resource) {
       if (vbo_resource) driver->cuGraphicsUnregisterResource(vbo_resource);
       vbo_resource = nullptr;
@@ -921,6 +1105,7 @@ struct TinyPathTracer::Impl {
     }
   }
   void unmap_vbo() {
+    driver->make_current();
     if (vbo_resource) driver->cuGraphicsUnmapResources(1, &vbo_resource, nullptr);
   }
 
@@ -986,6 +1171,7 @@ struct TinyPathTracer::Impl {
   // (LEQUAL) so that lines drawn before render_scene() stay in front of what
   // they are in front of
   void present() {
+    driver->make_current();
     ensure_present(w, h);
     driver->check(driver->cuGraphicsMapResources(2, pbo_resource, nullptr), "cuGraphicsMapResources(pixels)");
     CUdeviceptr ptr[2] = {0, 0};
@@ -1060,20 +1246,114 @@ struct TinyPathTracer::Impl {
     rendered = true;
   }
 
-  void render(TinyGLInstancingRenderer& renderer, const TinyPathTracer& settings) {
-    init();
-    driver->make_current();
-    TinyPathTracerScene sc;
-    renderer.get_path_tracer_scene(sc);
-    GLint vp[4] = {0, 0, 0, 0};
-    glGetIntegerv(GL_VIEWPORT, vp);
-    if (vp[2] <= 0 || vp[3] <= 0) return;
-    const float scale = settings.scale > 0.f ? settings.scale : 1.f;
-    const int width = std::max(1, int(std::lround(vp[2] * scale)));
-    const int height = std::max(1, int(std::lround(vp[3] * scale)));
-    update_lights(sc.up_axis);
-    update_scene(sc);
+  // -- a second GPU ----------------------------------------------------------------------------------------
 
+  // starts (or stops) the worker on the second device
+  void setup_worker(int second) {
+    if (is_worker) return;
+    const bool can = driver->cuMemcpyPeerAsync && driver->cuEventCreate && driver->cuStreamWaitEvent && ev_scene;
+    if (second < 0 || second == device || !can || second == failed_worker_device) {
+      if (worker) {
+        worker.reset();
+        worker_device = -1;
+        driver->make_current();
+      }
+      if (second < 0) failed_worker_device = -1;
+      return;
+    }
+    if (worker && worker_device == second) return;
+    worker.reset();
+    try {
+      std::unique_ptr<Impl> wk(new Impl);
+      wk->device = second;
+      wk->is_worker = true;
+      wk->init();
+      if (!wk->ev_scene) throw std::runtime_error("the CUDA driver has no events");
+      peer_direct = driver->enable_peer_access(*wk->driver);
+      peer_direct = wk->driver->enable_peer_access(*driver) && peer_direct;
+      worker = std::move(wk);
+      worker_device = second;
+      worker_static_version = -1;
+      worker_cache_epoch = -1;
+      vertex_hash_known = false;
+      timed = false;
+      split_frac = 0.5f;
+      reset();  // both caches start empty, and get the same samples from then on
+    } catch (const std::exception& e) {
+      error = std::string("second GPU ") + std::to_string(second) + ": " + e.what();
+      fprintf(stderr, "TinyPathTracer: %s; tracing on one GPU.\n", error.c_str());
+      failed_worker_device = second;
+      worker.reset();
+      worker_device = -1;
+    }
+    driver->make_current();
+  }
+
+  void mirror_buffer(DeviceBuffer& dst, const DeviceBuffer& src) {
+    dst.reserve(*worker->driver, src.bytes);
+    peer_copy(dst.ptr, *worker->driver, src.ptr, *driver, src.bytes);
+  }
+
+  // the scene's static part, to the worker
+  void mirror_static() {
+    Impl& wk = *worker;
+    wk.signature = signature;
+    wk.materials = materials;
+    wk.shapes = shapes;
+    wk.mesh_shapes = mesh_shapes;
+    wk.num_instances = num_instances;
+    wk.total_tris = total_tris;
+    wk.total_nodes = total_nodes;
+    wk.num_leaves = num_leaves;
+    wk.slot_shape_host = slot_shape_host;
+    wk.tri_light_count = tri_light_count;
+    mirror_buffer(wk.shapes_buf, shapes_buf);
+    mirror_buffer(wk.inst_shape, inst_shape);
+    mirror_buffer(wk.tri_vertices, tri_vertices);
+    mirror_buffer(wk.blas_leaves, blas_leaves);
+    mirror_buffer(wk.texels, texels);
+    mirror_buffer(wk.textures, textures);
+    if (tri_light_ids.bytes) mirror_buffer(wk.tri_light_ids, tri_light_ids);
+    const size_t n_nodes = size_t(std::max(total_nodes, 1));
+    const CudaDriver& d = *wk.driver;
+    wk.blas_child.reserve(d, n_nodes * 8);
+    wk.blas_box.reserve(d, n_nodes * 24);
+    wk.blas_prim.reserve(d, n_nodes * 4);
+    wk.blas_parent.reserve(d, n_nodes * 4);
+    wk.blas_flags.reserve(d, n_nodes * 4);
+    wk.blas_node.reserve(d, n_nodes * 64);
+    wk.tri_lights.reserve(d, size_t(std::max(tri_light_count, 1)) * 64);
+    wk.tri_light_cdf.reserve(d, size_t(std::max(tri_light_count, 1)) * 4);
+    wk.blas_built = false;
+    wk.have_prev_instances = false;
+    worker_static_version = static_version;
+  }
+
+  // whether the renderer's vertices changed since the last call (a hash of them)
+  bool vertices_changed(CUdeviceptr base, long long vertex_bytes) {
+    hash_buf.reserve(*driver, 8);
+    memset8(hash_buf, 0, 8);
+    const unsigned* words = reinterpret_cast<const unsigned*>(static_cast<uintptr_t>(base));
+    long long n = vertex_bytes / 4;
+    unsigned long long* out = hash_buf.as<unsigned long long>();
+    launch_blocks("pt_hash_words", 512, 256, {&words, &n, &out});
+    unsigned long long h = 0;
+    driver->make_current();
+    driver->check(driver->cuMemcpyDtoHAsync(&h, hash_buf.ptr, 8, nullptr), "cuMemcpyDtoH");
+    driver->check(driver->cuStreamSynchronize(nullptr), "cuStreamSynchronize");
+    const bool changed = !vertex_hash_known || h != vertex_hash;
+    vertex_hash = h;
+    vertex_hash_known = true;
+    return changed;
+  }
+
+  // -- the scene of a frame ---------------------------------------------------------------------------------
+
+  // the scene on this GPU, its vertex buffer (vertices, then the instances'
+  // positions, orientations, colors and scalings) at base: BVHs (refit if the
+  // vertices changed), the emitters
+  PtScene prepare_scene(CUdeviceptr base, long long vertex_bytes, bool refit) {
+    driver->make_current();
     PtScene scene{};
     scene.inst_shape = inst_shape.as<int>();
     scene.shapes = shapes_buf.as<PtShape>();
@@ -1088,64 +1368,122 @@ struct TinyPathTracer::Impl {
     scene.num_instances = num_instances;
     scene.eps_abs = 1e-4f;
     scene.eps_rel = 2e-6f;
+    const size_t inst_bytes = size_t(num_instances) * 16;
+    const CUdeviceptr inst = base + CUdeviceptr(vertex_bytes);
+    scene.vertices = reinterpret_cast<const float*>(static_cast<uintptr_t>(base));
+    scene.inst_pos = reinterpret_cast<const float*>(static_cast<uintptr_t>(inst));
+    scene.inst_orn = reinterpret_cast<const float*>(static_cast<uintptr_t>(inst + inst_bytes));
+    scene.inst_color = reinterpret_cast<const float*>(static_cast<uintptr_t>(inst + 2 * inst_bytes));
+    scene.inst_scale = reinterpret_cast<const float*>(static_cast<uintptr_t>(inst + 3 * inst_bytes));
+    prev_pos.reserve(*driver, std::max<size_t>(inst_bytes, 16));
+    prev_orn.reserve(*driver, std::max<size_t>(inst_bytes, 16));
+    prev_scale.reserve(*driver, std::max<size_t>(inst_bytes, 16));
+    if (!have_prev_instances) {
+      copy(prev_pos.ptr, inst, inst_bytes);
+      copy(prev_orn.ptr, inst + inst_bytes, inst_bytes);
+      copy(prev_scale.ptr, inst + 3 * inst_bytes, inst_bytes);
+      have_prev_instances = true;
+    }
+    scene.prev_pos = prev_pos.as<float>();
+    scene.prev_orn = prev_orn.as<float>();
+    scene.prev_scale = prev_scale.as<float>();
+
+    if (!mesh_shapes.empty()) {
+      if (!blas_built) {
+        build_blas(scene.vertices);
+      } else if (refit) {
+        refit_blas(scene.vertices);
+      }
+    }
+    if (num_instances > 0) build_tlas(scene);
+    scene.tri_light_count = tri_light_count;
+    scene.tri_lights = tri_lights.as<float>();
+    scene.tri_light_cdf = tri_light_cdf.as<float>();
+    if (tri_light_count > 0) {
+      const int* ids = tri_light_ids.as<int>();
+      float* lights_out = tri_lights.as<float>();
+      float* cdf = tri_light_cdf.as<float>();
+      int count = tri_light_count;
+      launch("pt_tri_lights", count, {&scene, &ids, &count, &lights_out});
+      launch_blocks("pt_tri_light_cdf", 1, 1024, {&lights_out, &count, &cdf});
+    }
+    scene.tlas_child = tlas_child.as<int>();
+    scene.tlas_box = tlas_box.as<float>();
+    scene.tlas_prim = tlas_prim.as<int>();
+    scene.tlas_leaves = num_instances;
+    return scene;
+  }
+
+  // this frame's instances become the previous ones
+  void finish_instances(CUdeviceptr base, long long vertex_bytes) {
+    const size_t inst_bytes = size_t(num_instances) * 16;
+    const CUdeviceptr inst = base + CUdeviceptr(vertex_bytes);
+    copy(prev_pos.ptr, inst, inst_bytes);
+    copy(prev_orn.ptr, inst + inst_bytes, inst_bytes);
+    copy(prev_scale.ptr, inst + 3 * inst_bytes, inst_bytes);
+  }
+
+  void render(TinyGLInstancingRenderer& renderer, const TinyPathTracer& settings) {
+    init();
+    driver->make_current();
+    TinyPathTracerScene sc;
+    renderer.get_path_tracer_scene(sc);
+    GLint vp[4] = {0, 0, 0, 0};
+    glGetIntegerv(GL_VIEWPORT, vp);
+    if (vp[2] <= 0 || vp[3] <= 0) return;
+    const float scale = settings.scale > 0.f ? settings.scale : 1.f;
+    const int width = std::max(1, int(std::lround(vp[2] * scale)));
+    const int height = std::max(1, int(std::lround(vp[3] * scale)));
+    update_lights(sc.up_axis);
+    update_scene(sc);
+    setup_worker(settings.second_device);
 
     const size_t inst_bytes = size_t(num_instances) * 16;
     CUdeviceptr base = 0;
     size_t size = 0;
     map_vbo(sc.vbo, base, size);
+    Impl* wk = worker.get();
     try {
       if (size_t(sc.vertex_bytes) + 4 * inst_bytes > size) {
         throw std::runtime_error("the renderer's vertex buffer is smaller than its instances need");
       }
-      const CUdeviceptr inst = base + CUdeviceptr(sc.vertex_bytes);
-      scene.vertices = reinterpret_cast<const float*>(static_cast<uintptr_t>(base));
-      scene.inst_pos = reinterpret_cast<const float*>(static_cast<uintptr_t>(inst));
-      scene.inst_orn = reinterpret_cast<const float*>(static_cast<uintptr_t>(inst + inst_bytes));
-      scene.inst_color = reinterpret_cast<const float*>(static_cast<uintptr_t>(inst + 2 * inst_bytes));
-      scene.inst_scale = reinterpret_cast<const float*>(static_cast<uintptr_t>(inst + 3 * inst_bytes));
-      prev_pos.reserve(*driver, std::max<size_t>(inst_bytes, 16));
-      prev_orn.reserve(*driver, std::max<size_t>(inst_bytes, 16));
-      prev_scale.reserve(*driver, std::max<size_t>(inst_bytes, 16));
-      if (!have_prev_instances) {
-        copy(prev_pos.ptr, inst, inst_bytes);
-        copy(prev_orn.ptr, inst + inst_bytes, inst_bytes);
-        copy(prev_scale.ptr, inst + 3 * inst_bytes, inst_bytes);
-        have_prev_instances = true;
-      }
-      scene.prev_pos = prev_pos.as<float>();
-      scene.prev_orn = prev_orn.as<float>();
-      scene.prev_scale = prev_scale.as<float>();
-
-      if (!mesh_shapes.empty()) {
-        if (!blas_built) {
-          build_blas(scene.vertices);
-        } else {
-          refit_blas(scene.vertices);
+      bool refit = true;
+      PtScene wscene{};
+      if (wk) {
+        // the worker is done with last frame's copies; it gets this frame's
+        // vertices (when they changed) and instances, and the static scene
+        // when that changed
+        wait(wk->ev_end);
+        if (worker_cache_epoch != cache_epoch) {
+          wk->reset();
+          worker_cache_epoch = cache_epoch;
         }
+        if (worker_static_version != static_version) mirror_static();
+        // (the vertices in use: the buffer has room for more)
+        long long used = 0;
+        for (const auto& d : sc.shapes) used = std::max(used, (long long)(d.vertex_offset + d.num_vertices) * 36);
+        used = std::min(used, (long long)sc.vertex_bytes);
+        const size_t need = size_t(sc.vertex_bytes) + 4 * inst_bytes;
+        const CUdeviceptr before = wk->vbo_copy.ptr;
+        wk->vbo_copy.reserve(*wk->driver, need);
+        refit = vertices_changed(base, used) || wk->vbo_copy.ptr != before || !wk->blas_built;
+        if (refit) peer_copy(wk->vbo_copy.ptr, *wk->driver, base, *driver, size_t(used));
+        peer_copy(wk->vbo_copy.ptr + CUdeviceptr(sc.vertex_bytes), *wk->driver, base + CUdeviceptr(sc.vertex_bytes),
+                  *driver, 4 * inst_bytes);
+        record(ev_scene);
+        wk->wait(ev_scene);
+        wscene = wk->prepare_scene(wk->vbo_copy.ptr, sc.vertex_bytes, refit);
+      } else {
+        vertex_hash_known = false;
       }
-      if (num_instances > 0) build_tlas(scene);
-      scene.tri_light_count = tri_light_count;
-      scene.tri_lights = tri_lights.as<float>();
-      scene.tri_light_cdf = tri_light_cdf.as<float>();
-      if (tri_light_count > 0) {
-        const int* ids = tri_light_ids.as<int>();
-        float* lights = tri_lights.as<float>();
-        float* cdf = tri_light_cdf.as<float>();
-        int count = tri_light_count;
-        launch("pt_tri_lights", count, {&scene, &ids, &count, &lights});
-        launch_blocks("pt_tri_light_cdf", 1, 1024, {&lights, &count, &cdf});
-      }
-      scene.tlas_child = tlas_child.as<int>();
-      scene.tlas_box = tlas_box.as<float>();
-      scene.tlas_prim = tlas_prim.as<int>();
-      scene.tlas_leaves = num_instances;
-
-      trace(scene, sc, width, height, settings.tonemap, settings.exposure, settings.denoise,
+      PtScene scene = prepare_scene(base, sc.vertex_bytes, refit);
+      trace(scene, wk ? &wscene : nullptr, sc, width, height, settings.tonemap, settings.exposure, settings.denoise,
             settings.firefly_clamp);
-
-      copy(prev_pos.ptr, inst, inst_bytes);
-      copy(prev_orn.ptr, inst + inst_bytes, inst_bytes);
-      copy(prev_scale.ptr, inst + 3 * inst_bytes, inst_bytes);
+      finish_instances(base, sc.vertex_bytes);
+      if (wk) {
+        wk->finish_instances(wk->vbo_copy.ptr, sc.vertex_bytes);
+        wk->record(wk->ev_end);
+      }
     } catch (...) {
       unmap_vbo();
       throw;
@@ -1269,6 +1607,8 @@ void TinyPathTracer::disable_background() {
 
 void TinyPathTracer::reset() { impl_->reset(); }
 int TinyPathTracer::frame_index() const { return impl_->frame_idx; }
+int TinyPathTracer::gpu_count() const { return impl_->worker ? 2 : 1; }
+float TinyPathTracer::split() const { return impl_->worker ? impl_->split_frac : 1.f; }
 int TinyPathTracer::width() const { return impl_->w; }
 int TinyPathTracer::height() const { return impl_->h; }
 const std::string& TinyPathTracer::last_error() const { return impl_->error; }

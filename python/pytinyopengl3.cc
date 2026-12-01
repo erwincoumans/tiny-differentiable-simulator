@@ -824,6 +824,10 @@ if not _os.environ.get("TDS_NVRTC_LIBRARY"):
       .def_readwrite("denoise", &TinyPathTracer::denoise)
       .def_readwrite("firefly_clamp", &TinyPathTracer::firefly_clamp,
                      "a pixel's bounce light above this is clamped to it (fewer fireflies); 0: no clamp")
+      .def_readwrite("second_device", &TinyPathTracer::second_device,
+                     "a second CUDA device that traces part of each frame, peer to peer (-1: none)")
+      .def_property_readonly("gpu_count", &TinyPathTracer::gpu_count, "the GPUs tracing: 1 or 2")
+      .def_property_readonly("split", &TinyPathTracer::split, "the fraction of the rows the first GPU traces")
       .def("set_sky", [tv](TinyPathTracer& t, V3 zenith, V3 horizon, V3 ground) { t.set_sky(tv(zenith), tv(horizon), tv(ground)); },
            py::arg("zenith"), py::arg("horizon"), py::arg("ground"))
       .def("set_sun", [tv](TinyPathTracer& t, V3 direction, V3 radiance, float angle) { t.set_sun(tv(direction), tv(radiance), angle); },
