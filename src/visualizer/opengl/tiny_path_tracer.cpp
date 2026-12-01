@@ -5,6 +5,7 @@
 #include "tiny_path_tracer.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -250,6 +251,18 @@ struct TinyPathTracer::Impl {
   const float* final_diff{nullptr};
   const float* final_spec{nullptr};
   const float* final_color{nullptr};
+  // Averaging while nothing moves (pt_still, pt_converge): the scene's
+  // hashes and the frames it has been still (8 words, see PtBuffers::still),
+  // the mean of TAA's results, and still[4] and still[5] copied to the host
+  // each frame (page-locked: the copy does not wait). The settings that
+  // change the image, last frame's; the time between frames.
+  DeviceBuffer still_buf, mean;
+  unsigned long long* still_host{nullptr};
+  std::array<float, 20> last_knobs{};
+  bool have_knobs{false};
+  double frame_period{1.0 / 60.0};
+  std::chrono::steady_clock::time_point last_trace{};
+  bool have_last_trace{false};
 
   // the radiance cache, and this frame's samples of it
   DeviceBuffer sharc_keys, sharc_rad, sharc_hist, sharc_accum, sharc_cnt, sharc_samples;
@@ -274,7 +287,6 @@ struct TinyPathTracer::Impl {
   float split_frac{0.5f};
   int static_version{0}, worker_static_version{-1}, worker_cache_epoch{-1};
   DeviceBuffer vbo_copy;  // the worker's copy of the renderer's vertex buffer
-  DeviceBuffer hash_buf;
   unsigned long long vertex_hash{0};
   bool vertex_hash_known{false};
   CudaDriver::CUevent ev_scene{nullptr}, ev_done{nullptr}, ev_end{nullptr};
@@ -330,6 +342,7 @@ struct TinyPathTracer::Impl {
         driver->cuStreamSynchronize(stream);
         driver->cuStreamDestroy(stream);
       }
+      if (still_host && driver->cuMemFreeHost) driver->cuMemFreeHost(still_host);
     }
   }
 
@@ -352,8 +365,17 @@ struct TinyPathTracer::Impl {
                            "pt_bounds_init",     "pt_centroid_bounds", "pt_morton",       "pt_rs_histogram",
                            "pt_rs_scan",         "pt_rs_scatter",     "pt_karras",        "pt_leaves",
                            "pt_refit",           "pt_sharc_insert",   "pt_hash_words",    "pt_unpack_shade",
-                           "pt_taau"};
+                           "pt_taau",            "pt_still",          "pt_converge"};
     for (const char* name : names) functions[name] = driver->function(module, name);
+    still_buf.reserve(*driver, 64);
+    memset8(still_buf, 0);
+    if (driver->cuMemAllocHost) {
+      void* host = nullptr;
+      if (driver->cuMemAllocHost(&host, 16) == 0 && host) {
+        still_host = static_cast<unsigned long long*>(host);
+        still_host[0] = still_host[1] = 0ull;
+      }
+    }
     if (driver->cuEventCreate) {
       driver->make_current();
       const unsigned no_timing = 2;  // CU_EVENT_DISABLE_TIMING
@@ -891,6 +913,7 @@ struct TinyPathTracer::Impl {
     color.reserve(d, n * 16);
     taa[0].reserve(d, size_t(out_w) * out_h * 16);
     taa[1].reserve(d, size_t(out_w) * out_h * 16);
+    if (!is_worker) mean.reserve(d, size_t(out_w) * out_h * 16);
     const int tile = sharc_tile(w, out_w);
     const size_t tiles = size_t((w + tile - 1) / tile) * ((h + tile - 1) / tile);
     sharc_samples.reserve(d, tiles * kSharcTileBytes);
@@ -937,6 +960,7 @@ struct TinyPathTracer::Impl {
     b.shade_packed = nullptr;
     b.shade_packed_spec = nullptr;
     b.g_coat = g_coat.as<float>();
+    b.still = still_buf.as<unsigned long long>();
     return b;
   }
 
@@ -1031,9 +1055,17 @@ struct TinyPathTracer::Impl {
 
   // The frame. With a worker (wscene its scene), each GPU traces its part
   // of the cache paths and of the shading; see `worker`.
+  // the settings that change the traced image (not the exposure, the
+  // tonemapping or the view, which come after the averaging)
+  static std::array<float, 20> knobs(const TinyPathTracer& t) {
+    return {t.denoise ? 1.f : 0.f, t.firefly_clamp, t.taa_blend, t.taa_clamp, t.taau_sharpness, t.taau_floor,
+            t.history_frames, t.spec_history_frames, float(t.specular_bounces), float(t.denoise_passes),
+            t.sun_scale, t.sky_scale, t.lamp_scale, t.converge ? 1.f : 0.f, t.converge_after, t.scale};
+  }
+
   void trace(PtScene& scene, PtScene* wscene, const TinyPathTracerScene& sc, int width, int height, int output_width,
              int output_height, int tonemap,
-             float exposure, bool use_denoiser, float clamp_indirect) {
+             float exposure, bool use_denoiser, float clamp_indirect, const TinyPathTracer& settings) {
     Impl* wk = wscene ? worker.get() : nullptr;
     resize(width, height, output_width, output_height);
     if (wk) wk->resize(width, height, output_width, output_height);  // (the cache's tiles follow the output)
@@ -1047,6 +1079,14 @@ struct TinyPathTracer::Impl {
     f.proj_m14 = sc.projection[14];
     f.write_depth = 1;
     f.clamp_indirect = clamp_indirect;
+    f.taa_blend = std::min(std::max(settings.taa_blend, 0.01f), 1.f);
+    f.taa_clamp = std::max(settings.taa_clamp, 0.f);
+    f.taau_sharpness = std::max(settings.taau_sharpness, 0.1f);
+    f.taau_floor = std::min(std::max(settings.taau_floor, 0.f), 1.f);
+    f.history_frames = std::max(settings.history_frames, 1.f);
+    f.spec_history_frames = std::max(settings.spec_history_frames, 1.f);
+    f.spec_bounces = std::min(std::max(settings.specular_bounces, 1), 32);
+    f.view = settings.view;
     if (have_prev_cam) {
       f.prev = prev_cam;
       float moved = 0.f, eye = 0.f, dir = 0.f;
@@ -1064,6 +1104,28 @@ struct TinyPathTracer::Impl {
     if (frame_idx > 0) gi = 1 - gi;  // last frame's G-buffer is what this one reprojects into
     if (wk) wk->gi = gi;
     f.frame_idx = frame_idx;
+    // averaging: it starts when nothing has changed for converge_after
+    // seconds, in frames at the recent frame rate
+    {
+      const auto now = std::chrono::steady_clock::now();
+      if (have_last_trace) {
+        const double dt = std::chrono::duration<double>(now - last_trace).count();
+        if (dt > 0.0 && dt < 1.0) frame_period = 0.9 * frame_period + 0.1 * dt;
+      }
+      last_trace = now;
+      have_last_trace = true;
+      const std::array<float, 20> k = knobs(settings);
+      const bool knobs_changed = !have_knobs || k != last_knobs;
+      last_knobs = k;
+      have_knobs = true;
+      // (any change of the camera: cam_moved overlooks turns under a quarter
+      // degree a frame, which averaging would smear)
+      const bool cam_changed = !have_prev_cam || std::memcmp(&f.cam, &prev_cam, sizeof(PtCamera)) != 0;
+      f.still_reset = (frame_idx == 0 || cam_changed || knobs_changed) ? 1 : 0;
+      f.converge_delay = settings.converge
+                             ? int(std::ceil(std::max(settings.converge_after, 0.f) / std::max(frame_period, 1e-4)))
+                             : -1;
+    }
     f.jitter_x = halton(frame_idx % 16 + 1, 2);
     f.jitter_y = halton(frame_idx % 16 + 1, 3);
     const long long pixels = (long long)w * h;
@@ -1075,6 +1137,14 @@ struct TinyPathTracer::Impl {
     f.tile_y0 = 0;
     f.tile_y1 = th;
     PtLights L = lights;
+    for (int a = 0; a < 3; ++a) {
+      L.sun_radiance[a] *= settings.sun_scale;
+      L.sun_disk[a] *= settings.sun_scale;
+      L.sky_zenith[a] *= settings.sky_scale;
+      L.sky_horizon[a] *= settings.sky_scale;
+      L.sky_ground[a] *= settings.sky_scale;
+      L.lamp_emit[a] *= settings.lamp_scale;
+    }
     L.bg_on = background_on ? 1 : 0;
     for (int k = 0; k < 12; ++k) L.bg[k] = background[k];
     PtBuffers b = buffers();
@@ -1165,8 +1235,9 @@ struct TinyPathTracer::Impl {
     if (use_denoiser) {
       float* dsts[2] = {den_a.as<float>(), den_b.as<float>()};
       float* vars[2] = {var_b.as<float>(), var_a.as<float>()};
-      const int steps[4] = {1, 2, 4, 8};
-      for (int k = 0; k < 4; ++k) {
+      const int steps[6] = {1, 2, 4, 8, 16, 32};
+      const int passes = std::min(std::max(settings.denoise_passes, 1), 6);
+      for (int k = 0; k < passes; ++k) {
         int step = steps[k];
         float* dst = dsts[k % 2];
         float* var_out = vars[k % 2];
@@ -1206,6 +1277,18 @@ struct TinyPathTracer::Impl {
       }
       ti = 1 - ti;
       final_color = out;
+      // averaging while nothing moves
+      launch("pt_still", 1, {&f, &b});
+      if (f.converge_delay >= 0) {
+        float* m = mean.as<float>();
+        const float* t = out;
+        int count = out_w * out_h;
+        launch("pt_converge", count, {&f, &b, &t, &m, &count});
+        final_color = m;
+      }
+      if (still_host) {
+        driver->check(driver->cuMemcpyDtoHAsync(still_host, still_buf.ptr + 32, 16, stream), "cuMemcpyDtoH");
+      }
     }
     prev_cam = f.cam;
     have_prev_cam = true;
@@ -1219,8 +1302,10 @@ struct TinyPathTracer::Impl {
     PtBuffers b = buffers();
     PtFrame f = last_frame;
     const float* fc = final_color;
+    const float* fd = final_diff;
+    const float* fs = final_spec;
     int ow = out_w, oh = out_h;
-    launch("pt_composite", (long long)ow * oh, {&f, &b, &fc, &rgba, &depth, &ow, &oh});
+    launch("pt_composite", (long long)ow * oh, {&f, &b, &fc, &rgba, &depth, &ow, &oh, &fd, &fs});
   }
 
   // -- OpenGL -----------------------------------------------------------------------------------------------
@@ -1484,17 +1569,28 @@ struct TinyPathTracer::Impl {
     worker_static_version = static_version;
   }
 
-  // whether the renderer's vertices changed since the last call (a hash of them)
-  bool vertices_changed(CUdeviceptr base, long long vertex_bytes) {
-    hash_buf.reserve(*driver, 8);
-    memset8(hash_buf, 0, 8);
+  // this frame's hashes of the renderer's vertices in use (used bytes from
+  // base) and of its instances (after vertex_bytes), into still[0] and
+  // still[1]: what pt_still compares with last frame's
+  void hash_scene(CUdeviceptr base, long long used, long long vertex_bytes, size_t inst_bytes) {
+    driver->make_current();
+    driver->check(driver->cuMemsetD8Async(still_buf.ptr, 0, 16, stream), "cuMemsetD8");
+    unsigned long long* out = still_buf.as<unsigned long long>();
     const unsigned* words = reinterpret_cast<const unsigned*>(static_cast<uintptr_t>(base));
-    long long n = vertex_bytes / 4;
-    unsigned long long* out = hash_buf.as<unsigned long long>();
+    long long n = used / 4;
     launch_blocks("pt_hash_words", 512, 256, {&words, &n, &out});
+    const unsigned* inst = reinterpret_cast<const unsigned*>(static_cast<uintptr_t>(base + CUdeviceptr(vertex_bytes)));
+    long long ni = (long long)inst_bytes;  // 4 arrays of inst_bytes: in words, inst_bytes
+    unsigned long long* out_inst = out + 1;
+    const unsigned blocks = unsigned(std::min<long long>(512, std::max<long long>(1, (ni + 255) / 256)));
+    launch_blocks("pt_hash_words", blocks, 256, {&inst, &ni, &out_inst});
+  }
+
+  // whether the renderer's vertices changed since the last call (their hash, hash_scene's)
+  bool vertices_changed() {
     unsigned long long h = 0;
     driver->make_current();
-    driver->check(driver->cuMemcpyDtoHAsync(&h, hash_buf.ptr, 8, stream), "cuMemcpyDtoH");
+    driver->check(driver->cuMemcpyDtoHAsync(&h, still_buf.ptr, 8, stream), "cuMemcpyDtoH");
     driver->check(driver->cuStreamSynchronize(stream), "cuStreamSynchronize");
     const bool changed = !vertex_hash_known || h != vertex_hash;
     vertex_hash = h;
@@ -1602,6 +1698,11 @@ struct TinyPathTracer::Impl {
       if (size_t(sc.vertex_bytes) + 4 * inst_bytes > size) {
         throw std::runtime_error("the renderer's vertex buffer is smaller than its instances need");
       }
+      // (the vertices in use: the buffer has room for more)
+      long long used = 0;
+      for (const auto& d : sc.shapes) used = std::max(used, (long long)(d.vertex_offset + d.num_vertices) * 36);
+      used = std::min(used, (long long)sc.vertex_bytes);
+      hash_scene(base, used, sc.vertex_bytes, inst_bytes);
       bool refit = true;
       PtScene wscene{};
       if (wk) {
@@ -1614,14 +1715,10 @@ struct TinyPathTracer::Impl {
           worker_cache_epoch = cache_epoch;
         }
         if (worker_static_version != static_version) mirror_static();
-        // (the vertices in use: the buffer has room for more)
-        long long used = 0;
-        for (const auto& d : sc.shapes) used = std::max(used, (long long)(d.vertex_offset + d.num_vertices) * 36);
-        used = std::min(used, (long long)sc.vertex_bytes);
         const size_t need = size_t(sc.vertex_bytes) + 4 * inst_bytes;
         const CUdeviceptr before = wk->vbo_copy.ptr;
         wk->vbo_copy.reserve(*wk->driver, need);
-        refit = vertices_changed(base, used) || wk->vbo_copy.ptr != before || !wk->blas_built;
+        refit = vertices_changed() || wk->vbo_copy.ptr != before || !wk->blas_built;
         if (refit) peer_copy(wk->vbo_copy.ptr, *wk->driver, base, *driver, size_t(used));
         peer_copy(wk->vbo_copy.ptr + CUdeviceptr(sc.vertex_bytes), *wk->driver, base + CUdeviceptr(sc.vertex_bytes),
                   *driver, 4 * inst_bytes);
@@ -1634,7 +1731,7 @@ struct TinyPathTracer::Impl {
       PtScene scene = prepare_scene(base, sc.vertex_bytes, refit);
       trace(scene, wk ? &wscene : nullptr, sc, width, height, vp[2], vp[3], settings.tonemap, settings.exposure,
             settings.denoise,
-            settings.firefly_clamp);
+            settings.firefly_clamp, settings);
       finish_instances(base, sc.vertex_bytes);
       if (wk) {
         wk->finish_instances(wk->vbo_copy.ptr, sc.vertex_bytes);
@@ -1763,7 +1860,18 @@ void TinyPathTracer::disable_background() {
 
 void TinyPathTracer::reset() { impl_->reset(); }
 int TinyPathTracer::frame_index() const { return impl_->frame_idx; }
+int TinyPathTracer::cuda_device() const { return impl_->device; }
 int TinyPathTracer::gpu_count() const { return impl_->worker ? 2 : 1; }
+int TinyPathTracer::still_frames() const {
+  const unsigned long long* h = impl_->still_host;
+  return h ? int(std::min<unsigned long long>(h[0], 1u << 30)) : 0;
+}
+int TinyPathTracer::averaged_frames() const {
+  const unsigned long long* h = impl_->still_host;
+  if (!h || !converge) return 0;
+  const long long n = (long long)h[0] - (long long)h[1];
+  return n > 0 ? int(std::min<long long>(n + 1, 1 << 22)) : 0;
+}
 float TinyPathTracer::split() const { return impl_->worker ? impl_->split_frac : 1.f; }
 int TinyPathTracer::width() const { return impl_->out_w; }
 int TinyPathTracer::height() const { return impl_->out_h; }

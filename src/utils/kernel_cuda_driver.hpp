@@ -201,6 +201,10 @@ class CudaDriver {
                                 CUcontext, size_t, CUstream) = nullptr;
   CUresult (*cuDeviceCanAccessPeer)(int*, CUdevice, CUdevice) = nullptr;
   CUresult (*cuCtxEnablePeerAccess)(CUcontext, unsigned) = nullptr;
+  // page-locked host memory, which asynchronous copies to the host can use
+  // without blocking
+  CUresult (*cuMemAllocHost)(void**, size_t) = nullptr;
+  CUresult (*cuMemFreeHost)(void*) = nullptr;
 
  private:
   DynamicLibrary library_;
@@ -267,6 +271,8 @@ class CudaDriver {
     library_.load(cuMemcpyPeerAsync, "cuMemcpyPeerAsync");
     library_.load(cuDeviceCanAccessPeer, "cuDeviceCanAccessPeer");
     library_.load(cuCtxEnablePeerAccess, "cuCtxEnablePeerAccess");
+    library_.load(cuMemAllocHost, "cuMemAllocHost_v2");
+    library_.load(cuMemFreeHost, "cuMemFreeHost");
     check(cuInit(0), "cuInit");
     cuDriverGetVersion(&driver_version_);
     int count = 0;

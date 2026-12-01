@@ -61,11 +61,15 @@ ENDIF(ENABLE_EGL)
 
 SET(OpenGLWindow_SRCS ${OpenGLWindow_SRCS}
     ../../../third_party/stb_image/stb_image_write.cpp
-    ../../../third_party/stb_image/stb_image.cpp)
+    ../../../third_party/stb_image/stb_image.cpp
+    ../../../third_party/dear_imgui/opengl3/imgui_impl_opengl3.cpp)
 
 MESSAGE("OpenGLWindow_SRCS=${OpenGLWindow_SRCS}")
 
 ADD_LIBRARY(opengl_window ${OpenGLWindow_SRCS} ${OpenGLWindow_HDRS})
+# TinyPathTracerPanel (tiny_path_tracer_panel.cpp): Dear ImGui and its OpenGL 3 backend (glad)
+target_include_directories(opengl_window PRIVATE ../../../third_party/dear_imgui ../../../third_party/glad)
+target_link_libraries(opengl_window dear_imgui)
 
 IF(ENABLE_EGL)
     target_compile_definitions(opengl_window PUBLIC TINY_USE_EGL PRIVATE TINY_USE_EGL)    

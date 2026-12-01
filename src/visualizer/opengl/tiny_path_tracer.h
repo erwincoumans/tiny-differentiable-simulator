@@ -58,6 +58,22 @@ enum TinyPathTracerTonemap {
   TINY_TONEMAP_ACES = 1,
 };
 
+// What TinyPathTracer::view shows: the image, or one of the buffers behind it.
+enum TinyPathTracerView {
+  TINY_PT_VIEW_IMAGE = 0,
+  TINY_PT_VIEW_ALBEDO,    // the surfaces' colors (textures times instance colors)
+  TINY_PT_VIEW_NORMAL,    // shading normals, as 0.5 + 0.5 n
+  TINY_PT_VIEW_DEPTH,     // white near, black far: 0.5 at 100 near-plane distances
+  TINY_PT_VIEW_DIFFUSE,   // the denoised light on diffuse surfaces (before their color)
+  TINY_PT_VIEW_SPECULAR,  // the denoised reflections (metal, glass, clear coats)
+  TINY_PT_VIEW_NOISY,     // this frame's image before the denoiser and TAA
+  TINY_PT_VIEW_HISTORY,   // the denoiser's frames of history (heat: few to history_frames)
+  TINY_PT_VIEW_VARIANCE,  // the denoiser's noise estimate, relative (heat)
+  TINY_PT_VIEW_MATERIAL,  // Lambertian grey, metal gold, glass blue, emissive white
+  TINY_PT_VIEW_COAT,      // thin panes' reflectance in front of the surfaces (heat)
+  TINY_PT_VIEW_COUNT
+};
+
 // What TinyGLInstancingRenderer::get_path_tracer_scene() reports.
 struct TinyPathTracerShapeDesc {
   int vertex_offset{0};
@@ -126,6 +142,43 @@ class TinyPathTracer {
   // The rows are balanced by each GPU's time.
   int second_device{-1};
 
+  // Averaging while nothing moves: once the camera, the instances, the
+  // vertices and the settings above and below have not changed for
+  // converge_after seconds, the image shown is the mean of the frames since,
+  // so that it settles and stops changing (TAA alone keeps a tenth of each new
+  // frame: some noise always shows, small bright lights shimmer).
+  bool converge{true};
+  float converge_after{0.5f};
+  // the frames nothing has changed for, and of them the frames averaged
+  // (last frame's or the one before: read without waiting for the GPU)
+  int still_frames() const;
+  int averaged_frames() const;
+
+  // Temporal anti-aliasing: the share of a new frame in the history (more as
+  // the image moves), and its clamp (the history is kept within this many
+  // standard deviations of the new frame's 3x3 neighbourhood: less ghosting,
+  // more noise). Temporal upscaling (scale < 1): how sharply the samples are
+  // weighed by their distance to an output pixel's centre (a Gaussian,
+  // exp(-sharpness d^2), d in output pixels), and the least share of a frame.
+  float taa_blend{0.1f};
+  float taa_clamp{1.25f};
+  float taau_sharpness{4.5f};
+  float taau_floor{0.5f};
+  // The denoiser: frames of history for the diffuse light and for the
+  // reflections (with a still camera; 6 while it moves), and a-trous passes
+  // (each twice as wide as the last: 4 spans 31 pixels).
+  float history_frames{25.f};
+  float spec_history_frames{33.f};
+  int denoise_passes{4};
+  // bounces through metal and glass, at most
+  int specular_bounces{8};
+  // scales of the sun's, the sky's and the lamp's light
+  float sun_scale{1.f};
+  float sky_scale{1.f};
+  float lamp_scale{1.f};
+  // TinyPathTracerView: the image, or one of the buffers behind it
+  int view{TINY_PT_VIEW_IMAGE};
+
   // Lights. Setting any of them stops the default sun and sky; lights are in
   // linear RGB, a sun's radiance is what a white surface facing it reflects.
   void set_sky(const ::TINY::TinyVector3f& zenith, const ::TINY::TinyVector3f& horizon,
@@ -151,6 +204,8 @@ class TinyPathTracer {
   void reset();
 
   int frame_index() const;
+  // the CUDA device it traces on (the window's)
+  int cuda_device() const;
   // the GPUs tracing (1 or 2), and the fraction of the rows the first traces
   int gpu_count() const;
   float split() const;

@@ -128,6 +128,11 @@ pytinyopengl3_sources = ["python/pytinyopengl3.cc",\
 "src/visualizer/opengl/tiny_opengl_fontstashcallbacks.cpp",\
 "src/visualizer/opengl/tiny_opengl3_app.cpp",\
 "src/visualizer/opengl/tiny_path_tracer.cpp",\
+"src/visualizer/opengl/tiny_path_tracer_panel.cpp",\
+"third_party/dear_imgui/imgui.cpp",\
+"third_party/dear_imgui/imgui_draw.cpp",\
+"third_party/dear_imgui/imgui_widgets.cpp",\
+"third_party/dear_imgui/opengl3/imgui_impl_opengl3.cpp",\
 "src/visualizer/opengl/tiny_obj_shapes.cpp",\
 "src/visualizer/opengl/utils/tiny_logging.cpp",\
 "third_party/stb_image/stb_image_write.cpp",\
@@ -297,6 +302,7 @@ pytinyopengl3_ext = Extension(
         ".", "third_party/pybind11/include", 
         "third_party/optionalX11",
         "third_party/glad",
+        "third_party/dear_imgui",
         "third_party",
     ])
 extensions.append(pytinyopengl3_ext)

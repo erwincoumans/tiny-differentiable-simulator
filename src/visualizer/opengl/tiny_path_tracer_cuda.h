@@ -1239,7 +1239,7 @@ __device__ V3 specular_radiance(const PtScene& s, const PtLights& L, const PtFra
     --sp;
     V3 ro = st_o[sp], rd = st_d[sp], tp = st_t[sp];
     float dist = st_r[sp];
-    for (int bounce = st_b[sp]; bounce < 8; ++bounce) {
+    for (int bounce = st_b[sp]; bounce < f.spec_bounces; ++bounce) {
       if (maxc(tp) < 1e-4f) break;
       const Hit h = trace_closest(s, ro, rd);
       if (h.inst < 0) { sum = sum + mul(tp, sky_with_sun(L, rd)); break; }
@@ -1487,12 +1487,13 @@ extern "C" __global__ void pt_temporal(PtScene s, PtFrame f, PtBuffers b) {
     return;
   }
   const int j = ry * f.width + rx;
-  const float n = fminf(b.prev_hist_len[j] + 1.f, 32.f);
-  const float alpha = fmaxf(1.f / n, 0.04f);
-  // reflections stay responsive while the camera moves, and converge when it stops
-  const float max_spec_n = f.cam_moved != 0 ? 6.f : 48.f;
-  const float n_s = fminf(b.prev_hist_len[j] + 1.f, max_spec_n);
-  const float alpha_s = fmaxf(1.f / n_s, 0.025f);
+  // the frames of history, up to f.history_frames (diffuse) and
+  // f.spec_history_frames (reflections, which stay responsive while the camera
+  // moves: 6 frames)
+  const float n = fminf(b.prev_hist_len[j] + 1.f, fmaxf(f.history_frames, f.spec_history_frames));
+  const float alpha = 1.f / fminf(n, f.history_frames);
+  const float max_spec_n = f.cam_moved != 0 ? fminf(6.f, f.spec_history_frames) : f.spec_history_frames;
+  const float alpha_s = 1.f / fminf(n, max_spec_n);
   st4(b.hist_diff, i, ld4(b.prev_hist_diff, j) * (1.f - alpha) + d_in * alpha);
   st4(b.hist_spec, i, ld4(b.prev_hist_spec, j) * (1.f - alpha_s) + s_in * alpha_s);
   // the albedo too, which the composite multiplies in: textures and edges, averaged over the jittered frames,
@@ -1657,8 +1658,9 @@ __device__ V3 history_catmull_rom(const float* prev, int width, int height, floa
 // would flicker. Each pixel's centre is followed back to last frame (its
 // surface moved with its instance, or for the sky the camera's turn), last
 // frame's result read there (Catmull-Rom), clamped to this frame's 3x3
-// neighbourhood (mean +- 1.25 sigma, YCoCg: no ghosts), and 10 % of the new
-// frame blended in, up to 40 % as the image moves faster (less smear).
+// neighbourhood (mean +- f.taa_clamp sigmas, 1.25, YCoCg: no ghosts), and
+// f.taa_blend (10 %) of the new frame blended in, 30 % more as the image moves
+// faster (less smear).
 // TAA's weights for a color: 1 / (1 + its exposed luminance) (Karis): a
 // pixel that the jitter puts on a light smaller than a pixel on some frames
 // and beside it on others does not then swing with it (a lantern is many times
@@ -1689,7 +1691,7 @@ extern "C" __global__ void pt_taa(PtScene s, PtFrame f, PtBuffers b, const float
   m1 = m1 / 9.f;
   const V3 var = m2 / 9.f - mul(m1, m1);
   const V3 sigma = v3(sqrtf(fmaxf(var.x, 0.f)), sqrtf(fmaxf(var.y, 0.f)), sqrtf(fmaxf(var.z, 0.f)));
-  const V3 lo = m1 - sigma * 1.25f, hi = m1 + sigma * 1.25f;
+  const V3 lo = m1 - sigma * f.taa_clamp, hi = m1 + sigma * f.taa_clamp;
 
   const int inst = b.g_inst[i];
   V3 rel;
@@ -1721,23 +1723,18 @@ extern "C" __global__ void pt_taa(PtScene s, PtFrame f, PtBuffers b, const float
   if (!have) { st4(out, i, c); return; }
   V3 hy = to_ycocg(hist);
   hy = v3(fminf(fmaxf(hy.x, lo.x), hi.x), fminf(fmaxf(hy.y, lo.y), hi.y), fminf(fmaxf(hy.z, lo.z), hi.z));
-  st4(out, i, taa_blend(f, from_ycocg(hy), c, 0.1f + 0.3f * fminf(speed * 0.25f, 1.f)));
+  st4(out, i, taa_blend(f, from_ycocg(hy), c, fminf(f.taa_blend + 0.3f * fminf(speed * 0.25f, 1.f), 1.f)));
 }
 
 // Temporal upscaling: the frame's color, traced at f.width x f.height with a
 // jitter, into an anti-aliased history at the output's ow x oh (larger). An
 // output pixel's color this frame is its nearby samples' (3x3), weighted by
-// how close each lands to its centre (a Gaussian, in output pixels), and how
+// how close each lands to its centre (a Gaussian, in output pixels:
+// exp(-f.taau_sharpness d^2)), and how
 // much of it goes into the history, by how close the nearest one is: over the
 // jitter's 16 frames, every output pixel gets samples near its centre. The
 // history is reprojected (Catmull-Rom) and clamped to the samples' range, as
 // pt_taa does.
-#ifndef TAAU_SHARPNESS
-#define TAAU_SHARPNESS 4.5f
-#endif
-#ifndef TAAU_FLOOR
-#define TAAU_FLOOR 0.5f
-#endif
 extern "C" __global__ void pt_taau(PtScene s, PtFrame f, PtBuffers b, const float* color, const float* prev,
                                    float* out, int ow, int oh) {
   const int io = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1755,7 +1752,7 @@ extern "C" __global__ void pt_taau(PtScene s, PtFrame f, PtBuffers b, const floa
       const int qx = min(max(ix0 + dx, 0), f.width - 1), qy = min(max(iy0 + dy, 0), f.height - 1);
       const V3 c = ld4(color, qy * f.width + qx);
       const float ox = (qx + f.jitter_x - cx) / sx, oy = (qy + f.jitter_y - cy) / sy;  // in output pixels
-      const float w = __expf(-TAAU_SHARPNESS * (ox * ox + oy * oy)) * taa_weight(f, c);
+      const float w = __expf(-f.taau_sharpness * (ox * ox + oy * oy)) * taa_weight(f, c);
       sum = sum + c * w;
       wsum += w;
       if (dx == 0 && dy == 0) wnear = w;
@@ -1769,7 +1766,7 @@ extern "C" __global__ void pt_taau(PtScene s, PtFrame f, PtBuffers b, const floa
   m1 = m1 / 9.f;
   const V3 var = m2 / 9.f - mul(m1, m1);
   const V3 sigma = v3(sqrtf(fmaxf(var.x, 0.f)), sqrtf(fmaxf(var.y, 0.f)), sqrtf(fmaxf(var.z, 0.f)));
-  const V3 lo = m1 - sigma * 1.25f, hi = m1 + sigma * 1.25f;
+  const V3 lo = m1 - sigma * f.taa_clamp, hi = m1 + sigma * f.taa_clamp;
 
   // where the output pixel was last frame: its nearest sample's surface point,
   // carried by its instance's motion, then from the sample to the pixel's centre
@@ -1809,16 +1806,79 @@ extern "C" __global__ void pt_taau(PtScene s, PtFrame f, PtBuffers b, const floa
   // as much as pt_taa takes on metal and glass, whose reflections do not move
   // with the surface the history is reprojected by
   const int mt = b.g_mat[i0];
-  const float near = (mt == MAT_METAL || mt == MAT_DIELECTRIC) ? 1.f : TAAU_FLOOR + (1.f - TAAU_FLOOR) * fminf(1.f, wsum);
-  const float alpha = (0.1f + 0.3f * fminf(speed * 0.25f, 1.f)) * near;
+  const float near = (mt == MAT_METAL || mt == MAT_DIELECTRIC) ? 1.f : f.taau_floor + (1.f - f.taau_floor) * fminf(1.f, wsum);
+  const float alpha = fminf(f.taa_blend + 0.3f * fminf(speed * 0.25f, 1.f), 1.f) * near;
   st4(out, io, taa_blend(f, from_ycocg(hy), cur, alpha));
 }
+
+// Averaging while nothing moves. TAA keeps a share of every new frame (10 %),
+// so its noise settles at about what 19 frames average to and never below:
+// with the camera still, small bright lights and noisy corners keep
+// shimmering. Once the camera, the instances, the vertices and the settings
+// have stayed the same for f.converge_delay frames (latched in still[5] when
+// they last changed), the image shown is the mean of TAA's results since,
+// which stops changing as the frames add up.
+//
+// pt_still (one thread): still[0] and still[1] are this frame's hashes of the
+// vertices and the instances (pt_hash_words), still[2] and still[3] last
+// frame's; still[4] counts the frames since anything changed.
+extern "C" __global__ void pt_still(PtFrame f, PtBuffers b) {
+  if (blockIdx.x != 0 || threadIdx.x != 0) return;
+  unsigned long long* st = b.still;
+  const bool changed = f.still_reset != 0 || st[0] != st[2] || st[1] != st[3];
+  if (changed) {
+    st[4] = 0ull;
+    st[5] = (unsigned long long)max(f.converge_delay, 0);
+  } else {
+    st[4] += 1ull;
+  }
+  st[2] = st[0];
+  st[3] = st[1];
+}
+
+// the mean of TAA's results (taa, at the output's resolution) since the
+// delay, in mean
+extern "C" __global__ void pt_converge(PtFrame f, PtBuffers b, const float* taa, float* mean, int count) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= count) return;
+  const long long n = (long long)b.still[4] - (long long)b.still[5];
+  const V3 c = ld4(taa, i);
+  if (n <= 0) { st4(mean, i, c); return; }
+  const float k = (float)min(n + 1, 1ll << 22);
+  const V3 m = ld4(mean, i);
+  st4(mean, i, m + (c - m) * (1.f / k));
+}
+
+// a value in [0, 1] as a color: blue, cyan, green, yellow, red
+__device__ V3 heat(float t) {
+  t = fminf(fmaxf(t, 0.f), 1.f);
+  const V3 k[5] = {v3(0.05f, 0.05f, 0.6f), v3(0.f, 0.7f, 0.9f), v3(0.1f, 0.8f, 0.1f), v3(1.f, 0.9f, 0.f),
+                   v3(0.9f, 0.1f, 0.05f)};
+  const float x = t * 4.f;
+  const int a = min((int)x, 3);
+  return k[a] + (k[a + 1] - k[a]) * (x - a);
+}
+
+// The views (TinyPathTracer::view): the image, or one of the buffers behind it
+#define VIEW_IMAGE 0
+#define VIEW_ALBEDO 1
+#define VIEW_NORMAL 2
+#define VIEW_DEPTH 3
+#define VIEW_DIFFUSE 4
+#define VIEW_SPECULAR 5
+#define VIEW_NOISY 6
+#define VIEW_HISTORY 7
+#define VIEW_VARIANCE 8
+#define VIEW_MATERIAL 9
+#define VIEW_COAT 10
 
 // The frame (color: at the output's ow x oh, which may be larger than the
 // traced f.width x f.height) into the pixel buffers, tonemapped and in sRGB,
 // and its depth (of the nearest traced pixel), for OpenGL: bottom row first.
+// Another f.view shows a buffer (of the nearest traced pixel) instead: the
+// denoised diffuse light (diff) and reflections (spec), say.
 extern "C" __global__ void pt_composite(PtFrame f, PtBuffers b, const float* color, unsigned* out_rgba,
-                                        float* out_depth, int ow, int oh) {
+                                        float* out_depth, int ow, int oh, const float* diff, const float* spec) {
   const int io = blockIdx.x * blockDim.x + threadIdx.x;
   if (io >= ow * oh) return;
   const int px = io % ow, py = io / ow;
@@ -1827,8 +1887,46 @@ extern "C" __global__ void pt_composite(PtFrame f, PtBuffers b, const float* col
   const int i = ty * f.width + tx;
   const int mt = b.g_mat[i];
   V3 lin = ld4(color, io);
-  lin = lin * f.exposure;
-  if (f.tonemap == TONEMAP_ACES) lin = v3(aces(lin.x), aces(lin.y), aces(lin.z));
+  bool tonemapped = true;  // the views of light are exposed and tonemapped as the image is
+  if (f.view == VIEW_ALBEDO) {
+    lin = ld4(b.g_albedo, i);
+    tonemapped = false;
+  } else if (f.view == VIEW_NORMAL) {
+    lin = mt >= 0 ? ld4(b.g_norm, i) * 0.5f + v3(0.5f) : v3(0.f);
+    tonemapped = false;
+  } else if (f.view == VIEW_DEPTH) {
+    // 0.5 at 100 near planes (the demos' camera distance), white near, black far
+    const float near = f.proj_m14 / (f.proj_m10 - 1.f);
+    const float z = mt >= 0 ? fmaxf(dot(ld4(b.g_pos, i) - ld3(f.cam.eye), ld3(f.cam.w)), 0.f) : 1e30f;
+    lin = v3(1.f - z / (z + 100.f * fabsf(near)));
+    tonemapped = false;
+  } else if (f.view == VIEW_DIFFUSE) {
+    lin = mt == MAT_LAMBERTIAN ? ld4(diff, i) : v3(0.f);
+  } else if (f.view == VIEW_SPECULAR) {
+    lin = mt >= 0 ? ld4(spec, i) : v3(0.f);
+  } else if (f.view == VIEW_NOISY) {  // this frame's, before the denoiser and TAA
+    lin = ld4(b.g_albedo, i);
+    if (mt == MAT_LAMBERTIAN) lin = mul(lin, ld4(b.curr_diff, i)) + ld4(b.curr_spec, i);
+    else if (mt >= 0) lin = ld4(b.curr_spec, i);
+  } else if (f.view == VIEW_HISTORY) {  // the denoiser's frames of history
+    lin = mt >= 0 ? heat(b.hist_len[i] / fmaxf(f.history_frames, 1.f)) : v3(0.f);
+    tonemapped = false;
+  } else if (f.view == VIEW_VARIANCE) {  // the denoiser's estimate of the noise: sigma / mean
+    const float l = luminance(ld4(diff, i));
+    lin = mt == MAT_LAMBERTIAN ? heat(sqrtf(b.var[i]) / fmaxf(l, 1e-3f)) : v3(0.f);
+    tonemapped = false;
+  } else if (f.view == VIEW_MATERIAL) {  // Lambertian grey, metal gold, glass blue, emissive white
+    const V3 m[4] = {v3(0.5f), v3(0.9f, 0.7f, 0.2f), v3(0.3f, 0.6f, 1.f), v3(1.f)};
+    lin = mt >= 0 && mt < 4 ? m[mt] : v3(0.f);
+    tonemapped = false;
+  } else if (f.view == VIEW_COAT) {  // thin panes' reflectance in front of the surface
+    lin = b.g_coat[i] > 0.f ? heat(b.g_coat[i] * 4.f) : v3(0.f);
+    tonemapped = false;
+  }
+  if (tonemapped) {
+    lin = lin * f.exposure;
+    if (f.tonemap == TONEMAP_ACES) lin = v3(aces(lin.x), aces(lin.y), aces(lin.z));
+  }
   const int o = (oh - 1 - py) * ow + px;
   out_rgba[o] = linear_to_srgb_byte(lin.x) | (linear_to_srgb_byte(lin.y) << 8) |
                 (linear_to_srgb_byte(lin.z) << 16) | (255u << 24);

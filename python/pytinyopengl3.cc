@@ -43,6 +43,7 @@
 //to expose OpenGL constants
 #include "visualizer/opengl/tiny_opengl_include.h"
 #include "visualizer/opengl/tiny_path_tracer.h"
+#include "visualizer/opengl/tiny_path_tracer_panel.h"
 #include "visualizer/opengl/tiny_obj_shapes.h"
 #include "utils/kernel_nvrtc.hpp"
 
@@ -835,6 +836,11 @@ if not _os.environ.get("TDS_NVRTC_LIBRARY"):
   m.attr("MATERIAL_EMISSIVE") = int(TINY_MATERIAL_EMISSIVE);
   m.attr("TONEMAP_CLAMP") = int(TINY_TONEMAP_CLAMP);
   m.attr("TONEMAP_ACES") = int(TINY_TONEMAP_ACES);
+  {
+    const char* views[TINY_PT_VIEW_COUNT] = {"IMAGE", "ALBEDO", "NORMAL", "DEPTH", "DIFFUSE", "SPECULAR",
+                                             "NOISY", "HISTORY", "VARIANCE", "MATERIAL", "COAT"};
+    for (int k = 0; k < TINY_PT_VIEW_COUNT; ++k) m.attr((std::string("VIEW_") + views[k]).c_str()) = k;
+  }
 
   using V3 = std::array<float, 3>;
   auto tv = [](const V3& v) { return ::TINY::TinyVector3f(v[0], v[1], v[2]); };
@@ -848,6 +854,26 @@ if not _os.environ.get("TDS_NVRTC_LIBRARY"):
                      "a pixel's bounce light above this is clamped to it (fewer fireflies); 0: no clamp")
       .def_readwrite("second_device", &TinyPathTracer::second_device,
                      "a second CUDA device that traces part of each frame, peer to peer (-1: none)")
+      .def_readwrite("converge", &TinyPathTracer::converge,
+                     "average the frames once nothing has changed for converge_after seconds (the image settles)")
+      .def_readwrite("converge_after", &TinyPathTracer::converge_after, "seconds still before averaging")
+      .def_property_readonly("still_frames", &TinyPathTracer::still_frames, "the frames nothing has changed for")
+      .def_property_readonly("averaged_frames", &TinyPathTracer::averaged_frames,
+                             "the frames averaged so far (0: not averaging)")
+      .def_readwrite("taa_blend", &TinyPathTracer::taa_blend, "the share of a new frame in TAA's history")
+      .def_readwrite("taa_clamp", &TinyPathTracer::taa_clamp, "TAA's clamp, in standard deviations")
+      .def_readwrite("taau_sharpness", &TinyPathTracer::taau_sharpness, "temporal upscaling's Gaussian")
+      .def_readwrite("taau_floor", &TinyPathTracer::taau_floor, "temporal upscaling's least share of a frame")
+      .def_readwrite("history_frames", &TinyPathTracer::history_frames, "the denoiser's diffuse history, frames")
+      .def_readwrite("spec_history_frames", &TinyPathTracer::spec_history_frames,
+                     "the denoiser's history of reflections, frames")
+      .def_readwrite("denoise_passes", &TinyPathTracer::denoise_passes, "the denoiser's a-trous passes (1-6)")
+      .def_readwrite("specular_bounces", &TinyPathTracer::specular_bounces, "bounces through metal and glass")
+      .def_readwrite("sun_scale", &TinyPathTracer::sun_scale)
+      .def_readwrite("sky_scale", &TinyPathTracer::sky_scale)
+      .def_readwrite("lamp_scale", &TinyPathTracer::lamp_scale)
+      .def_readwrite("view", &TinyPathTracer::view, "VIEW_IMAGE, or a buffer: VIEW_ALBEDO, VIEW_NORMAL, ...")
+      .def_property_readonly("cuda_device", &TinyPathTracer::cuda_device)
       .def_property_readonly("gpu_count", &TinyPathTracer::gpu_count, "the GPUs tracing: 1 or 2")
       .def_property_readonly("split", &TinyPathTracer::split, "the fraction of the rows the first GPU traces")
       .def("set_sky", [tv](TinyPathTracer& t, V3 zenith, V3 horizon, V3 ground) { t.set_sky(tv(zenith), tv(horizon), tv(ground)); },
@@ -877,6 +903,19 @@ if not _os.environ.get("TDS_NVRTC_LIBRARY"):
           if (!pixels.empty()) memcpy(out.mutable_data(), pixels.data(), pixels.size());
           return out;
       }, "the last traced frame, height x width x 4 (RGBA), top row first");
+  py::class_<TinyPathTracerPanel>(m, "TinyPathTracerPanel",
+      "An ImGui window with the path tracer's settings, hidden until its key (H). Make it after setting the "
+      "window's callbacks (it goes in front of them); call draw() after render_scene(), before swap_buffer().")
+      .def(py::init<TinyOpenGL3App&>(), py::arg("app"), py::keep_alive<1, 2>())
+      .def_property("visible", &TinyPathTracerPanel::visible, &TinyPathTracerPanel::set_visible)
+      .def_property("toggle_key", &TinyPathTracerPanel::toggle_key, &TinyPathTracerPanel::set_toggle_key,
+                    "the key that shows or hides it (0: none)")
+      .def_property("font_scale", &TinyPathTracerPanel::font_scale, &TinyPathTracerPanel::set_font_scale)
+      .def("set_status", &TinyPathTracerPanel::set_status, "a line of the app's own, at the top")
+      .def("draw", &TinyPathTracerPanel::draw)
+      .def_property_readonly("want_capture_mouse", &TinyPathTracerPanel::want_capture_mouse)
+      .def_property_readonly("want_capture_keyboard", &TinyPathTracerPanel::want_capture_keyboard)
+      .def("close", &TinyPathTracerPanel::close, "release its OpenGL objects (while the window is open)");
   m.def("extract_path", &my_extract_path);
   m.def("compute_camera_view_matrix", &compute_camera_view_matrix);
   m.def("compute_camera_projection_matrix", &compute_camera_projection_matrix);

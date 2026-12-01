@@ -4,7 +4,8 @@
     python pathtracer_hello.py --headless 64 --egl-device 1 --save hello.png
 
 T toggles between the path tracer and pytinyopengl3's rasterizer, G between one GPU and two (in a window, a
-second GPU traces part of each frame by default, if there is one); the mouse moves pytinyopengl3's camera. The
+second GPU traces part of each frame by default, if there is one), H shows the settings panel (ImGui); the mouse
+moves pytinyopengl3's camera. With the camera still, the frames are averaged: the image settles. The
 path tracer needs an NVIDIA GPU (the window's), its driver, and NVRTC: the CUDA toolkit, or
 pip install "pytinydiffsim[cuda]" (asked for when missing). Without them, render_scene() rasterizes and says why.
 """
@@ -89,7 +90,8 @@ def main():
         r.render_scene()
         if r.path_tracing:
             gpus = f"{tracer.gpu_count} GPU" + ("s" if tracer.gpu_count > 1 else "")
-            app.draw_text(f"path tracer, {gpus} (T: rasterizer, G: one GPU or two)", 12, 30, 0.3, [1, 1, 1, 1])
+            app.draw_text(f"path tracer, {gpus} (T: rasterizer, G: one GPU or two, H: settings)", 12, 30, 0.3,
+                          [1, 1, 1, 1])
         else:
             app.draw_text("rasterizer (T: path tracer)" + (f"  -- {tracer.last_error}" if tracer.last_error else ""),
                           12, 30, 0.3, [1, 1, 1, 1])
@@ -115,10 +117,12 @@ def main():
         previous(key, down)
 
     app.window.set_keyboard_callback(on_key)
+    panel = p.TinyPathTracerPanel(app)   # H: the path tracer's settings (in front of the callbacks: set them first)
     fps_t, fps_frames = time.perf_counter(), 0
     try:
         while not app.window.requested_exit():
             frame()
+            panel.draw()
             app.swap_buffer()
             fps_frames += 1
             now = time.perf_counter()
@@ -127,6 +131,7 @@ def main():
                 app.window.set_window_title(f"hello, path tracer  |  {fps_frames / (now - fps_t):.0f} FPS  |  {mode}")
                 fps_t, fps_frames = now, 0
     finally:
+        panel.close()
         app.window.set_keyboard_callback(previous)
     return 0
 

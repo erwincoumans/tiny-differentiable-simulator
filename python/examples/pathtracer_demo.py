@@ -14,7 +14,11 @@ The built-in atrium and hotel generate their geometry, material textures and lig
 Controls: the menu at the top left (click a model), or N / B: next / previous model, 1 - 9 / 0: a model.
 Free flight: W / S forward and back, A / D left and right, Q / E down and up (Shift: faster); left-drag looks
 around, right-drag pans, the wheel moves forward and back. V: denoiser on/off; T: trace at 1, 0.75 or 0.5 of the
-window's resolution; G: one GPU or two; - / =: exposure; R: reset the camera; P: save a PNG; H: hide the menu.
+window's resolution; G: one GPU or two; - / =: exposure; R: reset the camera; P: save a PNG; M: hide the menu;
+H: the settings panel (ImGui: the averaging, denoiser, anti-aliasing, lights, the buffers to view, ...).
+
+With the camera and the scene still, the frames are averaged after half a second: the image settles and stops
+changing (TAA alone keeps some noise moving: small lights shimmer). Moving anything starts it over.
 
 With two GPUs (--second-gpu, on by default in a window when there is a second one), the second traces part of
 each frame: they split the rows by their shading times and give the same image as one.
@@ -918,8 +922,9 @@ class Menu:
                  None),
                 (f"- =  exposure: {t.exposure:.2f}", None),
                 ("WASD QE  fly    drag  look    R  camera", None),
-                ("P  save PNG    H  hide menu", None),
-                (f"{self.fps:.1f} FPS", None)]
+                ("P  save PNG    M  hide menu    H  settings", None),
+                (f"{self.fps:.1f} FPS" + (f"    still: {t.averaged_frames} frames averaged" if t.averaged_frames else ""),
+                 None)]
         return out
 
     def draw(self):
@@ -1102,7 +1107,7 @@ def main():
                 fly.reset(viewer.camera)
             elif ch == "p":
                 state["save"] = True
-            elif ch == "h":
+            elif ch == "m":
                 menu.visible = not menu.visible
 
     def on_button(button, down, x, y):
@@ -1116,6 +1121,8 @@ def main():
     window.set_mouse_button_callback(on_button)
     window.set_mouse_move_callback(fly.mouse_move)
     window.set_wheel_callback(fly.wheel)
+    # the settings panel (H), in front of the callbacks above: the mouse over it is not the camera's
+    panel = p.TinyPathTracerPanel(app) if hasattr(p, "TinyPathTracerPanel") and not args.raster else None
     print(__doc__.split("Controls: ")[1].split("\n\n")[0])
     fps_t, fps_frames = time.perf_counter(), 0
     try:
@@ -1134,6 +1141,9 @@ def main():
                 state["save"] = False
                 save(os.path.abspath(f"{viewer.name}_{int(time.time())}.png"))
             menu.draw()
+            if panel:
+                panel.set_status(f"scene: {viewer.name}")
+                panel.draw()
             app.swap_buffer()
             fps_frames += 1
             now = time.perf_counter()
@@ -1143,6 +1153,8 @@ def main():
                 window.set_window_title(f"{title}  |  {menu.fps:.0f} FPS{gpus}")
                 fps_t, fps_frames = now, 0
     finally:
+        if panel:
+            panel.close()
         window.set_keyboard_callback(previous["key"])
         window.set_mouse_button_callback(previous["button"])
         window.set_mouse_move_callback(previous["move"])

@@ -12,7 +12,8 @@
 //                             [--headless FRAMES --egl-device N] [--png FILE]
 //                             [--animate]
 //
-// Mouse: pytinyopengl3's camera. Space: start or stop the animation. P: save
+// Mouse: pytinyopengl3's camera. Space: start or stop the animation. H: the
+// settings panel (TinyPathTracerPanel, ImGui). P: save
 // cornell.png. --headless renders FRAMES frames off screen (EGL) and saves
 // --png, without the animation unless --animate.
 
@@ -20,6 +21,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -28,6 +30,7 @@
 #include "visualizer/opengl/tiny_obj_shapes.h"
 #include "visualizer/opengl/tiny_opengl3_app.h"
 #include "visualizer/opengl/tiny_path_tracer.h"
+#include "visualizer/opengl/tiny_path_tracer_panel.h"
 
 using ::TINY::TinyQuaternionf;
 using ::TINY::TinyVector3f;
@@ -172,6 +175,9 @@ int main(int argc, char* argv[]) {
     g_previous_keyboard = app.m_window->get_keyboard_callback();
     app.m_window->set_keyboard_callback(keyboard);
   }
+  // H: the path tracer's settings (made after the callbacks: it goes in front of them)
+  std::unique_ptr<TinyPathTracerPanel> panel;
+  if (!headless) panel.reset(new TinyPathTracerPanel(app));
 
   float t = 0.f;
   int frame = 0;
@@ -201,6 +207,7 @@ int main(int argc, char* argv[]) {
       save_png(tracer, "cornell.png");
       g_save = false;
     }
+    if (panel) panel->draw();
     app.swap_buffer();
     ++frame;
   }

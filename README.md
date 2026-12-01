@@ -162,6 +162,21 @@ time. Two RTX 5090s at 1600x900: the Bistro 86 -> 57 ms a frame, Sponza
 16.4 -> 13.0, the living room 12.0 -> 10.3; small scenes gain little. The demo
 viewer uses the second GPU by default in a window (`--second-gpu`, G toggles it).
 
+With the camera and the scene still (instances, vertices and settings
+unchanged) for `converge_after` seconds (0.5), the frames are averaged
+(`tracer.converge`): the image settles and stops changing, where TAA alone
+keeps some noise moving (small bright lights shimmer). Anything that moves
+starts it over.
+
+`p.TinyPathTracerPanel(app)` (C++: `TinyPathTracerPanel`,
+`tiny_path_tracer_panel.h`) is a Dear ImGui window with the tracer's settings
+(the averaging, resolution and GPUs, the denoiser, TAA and upscaling, lights,
+bounces) and the buffers it can show instead of the image (albedo, normals,
+depth, denoised light, the noisy frame, the denoiser's history and noise
+estimate, materials), hidden until H. Make it after setting the window's
+callbacks (it goes in front of them: the mouse over the panel is not the
+camera's) and call `panel.draw()` after `render_scene()`. The examples have it.
+
 ### MeshCat Visualization
 
 * [MeshCat](https://github.com/rdeits/meshcat), a web-based visualizer that uses WebGL

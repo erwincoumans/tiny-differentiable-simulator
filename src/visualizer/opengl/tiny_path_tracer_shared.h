@@ -121,6 +121,19 @@ struct PtFrame {
   int tile_y1;
   // the SHARC tiles' size: one cache path a tile, about kSharcPaths a frame
   int sharc_tile;
+  // TinyPathTracer's settings (see tiny_path_tracer.h)
+  float taa_blend;       // the share of a new frame in TAA's history, when still
+  float taa_clamp;       // TAA's clamp: mean +- this many sigmas of the 3x3 neighbourhood
+  float taau_sharpness;  // temporal upscaling's Gaussian, in output pixels
+  float taau_floor;      // temporal upscaling: the least of a new frame's share
+  float history_frames;       // the denoiser's diffuse history, at most
+  float spec_history_frames;  // its specular history, at most (still camera)
+  int spec_bounces;      // metal and glass: bounces, at most
+  int view;              // TINY_PT_VIEW_*: the image, or one of the buffers
+  // averaging while nothing moves: the frames still before it starts (-1: off),
+  // and whether something changed this frame (the camera, the settings)
+  int converge_delay;
+  int still_reset;
 };
 
 struct PtReservoir {
@@ -175,6 +188,9 @@ struct PtBuffers {
   float* shade_packed_spec;
   // the reflectance of a thin pane in front of the pixel's surface (0: none)
   float* g_coat;
+  // what moves: this frame's hashes of the vertices and of the instances, last
+  // frame's, and the frames since anything changed (pt_still)
+  unsigned long long* still;
 };
 
 )

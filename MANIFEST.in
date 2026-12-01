@@ -9,6 +9,7 @@ recursive-include third_party/pybind11 *.*
 recursive-include third_party/tinyobjloader *.*
 recursive-include third_party/stb_image *.*
 recursive-include third_party/glad *.*
+recursive-include third_party/dear_imgui *.*
 recursive-include src *.*
 include .
 # not build artifacts, which a working tree's python/ collects (the extensions, bytecode)
