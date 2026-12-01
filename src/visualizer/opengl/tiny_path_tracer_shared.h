@@ -131,6 +131,7 @@ struct PtFrame {
   float taau_floor;      // temporal upscaling: the least of a new frame's share
   float history_frames;       // the denoiser's diffuse history, at most
   float spec_history_frames;  // its specular history, at most (still camera)
+  float history_clamp;        // the denoiser's history kept within this many sigmas of the neighbourhood (0: not)
   int spec_bounces;      // metal and glass: bounces, at most
   int view;              // TINY_PT_VIEW_*: the image, or one of the buffers
   // averaging while nothing moves: the frames still before it starts (-1: off),

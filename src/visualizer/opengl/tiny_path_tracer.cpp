@@ -1270,7 +1270,8 @@ struct TinyPathTracer::Impl {
   static std::array<float, 20> knobs(const TinyPathTracer& t) {
     return {t.denoise ? 1.f : 0.f, t.firefly_clamp, t.taa_blend, t.taa_clamp, t.taau_sharpness, t.taau_floor,
             t.history_frames, t.spec_history_frames, float(t.specular_bounces), float(t.denoise_passes),
-            t.sun_scale, t.sky_scale, t.lamp_scale, t.converge ? 1.f : 0.f, t.converge_after, t.scale};
+            t.sun_scale, t.sky_scale, t.lamp_scale, t.converge ? 1.f : 0.f, t.converge_after, t.scale,
+            t.history_clamp};
   }
 
   void trace(PtScene& scene, PtScene* wscene, const TinyPathTracerScene& sc, int width, int height, int output_width,
@@ -1295,6 +1296,7 @@ struct TinyPathTracer::Impl {
     f.taau_floor = std::min(std::max(settings.taau_floor, 0.f), 1.f);
     f.history_frames = std::max(settings.history_frames, 1.f);
     f.spec_history_frames = std::max(settings.spec_history_frames, 1.f);
+    f.history_clamp = std::max(settings.history_clamp, 0.f);
     f.spec_bounces = std::min(std::max(settings.specular_bounces, 1), 32);
     f.view = settings.view;
     // tiled rendering: the kernels take each pixel's tile's camera and

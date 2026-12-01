@@ -179,6 +179,12 @@ class TinyPathTracer {
   // (each twice as wide as the last: 4 spans 31 pixels).
   float history_frames{25.f};
   float spec_history_frames{33.f};
+  // The denoiser's history is kept within this many standard deviations of
+  // the new frame's 3x3 neighbourhood, and starts over where that moves it
+  // much: light that changed (a shadow that moved away with its object) does
+  // not linger (8: a moving plate's shadow leaves at once, noise as before).
+  // 0: not clamped (light that changed fades in over the history's frames).
+  float history_clamp{8.f};
   int denoise_passes{4};
   // bounces through metal and glass, at most
   int specular_bounces{8};

@@ -869,6 +869,8 @@ if not _os.environ.get("TDS_NVRTC_LIBRARY"):
       .def_readwrite("spec_history_frames", &TinyPathTracer::spec_history_frames,
                      "the denoiser's history of reflections, frames")
       .def_readwrite("denoise_passes", &TinyPathTracer::denoise_passes, "the denoiser's a-trous passes (1-6)")
+      .def_readwrite("history_clamp", &TinyPathTracer::history_clamp,
+                     "the denoiser's history kept within this many sigmas of the new frame (0: not clamped)")
       .def_readwrite("specular_bounces", &TinyPathTracer::specular_bounces, "bounces through metal and glass")
       .def_readwrite("sun_scale", &TinyPathTracer::sun_scale)
       .def_readwrite("sky_scale", &TinyPathTracer::sky_scale)

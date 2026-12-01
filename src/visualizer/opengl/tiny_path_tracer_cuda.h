@@ -1580,15 +1580,53 @@ __device__ __forceinline__ void temporal_body(const PtScene& s, const PtFrame& f
     return;
   }
   const int j = ry * f.width + rx;
+  // History rectification: last frame's light kept within this frame's 3x3
+  // neighbourhood (mean +- f.history_clamp sigmas, per channel), so that light
+  // that changed (a shadow that moved away with its object, a lamp turned on)
+  // does not linger for the history's frames. Noise has a wide sigma and is
+  // still averaged; where the clamp moves the history much, its light changed:
+  // the history starts over there (2 frames), and follows it at once.
+  V3 hd = ld4(b.prev_hist_diff, j), hs = ld4(b.prev_hist_spec, j);
+  float prev_len = b.prev_hist_len[j];
+  if (f.history_clamp > 0.f) {
+    V3 dm1 = v3(0.f), dm2 = v3(0.f), sm1 = v3(0.f), sm2 = v3(0.f);
+    float count = 0.f;
+    for (int dy = -1; dy <= 1; ++dy) {
+      for (int dx = -1; dx <= 1; ++dx) {
+        const int qx = min(max(px + dx, f.vp_cx0), f.vp_cx1 - 1), qy = min(max(py + dy, f.vp_cy0), f.vp_cy1 - 1);
+        const int q = qy * f.width + qx;
+        const V3 dq = ld4(b.curr_diff, q), sq = ld4(b.curr_spec, q);
+        dm1 = dm1 + dq; dm2 = dm2 + mul(dq, dq);
+        sm1 = sm1 + sq; sm2 = sm2 + mul(sq, sq);
+        count += 1.f;
+      }
+    }
+    const float k = f.history_clamp;
+    const V3 dmean = dm1 / count, smean = sm1 / count;
+    const V3 dvar = dm2 / count - mul(dmean, dmean), svar = sm2 / count - mul(smean, smean);
+    const V3 dsig = v3(sqrtf(fmaxf(dvar.x, 0.f)), sqrtf(fmaxf(dvar.y, 0.f)), sqrtf(fmaxf(dvar.z, 0.f))) * k;
+    const V3 ssig = v3(sqrtf(fmaxf(svar.x, 0.f)), sqrtf(fmaxf(svar.y, 0.f)), sqrtf(fmaxf(svar.z, 0.f))) * k;
+    const V3 hd_c = v3(fminf(fmaxf(hd.x, dmean.x - dsig.x), dmean.x + dsig.x),
+                       fminf(fmaxf(hd.y, dmean.y - dsig.y), dmean.y + dsig.y),
+                       fminf(fmaxf(hd.z, dmean.z - dsig.z), dmean.z + dsig.z));
+    const V3 hs_c = v3(fminf(fmaxf(hs.x, smean.x - ssig.x), smean.x + ssig.x),
+                       fminf(fmaxf(hs.y, smean.y - ssig.y), smean.y + ssig.y),
+                       fminf(fmaxf(hs.z, smean.z - ssig.z), smean.z + ssig.z));
+    const float moved = luminance(vabs(hd_c - hd)) + luminance(vabs(hs_c - hs));
+    const float level = luminance(hd) + luminance(hs) + luminance(dmean) + luminance(smean);
+    if (moved > 0.25f * level + 1e-4f) prev_len = fminf(prev_len, 1.f);   // (n below: 2)
+    hd = hd_c;
+    hs = hs_c;
+  }
   // the frames of history, up to f.history_frames (diffuse) and
   // f.spec_history_frames (reflections, which stay responsive while the camera
   // moves: 6 frames)
-  const float n = fminf(b.prev_hist_len[j] + 1.f, fmaxf(f.history_frames, f.spec_history_frames));
+  const float n = fminf(prev_len + 1.f, fmaxf(f.history_frames, f.spec_history_frames));
   const float alpha = 1.f / fminf(n, f.history_frames);
   const float max_spec_n = f.cam_moved != 0 ? fminf(6.f, f.spec_history_frames) : f.spec_history_frames;
   const float alpha_s = 1.f / fminf(n, max_spec_n);
-  st4(b.hist_diff, i, ld4(b.prev_hist_diff, j) * (1.f - alpha) + d_in * alpha);
-  st4(b.hist_spec, i, ld4(b.prev_hist_spec, j) * (1.f - alpha_s) + s_in * alpha_s);
+  st4(b.hist_diff, i, hd * (1.f - alpha) + d_in * alpha);
+  st4(b.hist_spec, i, hs * (1.f - alpha_s) + s_in * alpha_s);
   // the albedo too, which the composite multiplies in: textures and edges, averaged over the jittered frames,
   // are anti-aliased (one sample a frame would leave a fine texture's weave flickering)
   st4(b.hist_albedo, i, ld4(b.prev_hist_albedo, j) * (1.f - alpha) + a_in * alpha);

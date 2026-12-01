@@ -271,6 +271,9 @@ void settings_page(TinyPathTracerPanel::State& st, TinyGLInstancingRenderer& ren
     ImGui::SliderFloat("history (frames)", &t.history_frames, 1.f, 100.f, "%.0f");
     tip("Frames of history of the diffuse light, at most: more is smoother and slower to follow changes.");
     ImGui::SliderFloat("reflections (frames)", &t.spec_history_frames, 1.f, 100.f, "%.0f");
+    ImGui::SliderFloat("history clamp (sigma)", &t.history_clamp, 0.f, 16.f, "%.1f");
+    tip("The history is kept within this many standard deviations of the new frame's neighbourhood, and starts "
+        "over where light changed: a shadow that moves away does not linger. 0: not clamped.");
     ImGui::SliderFloat("firefly clamp", &t.firefly_clamp, 0.f, 50.f, "%.1f", ImGuiSliderFlags_Logarithmic);
     tip("Bounce light brighter than this (as a white surface's radiance) is scaled down to it. 0: no clamp.");
   }
@@ -298,6 +301,7 @@ void settings_page(TinyPathTracerPanel::State& st, TinyGLInstancingRenderer& ren
     t.taau_floor = 0.5f;
     t.history_frames = 25.f;
     t.spec_history_frames = 33.f;
+    t.history_clamp = 8.f;
     t.denoise_passes = 4;
     t.denoise = true;
     t.firefly_clamp = 6.f;
