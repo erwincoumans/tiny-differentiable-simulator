@@ -132,6 +132,7 @@ struct PtFrame {
   float history_frames;       // the denoiser's diffuse history, at most
   float spec_history_frames;  // its specular history, at most (still camera)
   float history_clamp;        // the denoiser's history kept within this many sigmas of the neighbourhood (0: not)
+  int moving_history;         // the denoiser's history near moving instances, at most (0: as anywhere)
   int spec_bounces;      // metal and glass: bounces, at most
   int view;              // TINY_PT_VIEW_*: the image, or one of the buffers
   // averaging while nothing moves: the frames still before it starts (-1: off),
@@ -225,6 +226,10 @@ struct PtBuffers {
   const unsigned* tile_vis;
   int tile_words;
   int tile_pad;
+  // the regions of the instances that moved this frame (pt_moving: 7 floats
+  // each, a box and the instance's slot), and how many
+  const float* moving_boxes;
+  const int* moving_count;
 };
 
 )

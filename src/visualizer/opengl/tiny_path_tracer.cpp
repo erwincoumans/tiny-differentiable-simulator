@@ -281,6 +281,9 @@ struct TinyPathTracer::Impl {
     bool have_layout{false}, moved{false};
   } tiles;
   DeviceBuffer tile_of_buf, tile_cam_buf, tile_prev_buf, tile_info_buf, tile_proj_buf, tile_vis_buf;
+  // the regions of this frame's moving instances (pt_moving), and how many
+  DeviceBuffer moving_buf, moving_count;
+  bool track_moving{true};
   unsigned long long* still_host{nullptr};
   std::array<float, 20> last_knobs{};
   bool have_knobs{false};
@@ -389,7 +392,7 @@ struct TinyPathTracer::Impl {
                            "pt_bounds_init",     "pt_centroid_bounds", "pt_morton",       "pt_rs_histogram",
                            "pt_rs_scan",         "pt_rs_scatter",     "pt_karras",        "pt_leaves",
                            "pt_refit",           "pt_sharc_insert",   "pt_hash_words",    "pt_unpack_shade",
-                           "pt_taau",            "pt_still",          "pt_converge"};
+                           "pt_taau",            "pt_still",          "pt_converge",      "pt_moving"};
     for (const char* name : names) functions[name] = driver->function(module, name);
     still_buf.reserve(*driver, 64);
     memset8(still_buf, 0);
@@ -1086,6 +1089,10 @@ struct TinyPathTracer::Impl {
     b.shade_packed_spec = nullptr;
     b.g_coat = g_coat.as<float>();
     b.still = still_buf.as<unsigned long long>();
+    if (moving_count.ptr) {
+      b.moving_boxes = moving_buf.as<float>();
+      b.moving_count = moving_count.as<int>();
+    }
     if (tiles.active) {
       b.tile_of = tile_of_buf.as<int>();
       b.tile_cam = tile_cam_buf.as<PtCamera>();
@@ -1271,7 +1278,7 @@ struct TinyPathTracer::Impl {
     return {t.denoise ? 1.f : 0.f, t.firefly_clamp, t.taa_blend, t.taa_clamp, t.taau_sharpness, t.taau_floor,
             t.history_frames, t.spec_history_frames, float(t.specular_bounces), float(t.denoise_passes),
             t.sun_scale, t.sky_scale, t.lamp_scale, t.converge ? 1.f : 0.f, t.converge_after, t.scale,
-            t.history_clamp};
+            t.history_clamp, float(t.moving_history)};
   }
 
   void trace(PtScene& scene, PtScene* wscene, const TinyPathTracerScene& sc, int width, int height, int output_width,
@@ -1297,6 +1304,7 @@ struct TinyPathTracer::Impl {
     f.history_frames = std::max(settings.history_frames, 1.f);
     f.spec_history_frames = std::max(settings.spec_history_frames, 1.f);
     f.history_clamp = std::max(settings.history_clamp, 0.f);
+    f.moving_history = std::max(settings.moving_history, 0);
     f.spec_bounces = std::min(std::max(settings.specular_bounces, 1), 32);
     f.view = settings.view;
     // tiled rendering: the kernels take each pixel's tile's camera and
@@ -1875,6 +1883,16 @@ struct TinyPathTracer::Impl {
       }
     }
     if (num_instances > 0) build_tlas(scene);
+    // the instances that moved since last frame, and their regions (the denoiser's history is short there)
+    if (num_instances > 0 && track_moving && !is_worker) {
+      moving_buf.reserve(*driver, size_t(1024) * 13 * 4);
+      moving_count.reserve(*driver, 16);
+      memset8(moving_count, 0, 4);
+      const float* pb = prim_boxes.as<float>();
+      float* mb = moving_buf.as<float>();
+      int* mc = moving_count.as<int>();
+      launch("pt_moving", num_instances, {&scene, &pb, &mb, &mc});
+    }
     scene.tri_light_count = tri_light_count;
     scene.tri_lights = tri_lights.as<float>();
     scene.tri_light_cdf = tri_light_cdf.as<float>();
@@ -1919,6 +1937,7 @@ struct TinyPathTracer::Impl {
     update_lights(sc.up_axis);
     update_scene(sc);
     setup_worker(settings.second_device);
+    track_moving = settings.moving_history > 0;
     tiles.was_active = tiles.active;
     tiles.active = tiled;
     if (tiled) set_tiles(*vt, vp[2], vp[3], vp[0], vp[1]);

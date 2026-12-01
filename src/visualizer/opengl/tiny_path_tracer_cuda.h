@@ -42,6 +42,7 @@ R"TINYPT(
 #define SHARC_STALE_FRAMES 128.f
 #define TONEMAP_ACES 1
 #define PT_STACK 64
+#define PT_MAX_MOVING 1024  // moving instances whose regions the denoiser tracks (pt_moving)
 
 struct V3 { float x, y, z; };
 __device__ __forceinline__ V3 v3(float x, float y, float z) { V3 r; r.x = x; r.y = y; r.z = z; return r; }
@@ -1588,7 +1589,32 @@ __device__ __forceinline__ void temporal_body(const PtScene& s, const PtFrame& f
   // the history starts over there (2 frames), and follows it at once.
   V3 hd = ld4(b.prev_hist_diff, j), hs = ld4(b.prev_hist_spec, j);
   float prev_len = b.prev_hist_len[j];
-  if (f.history_clamp > 0.f) {
+  // near an instance that moved (pt_moving; not on its own surface, whose
+  // history moves with it): at most f.moving_history frames of history around
+  // where it is, none where it was and no longer is; and the clamp below is
+  // tight there (1 sigma: noise there is not averaged long anyway)
+  bool near_moving = false;
+  if (f.moving_history > 0 && b.moving_count) {
+    const int count = min(*b.moving_count, PT_MAX_MOVING);
+    const V3 p = ld4(b.g_pos, i);
+    const int own = b.g_inst[i];
+    for (int k = 0; k < count; ++k) {
+      const float* m = b.moving_boxes + 13 * k;
+      if ((int)m[12] == own) continue;
+      const bool now = p.x >= m[0] && p.y >= m[1] && p.z >= m[2] && p.x <= m[3] && p.y <= m[4] && p.z <= m[5];
+      const bool was = p.x >= m[6] && p.y >= m[7] && p.z >= m[8] && p.x <= m[9] && p.y <= m[10] && p.z <= m[11];
+      if (was && !now) {
+        prev_len = 0.f;
+        near_moving = true;
+        break;
+      }
+      if (now || was) {
+        prev_len = fminf(prev_len, (float)(f.moving_history - 1));
+        near_moving = true;
+      }
+    }
+  }
+  if (f.history_clamp > 0.f || near_moving) {
     V3 dm1 = v3(0.f), dm2 = v3(0.f), sm1 = v3(0.f), sm2 = v3(0.f);
     float count = 0.f;
     for (int dy = -1; dy <= 1; ++dy) {
@@ -1601,7 +1627,7 @@ __device__ __forceinline__ void temporal_body(const PtScene& s, const PtFrame& f
         count += 1.f;
       }
     }
-    const float k = f.history_clamp;
+    const float k = near_moving ? (f.history_clamp > 0.f ? fminf(f.history_clamp, 1.f) : 1.f) : f.history_clamp;
     const V3 dmean = dm1 / count, smean = sm1 / count;
     const V3 dvar = dm2 / count - mul(dmean, dmean), svar = sm2 / count - mul(smean, smean);
     const V3 dsig = v3(sqrtf(fmaxf(dvar.x, 0.f)), sqrtf(fmaxf(dvar.y, 0.f)), sqrtf(fmaxf(dvar.z, 0.f))) * k;
@@ -2187,6 +2213,52 @@ extern "C" __global__ void pt_instance_boxes(PtScene s, float* boxes) {
   const V3 wc = qrot(x.q, c) + x.p;
   o[0] = wc.x - we.x; o[1] = wc.y - we.y; o[2] = wc.z - we.z;
   o[3] = wc.x + we.x; o[4] = wc.y + we.y; o[5] = wc.z + we.z;
+}
+
+// Moving instances (TinyPathTracer::moving_history): an instance that moved
+// since last frame (more than 0.2 % of its size, turned more than about 0.2
+// degrees, or scaled; not a resting body's jitter) adds its regions to `out`
+// (13 floats: its box now, last frame's, each widened by half its size, where
+// its shadow and its occlusion of the sky and of the bounce light fall; its
+// slot). The denoiser keeps little history around it, and none where it was
+// and is no longer (temporal_body): the light there changed, and does not
+// linger.
+extern "C" __global__ void pt_moving(PtScene s, const float* boxes, float* out, int* count) {
+  const int slot = blockIdx.x * blockDim.x + threadIdx.x;
+  if (slot >= s.num_instances) return;
+  const float* bx = boxes + 6 * slot;
+  if (!(bx[0] <= bx[3])) return;
+  const Xf cur = load_xf(s.inst_pos, s.inst_orn, s.inst_scale, slot);
+  const Xf pr = load_xf(s.prev_pos, s.prev_orn, s.prev_scale, slot);
+  V3 lo = ld3(bx), hi = ld3(bx + 3);
+  const float size = length(hi - lo);
+  const float turn = fabsf(cur.q.x * pr.q.x + cur.q.y * pr.q.y + cur.q.z * pr.q.z + cur.q.w * pr.q.w);
+  const bool moved = length(cur.p - pr.p) > 0.002f * size || turn < 0.9999985f ||
+                     length(cur.s - pr.s) > 1e-4f * length(cur.s);
+  if (!moved) return;
+  // last frame's box: the instance's local box through last frame's transform
+  const int shape = s.inst_shape[slot];
+  const PtShape& sh = s.shapes[shape];
+  V3 llo = v3(-0.5f), lhi = v3(0.5f);
+  if (sh.kind != KIND_SPHERE) {
+    const float* rb = s.blas_box + 6 * sh.node_offset;
+    llo = ld3(rb);
+    lhi = ld3(rb + 3);
+  }
+  const V3 c = mul((llo + lhi) * 0.5f, pr.s), e = vabs(mul((lhi - llo) * 0.5f, pr.s));
+  const V3 r0 = qrot(pr.q, v3(1.f, 0.f, 0.f)), r1 = qrot(pr.q, v3(0.f, 1.f, 0.f)), r2 = qrot(pr.q, v3(0.f, 0.f, 1.f));
+  const V3 we = vabs(r0) * e.x + vabs(r1) * e.y + vabs(r2) * e.z;
+  const V3 wc = qrot(pr.q, c) + pr.p;
+  const V3 plo = wc - we, phi = wc + we;
+  const float pad = 0.5f * fmaxf(fmaxf(hi.x - lo.x, hi.y - lo.y), hi.z - lo.z);
+  const int k = atomicAdd(count, 1);
+  if (k >= PT_MAX_MOVING) return;
+  float* o = out + 13 * k;
+  o[0] = lo.x - pad; o[1] = lo.y - pad; o[2] = lo.z - pad;
+  o[3] = hi.x + pad; o[4] = hi.y + pad; o[5] = hi.z + pad;
+  o[6] = plo.x - pad; o[7] = plo.y - pad; o[8] = plo.z - pad;
+  o[9] = phi.x + pad; o[10] = phi.y + pad; o[11] = phi.z + pad;
+  o[12] = (float)slot;
 }
 
 // the emissive triangles (instance slot, triangle) in world space, see
