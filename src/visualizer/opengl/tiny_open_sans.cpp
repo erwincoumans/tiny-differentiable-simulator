@@ -14506,3 +14506,5 @@ unsigned char OpenSansData[] = {
     195, 226, 215, 41,  255, 145, 164, 199, 0,   0,
 
 };
+// its size in bytes (for loaders that need it: ImGui, TinyPathTracerPanel)
+extern const int OpenSansDataSize = int(sizeof(OpenSansData));

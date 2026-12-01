@@ -40,7 +40,8 @@ class TinyPathTracerPanel {
   void set_visible(bool visible);
   int toggle_key() const;
   void set_toggle_key(int key);
-  // the size of its text and widgets (1: ImGui's 13-pixel font)
+  // the size of its text and widgets: 13 pixels times this (default 2); the
+  // settings page has a slider for it
   float font_scale() const;
   void set_font_scale(float scale);
   // a line of the app's own, at the top (say the scene's name)

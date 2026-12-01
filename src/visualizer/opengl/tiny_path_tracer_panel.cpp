@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <functional>
 #include <set>
@@ -15,13 +16,21 @@
 #include "tiny_path_tracer.h"
 #include "tiny_window_interface.h"
 
+// Open Sans (tiny_open_sans.cpp), the panel's font
+extern unsigned char OpenSansData[];
+extern const int OpenSansDataSize;
+
 struct TinyPathTracerPanel::State {
   TinyOpenGL3App* app{nullptr};
   ImGuiContext* context{nullptr};
   bool alive{true};  // false once the panel is gone: its callbacks only forward
   bool visible{false};
   int toggle_key{'h'};
-  float font_scale{1.f};
+  float font_scale{2.f};    // the text: 13 pixels times this
+  float built_scale{0.f};   // the font atlas's and the style's, now
+  float edit_scale{2.f};    // the text size slider's, until it is let go
+  bool reposition{false};   // to the window's top right (its size changed)
+  bool device_ready{false};  // ImGui's OpenGL objects (made at its first frame)
   bool gl_ready{false};
   std::string status, help, choices_title;
   std::vector<std::string> choices;
@@ -150,12 +159,15 @@ void choices_page(TinyPathTracerPanel::State& st) {
 }
 
 void settings_page(TinyPathTracerPanel::State& st, TinyGLInstancingRenderer& renderer, float frame_ms);
+void text_size(TinyPathTracerPanel::State& st);
 
 // the window and its pages
 void panel(TinyPathTracerPanel::State& st, TinyGLInstancingRenderer& renderer, float frame_ms) {
   const ImVec2 display = ImGui::GetIO().DisplaySize;
-  const float width = 400.f * st.font_scale;
-  ImGui::SetNextWindowPos(ImVec2(display.x - width - 10.f, 10.f), ImGuiCond_FirstUseEver);
+  const float width = std::min(360.f * st.font_scale, std::max(display.x - 20.f, 100.f));
+  ImGui::SetNextWindowPos(ImVec2(std::max(display.x - width - 10.f, 0.f), 10.f),
+                          st.reposition ? ImGuiCond_Always : ImGuiCond_FirstUseEver);
+  st.reposition = false;
   // as tall as its page, up to the window's height (then it scrolls)
   ImGui::SetNextWindowSizeConstraints(ImVec2(width, 0.f), ImVec2(width, std::max(display.y - 20.f, 100.f)));
   ImGui::SetNextWindowBgAlpha(0.85f);
@@ -169,6 +181,7 @@ void panel(TinyPathTracerPanel::State& st, TinyGLInstancingRenderer& renderer, f
   if (!st.status.empty()) ImGui::TextWrapped("%s", st.status.c_str());
   if (ImGui::BeginTabBar("##pages")) {
     if (ImGui::BeginTabItem("settings")) {
+      text_size(st);
       settings_page(st, renderer, frame_ms);
       ImGui::EndTabItem();
     }
@@ -293,6 +306,14 @@ void settings_page(TinyPathTracerPanel::State& st, TinyGLInstancingRenderer& ren
     t.view = TINY_PT_VIEW_IMAGE;
   }
   tip("All but the exposure, the scale and the GPUs.");
+  ImGui::PopItemWidth();
+}
+
+// the text's size: applied when the slider is let go (the font is made again at that size)
+void text_size(TinyPathTracerPanel::State& st) {
+  ImGui::PushItemWidth(-ImGui::GetFontSize() * 11.f);
+  ImGui::SliderFloat("text size", &st.edit_scale, 0.5f, 4.f, "%.2fx");
+  if (ImGui::IsItemDeactivatedAfterEdit()) st.font_scale = st.edit_scale;
   ImGui::PopItemWidth();
 }
 
@@ -425,7 +446,7 @@ void TinyPathTracerPanel::set_visible(bool visible) { state_->visible = visible;
 int TinyPathTracerPanel::toggle_key() const { return state_->toggle_key; }
 void TinyPathTracerPanel::set_toggle_key(int key) { state_->toggle_key = key > 0 && key < 128 ? std::tolower(key) : key; }
 float TinyPathTracerPanel::font_scale() const { return state_->font_scale; }
-void TinyPathTracerPanel::set_font_scale(float scale) { state_->font_scale = std::max(scale, 0.25f); }
+void TinyPathTracerPanel::set_font_scale(float scale) { state_->font_scale = std::min(std::max(scale, 0.25f), 8.f); }
 void TinyPathTracerPanel::set_status(const std::string& text) { state_->status = text; }
 void TinyPathTracerPanel::set_help(const std::string& text) { state_->help = text; }
 void TinyPathTracerPanel::set_choices(const std::string& title, const std::vector<std::string>& items, int current) {
@@ -473,7 +494,25 @@ void TinyPathTracerPanel::draw() {
   io.DisplaySize = ImVec2(float(st.app->m_window->get_width()), float(st.app->m_window->get_height()));
   io.DisplayFramebufferScale = ImVec2(1.f, 1.f);
   io.DeltaTime = ms > 0.f ? std::min(ms * 1e-3f, 0.5f) : 1.f / 60.f;
-  io.FontGlobalScale = st.font_scale;
+  if (st.built_scale != st.font_scale) {
+    // the font at the text's size in pixels (sharp, where scaling a small one blurs), and the style's sizes
+    io.Fonts->Clear();
+    ImFontConfig font;
+    font.FontDataOwnedByAtlas = false;
+    font.OversampleH = 2;
+    io.Fonts->AddFontFromMemoryTTF(OpenSansData, OpenSansDataSize, std::round(13.f * st.font_scale), &font);
+    ImGuiStyle& style = ImGui::GetStyle();
+    style = ImGuiStyle();
+    ImGui::StyleColorsDark();
+    style.ScaleAllSizes(st.font_scale);
+    if (st.device_ready) {  // (else ImGui's first frame makes the font's texture)
+      ImGui_ImplOpenGL3_DestroyFontsTexture();
+      ImGui_ImplOpenGL3_CreateFontsTexture();
+    }
+    st.built_scale = st.font_scale;
+    st.edit_scale = st.font_scale;
+    st.reposition = true;
+  }
   for (int b = 0; b < 5; ++b) {
     io.MouseDown[b] = st.down[b] || st.pressed[b];
     st.pressed[b] = false;
@@ -489,6 +528,7 @@ void TinyPathTracerPanel::draw() {
     }
   }
   ImGui_ImplOpenGL3_NewFrame();
+  st.device_ready = true;
   ImGui::NewFrame();
   panel(st, *st.app->m_renderer, n ? sum / n : 0.f);
   ImGui::Render();
