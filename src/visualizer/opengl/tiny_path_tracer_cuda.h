@@ -1613,7 +1613,7 @@ extern "C" __global__ void pt_taa(PtScene s, PtFrame f, PtBuffers b, const float
 #define TAAU_SHARPNESS 4.5f
 #endif
 #ifndef TAAU_FLOOR
-#define TAAU_FLOOR 0.2f
+#define TAAU_FLOOR 0.5f
 #endif
 extern "C" __global__ void pt_taau(PtScene s, PtFrame f, PtBuffers b, const float* color, const float* prev,
                                    float* out, int ow, int oh) {
@@ -1682,8 +1682,12 @@ extern "C" __global__ void pt_taau(PtScene s, PtFrame f, PtBuffers b, const floa
   if (!have) { st4(out, io, cur); return; }
   V3 hy = to_ycocg(hist);
   hy = v3(fminf(fmaxf(hy.x, lo.x), hi.x), fminf(fmaxf(hy.y, lo.y), hi.y), fminf(fmaxf(hy.z, lo.z), hi.z));
-  // more of this frame where its samples land near the centre, or when moving
-  const float alpha = (0.1f + 0.3f * fminf(speed * 0.25f, 1.f)) * (TAAU_FLOOR + (1.f - TAAU_FLOOR) * fminf(1.f, wsum));
+  // more of this frame where its samples land near the centre, or when moving;
+  // as much as pt_taa takes on metal and glass, whose reflections do not move
+  // with the surface the history is reprojected by
+  const int mt = b.g_mat[i0];
+  const float near = (mt == MAT_METAL || mt == MAT_DIELECTRIC) ? 1.f : TAAU_FLOOR + (1.f - TAAU_FLOOR) * fminf(1.f, wsum);
+  const float alpha = (0.1f + 0.3f * fminf(speed * 0.25f, 1.f)) * near;
   st4(out, io, lerp3(from_ycocg(hy), cur, alpha));
 }
 

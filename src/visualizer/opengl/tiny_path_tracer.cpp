@@ -38,16 +38,15 @@ using tds::Nvrtc;
 using CUdeviceptr = CudaDriver::CUdeviceptr;
 
 const int kSharcTableSize = 1 << 20;
-// The radiance cache's paths: one from each tile of kSharcTile x kSharcTile
-// pixels, or of larger tiles that keep them to about kSharcPaths a frame (more
-// would not fill the cache faster: its cells are sized by distance, not by
-// pixels).
+// The radiance cache's paths: one from each kSharcTile x kSharcTile tile of
+// the output's pixels, whatever the traced resolution (surfaces seen in a
+// mirror or through glass are shaded from the cache alone, and fewer paths
+// show there as blotches): tiles of kSharcTile times the traced fraction of
+// traced pixels.
 const int kSharcTile = 4;
-const int kSharcPaths = 24 * 1024;
 const size_t kSharcTileBytes = 4 * 48;  // a tile's cache path: 4 vertices of 3 float4
-int sharc_tile(int w, int h) {
-  const double pixels = double(w) * h;
-  return std::max(kSharcTile, int(std::ceil(std::sqrt(pixels / kSharcPaths))));
+int sharc_tile(int w, int out_w) {
+  return std::max(1, int(std::lround(double(kSharcTile) * w / std::max(out_w, 1))));
 }
 // the second GPU shades its rows in bands, each copied to the first while it
 // shades the next
@@ -879,7 +878,7 @@ struct TinyPathTracer::Impl {
     color.reserve(d, n * 16);
     taa[0].reserve(d, size_t(out_w) * out_h * 16);
     taa[1].reserve(d, size_t(out_w) * out_h * 16);
-    const int tile = sharc_tile(w, h);
+    const int tile = sharc_tile(w, out_w);
     const size_t tiles = size_t((w + tile - 1) / tile) * ((h + tile - 1) / tile);
     sharc_samples.reserve(d, tiles * kSharcTileBytes);
     (is_worker ? shade_packed : shade_in).reserve(d, n * 16);
@@ -1021,7 +1020,7 @@ struct TinyPathTracer::Impl {
              float exposure, bool use_denoiser, float clamp_indirect) {
     Impl* wk = wscene ? worker.get() : nullptr;
     resize(width, height, output_width, output_height);
-    if (wk) wk->resize(width, height, width, height);
+    if (wk) wk->resize(width, height, output_width, output_height);  // (the cache's tiles follow the output)
     PtFrame f{};
     f.width = w;
     f.height = h;
@@ -1052,7 +1051,7 @@ struct TinyPathTracer::Impl {
     f.jitter_x = halton(frame_idx % 16 + 1, 2);
     f.jitter_y = halton(frame_idx % 16 + 1, 3);
     const long long pixels = (long long)w * h;
-    const int tile = sharc_tile(w, h);
+    const int tile = sharc_tile(w, out_w);
     const int tw = (w + tile - 1) / tile, th = (h + tile - 1) / tile;
     f.sharc_tile = tile;
     f.shade_y0 = 0;
