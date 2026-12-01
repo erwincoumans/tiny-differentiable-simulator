@@ -913,7 +913,7 @@ class Menu:
             out.append((f"{'>' if name == v.name else ' '} {(k + 1) % 10}  {name}{note}", name))
         out += [("", None),
                 (f"V  denoiser: {'on' if t.denoise else 'off'}", None),
-                (f"T  scale: {t.scale:g}  ({t.width}x{t.height})", None),
+                (f"T  scale: {t.scale:g}  ({t.trace_width}x{t.trace_height} -> {t.width}x{t.height})", None),
                 (f"G  GPUs: {t.gpu_count}" + (f"  (rows {t.split:.0%} / {1 - t.split:.0%})" if t.gpu_count > 1 else ""),
                  None),
                 (f"- =  exposure: {t.exposure:.2f}", None),

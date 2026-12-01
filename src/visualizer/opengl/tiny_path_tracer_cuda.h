@@ -1488,14 +1488,17 @@ extern "C" __global__ void pt_atrous_spec(PtScene s, PtFrame f, PtBuffers b, int
 
 // the frame's color, linear: the albedo times the denoised lighting, the
 // reflections, or what a camera ray that missed sees
+// the frame's color: albedo times light. The albedo is the one accumulated
+// over frames (steady texture edges), or with upscaling this frame's jittered
+// sample (current_albedo), which pt_taau accumulates at the output's resolution.
 extern "C" __global__ void pt_color(PtFrame f, PtBuffers b, const float* final_diff, const float* final_spec,
-                                    float* color) {
+                                    float* color, int current_albedo) {
   int px, py;
   const int i = pixel_index(f, px, py);
   if (i < 0) return;
   const int mt = b.g_mat[i];
   V3 lin = ld4(b.g_albedo, i);
-  if (mt == MAT_LAMBERTIAN) lin = mul(ld4(b.hist_albedo, i), ld4(final_diff, i));
+  if (mt == MAT_LAMBERTIAN) lin = mul(current_albedo ? lin : ld4(b.hist_albedo, i), ld4(final_diff, i));
   else if (mt >= 0) lin = ld4(final_spec, i);
   st4(color, i, lin);
 }
@@ -1598,16 +1601,108 @@ extern "C" __global__ void pt_taa(PtScene s, PtFrame f, PtBuffers b, const float
   st4(out, i, lerp3(from_ycocg(hy), c, 0.1f + 0.3f * fminf(speed * 0.25f, 1.f)));
 }
 
+// Temporal upscaling: the frame's color, traced at f.width x f.height with a
+// jitter, into an anti-aliased history at the output's ow x oh (larger). An
+// output pixel's color this frame is its nearby samples' (3x3), weighted by
+// how close each lands to its centre (a Gaussian, in output pixels), and how
+// much of it goes into the history, by how close the nearest one is: over the
+// jitter's 16 frames, every output pixel gets samples near its centre. The
+// history is reprojected (Catmull-Rom) and clamped to the samples' range, as
+// pt_taa does.
+#ifndef TAAU_SHARPNESS
+#define TAAU_SHARPNESS 4.5f
+#endif
+#ifndef TAAU_FLOOR
+#define TAAU_FLOOR 0.2f
+#endif
+extern "C" __global__ void pt_taau(PtScene s, PtFrame f, PtBuffers b, const float* color, const float* prev,
+                                   float* out, int ow, int oh) {
+  const int io = blockIdx.x * blockDim.x + threadIdx.x;
+  if (io >= ow * oh) return;
+  const int X = io % ow, Y = io / ow;
+  const float sx = (float)f.width / ow, sy = (float)f.height / oh;  // output pixel -> traced pixel
+  const float cx = (X + 0.5f) * sx, cy = (Y + 0.5f) * sy;           // its centre, in traced pixels
+  // the traced pixel whose (jittered) sample is nearest
+  const int ix0 = min(max((int)floorf(cx - f.jitter_x + 0.5f), 0), f.width - 1);
+  const int iy0 = min(max((int)floorf(cy - f.jitter_y + 0.5f), 0), f.height - 1);
+  V3 sum = v3(0.f), m1 = v3(0.f), m2 = v3(0.f);
+  float wsum = 0.f, wnear = 0.f;
+  for (int dy = -1; dy <= 1; ++dy) {
+    for (int dx = -1; dx <= 1; ++dx) {
+      const int qx = min(max(ix0 + dx, 0), f.width - 1), qy = min(max(iy0 + dy, 0), f.height - 1);
+      const V3 c = ld4(color, qy * f.width + qx);
+      const float ox = (qx + f.jitter_x - cx) / sx, oy = (qy + f.jitter_y - cy) / sy;  // in output pixels
+      const float w = __expf(-TAAU_SHARPNESS * (ox * ox + oy * oy));
+      sum = sum + c * w;
+      wsum += w;
+      if (dx == 0 && dy == 0) wnear = w;
+      const V3 y = to_ycocg(c);
+      m1 = m1 + y;
+      m2 = m2 + mul(y, y);
+    }
+  }
+  const V3 cur = wsum > 1e-4f ? sum / wsum : ld4(color, iy0 * f.width + ix0);
+  if (f.frame_idx == 0) { st4(out, io, cur); return; }
+  m1 = m1 / 9.f;
+  const V3 var = m2 / 9.f - mul(m1, m1);
+  const V3 sigma = v3(sqrtf(fmaxf(var.x, 0.f)), sqrtf(fmaxf(var.y, 0.f)), sqrtf(fmaxf(var.z, 0.f)));
+  const V3 lo = m1 - sigma * 1.25f, hi = m1 + sigma * 1.25f;
+
+  // where the output pixel was last frame: its nearest sample's surface point,
+  // carried by its instance's motion, then from the sample to the pixel's centre
+  const int i0 = iy0 * f.width + ix0;
+  const int inst = b.g_inst[i0];
+  V3 rel;
+  if (inst >= 0) {
+    const Xf cu = load_xf(s.inst_pos, s.inst_orn, s.inst_scale, inst);
+    const Xf pr = load_xf(s.prev_pos, s.prev_orn, s.prev_scale, inst);
+    rel = xf_from_local(pr, xf_to_local(cu, ld4(b.g_pos, i0))) - ld3(f.prev.eye);
+  } else {
+    rel = camera_ray(f.cam, cx, cy);  // a direction
+  }
+  const float z = dot(rel, ld3(f.prev.w));
+  bool have = false;
+  V3 hist = v3(0.f);
+  float speed = 0.f;
+  if (z > 0.f) {
+    const float d = f.prev.d / sx;  // the focal length in output pixels
+    float uf = dot(rel, ld3(f.prev.u)) * (d / z) + ow * 0.5f;
+    float vf = oh * 0.5f - dot(rel, ld3(f.prev.v)) * (d / z);
+    if (inst >= 0) {
+      uf += (X + 0.5f) - (ix0 + f.jitter_x) / sx;
+      vf += (Y + 0.5f) - (iy0 + f.jitter_y) / sy;
+    }
+    const float x = uf - 0.5f, y = vf - 0.5f;
+    if (x >= -0.5f && y >= -0.5f && x <= ow - 0.5f && y <= oh - 0.5f) {
+      hist = history_catmull_rom(prev, ow, oh, x, y);
+      speed = sqrtf((x - X) * (x - X) + (y - Y) * (y - Y));
+      have = true;
+    }
+  }
+  if (!have) { st4(out, io, cur); return; }
+  V3 hy = to_ycocg(hist);
+  hy = v3(fminf(fmaxf(hy.x, lo.x), hi.x), fminf(fmaxf(hy.y, lo.y), hi.y), fminf(fmaxf(hy.z, lo.z), hi.z));
+  // more of this frame where its samples land near the centre, or when moving
+  const float alpha = (0.1f + 0.3f * fminf(speed * 0.25f, 1.f)) * (TAAU_FLOOR + (1.f - TAAU_FLOOR) * fminf(1.f, wsum));
+  st4(out, io, lerp3(from_ycocg(hy), cur, alpha));
+}
+
+// The frame (color: at the output's ow x oh, which may be larger than the
+// traced f.width x f.height) into the pixel buffers, tonemapped and in sRGB,
+// and its depth (of the nearest traced pixel), for OpenGL: bottom row first.
 extern "C" __global__ void pt_composite(PtFrame f, PtBuffers b, const float* color, unsigned* out_rgba,
-                                        float* out_depth) {
-  int px, py;
-  const int i = pixel_index(f, px, py);
-  if (i < 0) return;
+                                        float* out_depth, int ow, int oh) {
+  const int io = blockIdx.x * blockDim.x + threadIdx.x;
+  if (io >= ow * oh) return;
+  const int px = io % ow, py = io / ow;
+  const int tx = min((int)((px + 0.5f) * f.width / ow), f.width - 1);
+  const int ty = min((int)((py + 0.5f) * f.height / oh), f.height - 1);
+  const int i = ty * f.width + tx;
   const int mt = b.g_mat[i];
-  V3 lin = ld4(color, i);
+  V3 lin = ld4(color, io);
   lin = lin * f.exposure;
   if (f.tonemap == TONEMAP_ACES) lin = v3(aces(lin.x), aces(lin.y), aces(lin.z));
-  const int o = (f.height - 1 - py) * f.width + px;
+  const int o = (oh - 1 - py) * ow + px;
   out_rgba[o] = linear_to_srgb_byte(lin.x) | (linear_to_srgb_byte(lin.y) << 8) |
                 (linear_to_srgb_byte(lin.z) << 16) | (255u << 24);
   if (out_depth) {

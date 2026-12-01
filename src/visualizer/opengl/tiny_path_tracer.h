@@ -107,7 +107,9 @@ class TinyPathTracer {
   // last_error()) if CUDA, NVRTC or the interop are not available.
   bool render(TinyGLInstancingRenderer& renderer);
 
-  // the fraction of the viewport's resolution traced (0.5: half)
+  // the fraction of the viewport's resolution traced (0.5: half); below 1, the
+  // frame is upscaled to the viewport's over time (temporal upscaling, from
+  // the frames' jittered samples)
   float scale{1.f};
   int tonemap{TINY_TONEMAP_ACES};
   float exposure{1.f};
@@ -152,8 +154,11 @@ class TinyPathTracer {
   // the GPUs tracing (1 or 2), and the fraction of the rows the first traces
   int gpu_count() const;
   float split() const;
+  // the frame's size (the viewport's), and the traced one (scale times it)
   int width() const;
   int height() const;
+  int trace_width() const;
+  int trace_height() const;
   const std::string& last_error() const;
   // the traced frame (after render()) as RGBA8, top row first
   std::vector<unsigned char> read_pixels();

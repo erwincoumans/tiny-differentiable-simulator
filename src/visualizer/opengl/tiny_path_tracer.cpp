@@ -234,8 +234,10 @@ struct TinyPathTracer::Impl {
   GLuint program{0}, vao{0};
   int present_w{0}, present_h{0};
 
-  // per pixel
+  // per pixel: traced at w x h, shown at out_w x out_h (temporal upscaling
+  // from the one to the other when they differ)
   int w{0}, h{0};
+  int out_w{0}, out_h{0};
   int gi{0};  // the G-buffer this frame writes; 1 - gi is last frame's
   int hi{0};  // the history last frame wrote
   DeviceBuffer g_pos[2], g_norm[2], g_inst[2];
@@ -347,7 +349,8 @@ struct TinyPathTracer::Impl {
                            "pt_instance_boxes", "pt_tri_lights",      "pt_tri_light_cdf",
                            "pt_bounds_init",     "pt_centroid_bounds", "pt_morton",       "pt_rs_histogram",
                            "pt_rs_scan",         "pt_rs_scatter",     "pt_karras",        "pt_leaves",
-                           "pt_refit",           "pt_sharc_insert",   "pt_hash_words",    "pt_unpack_shade"};
+                           "pt_refit",           "pt_sharc_insert",   "pt_hash_words",    "pt_unpack_shade",
+                           "pt_taau"};
     for (const char* name : names) functions[name] = driver->function(module, name);
     if (driver->cuEventCreate) {
       driver->make_current();
@@ -840,8 +843,10 @@ struct TinyPathTracer::Impl {
     return c;
   }
 
-  void resize(int width, int height) {
-    if (width == w && height == h) return;
+  void resize(int width, int height, int output_width, int output_height) {
+    if (width == w && height == h && output_width == out_w && output_height == out_h) return;
+    out_w = output_width;
+    out_h = output_height;
     w = width;
     h = height;
     const size_t n = size_t(w) * h;
@@ -872,8 +877,8 @@ struct TinyPathTracer::Impl {
     spec_a.reserve(d, n * 16);
     spec_b.reserve(d, n * 16);
     color.reserve(d, n * 16);
-    taa[0].reserve(d, n * 16);
-    taa[1].reserve(d, n * 16);
+    taa[0].reserve(d, size_t(out_w) * out_h * 16);
+    taa[1].reserve(d, size_t(out_w) * out_h * 16);
     const int tile = sharc_tile(w, h);
     const size_t tiles = size_t((w + tile - 1) / tile) * ((h + tile - 1) / tile);
     sharc_samples.reserve(d, tiles * kSharcTileBytes);
@@ -1011,11 +1016,12 @@ struct TinyPathTracer::Impl {
 
   // The frame. With a worker (wscene its scene), each GPU traces its part
   // of the cache paths and of the shading; see `worker`.
-  void trace(PtScene& scene, PtScene* wscene, const TinyPathTracerScene& sc, int width, int height, int tonemap,
+  void trace(PtScene& scene, PtScene* wscene, const TinyPathTracerScene& sc, int width, int height, int output_width,
+             int output_height, int tonemap,
              float exposure, bool use_denoiser, float clamp_indirect) {
     Impl* wk = wscene ? worker.get() : nullptr;
-    resize(width, height);
-    if (wk) wk->resize(width, height);
+    resize(width, height, output_width, output_height);
+    if (wk) wk->resize(width, height, width, height);
     PtFrame f{};
     f.width = w;
     f.height = h;
@@ -1166,11 +1172,17 @@ struct TinyPathTracer::Impl {
       float* cp = color.as<float>();
       const float* fd = final_diff;
       const float* fs = final_spec;
-      launch("pt_color", pixels, {&f, &b, &fd, &fs, &cp});
+      int current_albedo = (out_w != w || out_h != h) ? 1 : 0;
+      launch("pt_color", pixels, {&f, &b, &fd, &fs, &cp, &current_albedo});
       const float* cin = cp;
       const float* prev = taa[ti].as<float>();
       float* out = taa[1 - ti].as<float>();
-      launch("pt_taa", pixels, {&scene, &f, &b, &cin, &prev, &out});
+      if (out_w == w && out_h == h) {
+        launch("pt_taa", pixels, {&scene, &f, &b, &cin, &prev, &out});
+      } else {
+        int ow = out_w, oh = out_h;
+        launch("pt_taau", (long long)ow * oh, {&scene, &f, &b, &cin, &prev, &out, &ow, &oh});
+      }
       ti = 1 - ti;
       final_color = out;
     }
@@ -1186,7 +1198,8 @@ struct TinyPathTracer::Impl {
     PtBuffers b = buffers();
     PtFrame f = last_frame;
     const float* fc = final_color;
-    launch("pt_composite", (long long)w * h, {&f, &b, &fc, &rgba, &depth});
+    int ow = out_w, oh = out_h;
+    launch("pt_composite", (long long)ow * oh, {&f, &b, &fc, &rgba, &depth, &ow, &oh});
   }
 
   // -- OpenGL -----------------------------------------------------------------------------------------------
@@ -1293,7 +1306,7 @@ struct TinyPathTracer::Impl {
   // they are in front of
   void present() {
     driver->make_current();
-    ensure_present(w, h);
+    ensure_present(out_w, out_h);
     driver->check(driver->cuGraphicsMapResources(2, pbo_resource, stream), "cuGraphicsMapResources(pixels)");
     CUdeviceptr ptr[2] = {0, 0};
     size_t size[2] = {0, 0};
@@ -1335,9 +1348,9 @@ struct TinyPathTracer::Impl {
       glBindTexture(GL_TEXTURE_2D, tex[k]);
       glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pbo[k]);
       if (k == 0) {
-        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, out_w, out_h, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
       } else {
-        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RED, GL_FLOAT, nullptr);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, out_w, out_h, GL_RED, GL_FLOAT, nullptr);
       }
     }
     glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
@@ -1598,7 +1611,8 @@ struct TinyPathTracer::Impl {
         vertex_hash_known = false;
       }
       PtScene scene = prepare_scene(base, sc.vertex_bytes, refit);
-      trace(scene, wk ? &wscene : nullptr, sc, width, height, settings.tonemap, settings.exposure, settings.denoise,
+      trace(scene, wk ? &wscene : nullptr, sc, width, height, vp[2], vp[3], settings.tonemap, settings.exposure,
+            settings.denoise,
             settings.firefly_clamp);
       finish_instances(base, sc.vertex_bytes);
       if (wk) {
@@ -1616,15 +1630,15 @@ struct TinyPathTracer::Impl {
   std::vector<unsigned char> read_pixels() {
     std::vector<unsigned char> out;
     if (!rendered || !pbo[0]) return out;
-    std::vector<unsigned char> bottom_up(size_t(w) * h * 4);
+    std::vector<unsigned char> bottom_up(size_t(out_w) * out_h * 4);
     GLint previous = 0;
     glGetIntegerv(GL_COPY_READ_BUFFER_BINDING, &previous);
     glBindBuffer(GL_COPY_READ_BUFFER, pbo[0]);
     glGetBufferSubData(GL_COPY_READ_BUFFER, 0, GLsizeiptr(bottom_up.size()), bottom_up.data());
     glBindBuffer(GL_COPY_READ_BUFFER, GLuint(previous));
     out.resize(bottom_up.size());
-    const size_t row = size_t(w) * 4;
-    for (int y = 0; y < h; ++y) memcpy(&out[size_t(y) * row], &bottom_up[size_t(h - 1 - y) * row], row);
+    const size_t row = size_t(out_w) * 4;
+    for (int y = 0; y < out_h; ++y) memcpy(&out[size_t(y) * row], &bottom_up[size_t(out_h - 1 - y) * row], row);
     return out;
   }
 };
@@ -1730,7 +1744,9 @@ void TinyPathTracer::reset() { impl_->reset(); }
 int TinyPathTracer::frame_index() const { return impl_->frame_idx; }
 int TinyPathTracer::gpu_count() const { return impl_->worker ? 2 : 1; }
 float TinyPathTracer::split() const { return impl_->worker ? impl_->split_frac : 1.f; }
-int TinyPathTracer::width() const { return impl_->w; }
-int TinyPathTracer::height() const { return impl_->h; }
+int TinyPathTracer::width() const { return impl_->out_w; }
+int TinyPathTracer::height() const { return impl_->out_h; }
+int TinyPathTracer::trace_width() const { return impl_->w; }
+int TinyPathTracer::trace_height() const { return impl_->h; }
 const std::string& TinyPathTracer::last_error() const { return impl_->error; }
 std::vector<unsigned char> TinyPathTracer::read_pixels() { return impl_->read_pixels(); }

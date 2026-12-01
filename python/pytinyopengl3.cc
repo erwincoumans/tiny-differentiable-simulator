@@ -868,6 +868,8 @@ if not _os.environ.get("TDS_NVRTC_LIBRARY"):
       .def_property_readonly("frame_index", &TinyPathTracer::frame_index)
       .def_property_readonly("width", &TinyPathTracer::width)
       .def_property_readonly("height", &TinyPathTracer::height)
+      .def_property_readonly("trace_width", &TinyPathTracer::trace_width, "the traced width (scale times width)")
+      .def_property_readonly("trace_height", &TinyPathTracer::trace_height)
       .def_property_readonly("last_error", &TinyPathTracer::last_error)
       .def("read_pixels", [](TinyPathTracer& t) {
           std::vector<unsigned char> pixels = t.read_pixels();
