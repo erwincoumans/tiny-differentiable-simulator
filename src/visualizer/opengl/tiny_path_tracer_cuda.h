@@ -604,6 +604,26 @@ __device__ bool sample_tri_light(const PtScene& s, const PtLights& L, float u0, 
 // one shadowed sample of the lamp (or of the emissive triangles) and one of
 // the sun, from pos (already off the surface): what a white Lambertian
 // surface there reflects
+// With both a sun and emitters: one shadow ray, toward the sun (direction sd)
+// or toward an emitter (sampled by u0 u1 u2), chosen by `pick` in proportion to
+// what each would bring unoccluded; the chosen one's light over its chance (the
+// two's sum, if not occluded). Half the shadow rays, at some noise where one is
+// occluded and the other is not.
+__device__ V3 sun_or_emitter(const PtScene& s, const PtLights& L, V3 pos, V3 n, V3 sd, float u0, float u1,
+                             float u2, float pick) {
+  V3 l_dir, ce;
+  float d;
+  const bool emitter = sample_tri_light(s, L, u0, u1, u2, pos, n, l_dir, d, ce);
+  const float cos_s = dot(n, sd);
+  const V3 cs = cos_s > 0.f ? ld3(L.sun_radiance) * cos_s : v3(0.f);
+  const float ws = luminance(cs), we = emitter ? luminance(ce) : 0.f;
+  if (!(ws + we > 0.f)) return v3(0.f);
+  if (pick * (ws + we) < ws) {
+    return trace_shadow(s, pos, sd, 1e30f) ? v3(0.f) : cs * ((ws + we) / ws);
+  }
+  return trace_shadow(s, pos, l_dir, d * 0.999f) ? v3(0.f) : ce * ((ws + we) / we);
+}
+
 __device__ V3 direct_light(const PtScene& s, const PtLights& L, V3 pos, V3 n, unsigned& rng) {
   V3 out = v3(0.f);
   if (L.lamp_on != 0) {
@@ -612,6 +632,11 @@ __device__ V3 direct_light(const PtScene& s, const PtLights& L, V3 pos, V3 n, un
     float l_dist;
     const V3 irr = eval_lamp_unoccluded(L, pos, n, lu, lv, l_dir, l_dist);
     if (luminance(irr) > 0.f && !trace_shadow(s, pos, l_dir, l_dist)) out = out + irr;
+  }
+  if (tri_lights_sampled(s, L) && L.sun_on != 0) {
+    const float u0 = randf(rng), u1 = randf(rng), u2 = randf(rng);
+    const V3 sd = sample_cone(rng, ld3(L.sun_dir), L.sun_cos);
+    return out + sun_or_emitter(s, L, pos, n, sd, u0, u1, u2, randf(rng));
   }
   if (tri_lights_sampled(s, L)) {
     const float u0 = randf(rng), u1 = randf(rng), u2 = randf(rng);
@@ -1233,14 +1258,24 @@ extern "C" __global__ void pt_shade(PtScene s, PtLights L, PtFrame f, PtBuffers 
       if (luminance(irr) > 0.f && !trace_shadow(s, pos_off, l_dir, l_dist)) direct = irr * r.W;
     }
     float a, c2;
-    if (L.sun_on != 0) {
+    const bool emitters = tri_lights_sampled(s, L);
+    if (L.sun_on != 0 && emitters) {
+      // one shadow ray a sample, for the sun or an emitter (sun_or_emitter)
+      for (int k = 0; k < spp; ++k) {
+        float u0, u1, u2, pick;
+        pixel_noise(px, py, f.frame_idx, k == 0 ? 0 : 40 + k, a, c2);
+        pixel_noise(px, py, f.frame_idx, 20 + 2 * k, u0, u1);
+        pixel_noise(px, py, f.frame_idx, 21 + 2 * k, u2, pick);
+        const V3 sd = cone(a, c2, ld3(L.sun_dir), L.sun_cos);
+        direct = direct + sun_or_emitter(s, L, pos_off, n0, sd, u0, u1, u2, pick) / (float)spp;
+      }
+    } else if (L.sun_on != 0) {
       pixel_noise(px, py, f.frame_idx, 0, a, c2);
       const V3 d = cone(a, c2, ld3(L.sun_dir), L.sun_cos);
       const float c = dot(n0, d);
       if (c > 0.f && !trace_shadow(s, pos_off, d, 1e30f)) direct = direct + ld3(L.sun_radiance) * c;
     }
-    const bool emitters = tri_lights_sampled(s, L);
-    if (emitters) {
+    if (emitters && L.sun_on == 0) {
       for (int k = 0; k < spp; ++k) {
         float u0, u1, u2, unused;
         pixel_noise(px, py, f.frame_idx, 20 + 2 * k, u0, u1);
