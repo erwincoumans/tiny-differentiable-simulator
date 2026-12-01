@@ -44,6 +44,7 @@
 #include "visualizer/opengl/tiny_opengl_include.h"
 #include "visualizer/opengl/tiny_path_tracer.h"
 #include "visualizer/opengl/tiny_obj_shapes.h"
+#include "utils/kernel_nvrtc.hpp"
 
 using namespace TINY;
 typedef ::TINY::FloatUtils MyTinyConstants;
@@ -328,7 +329,8 @@ static std::string wayland_glfw_library(int windowType, std::string selected) {
 PYBIND11_MODULE(pytinyopengl3, m) {
   // The path tracer compiles its kernels with NVRTC, loaded when first used (src/utils/kernel_nvrtc.hpp): from
   // TDS_NVRTC_LIBRARY, a CUDA toolkit, or else pip's nvidia-cuda-nvrtc package (pip install pytinydiffsim[cuda]),
-  // which is found here.
+  // which is found here (on Windows its folder goes on PATH too: NVRTC loads its builtins DLL from there). See
+  // pytinyopengl3_nvrtc.py, which also offers to install it.
   try {
     py::exec(R"(
 import os as _os, glob as _glob
@@ -340,12 +342,32 @@ if not _os.environ.get("TDS_NVRTC_LIBRARY"):
                             _glob.glob(_os.path.join(_root, "*", "bin", "nvrtc64_*.dll")) if "builtins" not in f)
             if _found:
                 _os.environ["TDS_NVRTC_LIBRARY"] = _found[-1]
+                if _os.name == "nt":
+                    _os.environ["PATH"] = _os.path.dirname(_found[-1]) + _os.pathsep + _os.environ.get("PATH", "")
                 break
     except Exception:
         pass
 )");
   } catch (...) {
   }
+
+  m.def("nvrtc_error", []() -> std::string {
+          try {
+            tds::Nvrtc::get();
+            return std::string();
+          } catch (const std::exception& e) {
+            return e.what();
+          }
+        },
+        "an empty string if NVRTC (CUDA's run-time compiler, which the path tracer needs) loads, else why not");
+  m.def("nvrtc_library", []() -> std::string {
+          try {
+            return tds::Nvrtc::get().library_path();
+          } catch (const std::exception&) {
+            return std::string();
+          }
+        },
+        "the NVRTC library the path tracer uses, or an empty string if none loads");
 
   m.doc() = R"pbdoc(
         tiny opengl3 graphics engine python binding

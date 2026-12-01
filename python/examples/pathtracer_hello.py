@@ -25,6 +25,11 @@ def main():
     args = parser.parse_args()
 
     import pytinyopengl3 as p
+    try:
+        import pytinyopengl3_nvrtc
+        pytinyopengl3_nvrtc.ensure()  # if NVRTC is missing, offers to pip install it (else this rasterizes)
+    except ImportError:
+        pass
     if args.headless:
         app = p.TinyOpenGL3App("hello, path tracer", args.width, args.height, True, 2, args.egl_device)
     else:

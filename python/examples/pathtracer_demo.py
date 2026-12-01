@@ -980,6 +980,14 @@ def main():
         return
 
     import pytinyopengl3 as p
+    if not args.raster:
+        # NVRTC compiles the path tracer's kernels: if it is missing, offer to pip install it
+        try:
+            import pytinyopengl3_nvrtc
+        except ImportError:
+            pytinyopengl3_nvrtc = None
+        if pytinyopengl3_nvrtc and not pytinyopengl3_nvrtc.ensure():
+            raise SystemExit("The path tracer needs NVRTC to compile its kernels (--raster rasterizes instead).")
     title = "Newton-TinyDifferentiableSimulator-Pathtracer"
     if args.headless:
         app = p.TinyOpenGL3App(title, args.width, args.height, True, 2, args.egl_device,

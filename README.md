@@ -148,7 +148,10 @@ first use into `~/.cache/tinyopengl3/casual-effects` (Bistro: 1.4 GB), and the
 Cornell box with vehicles from `data/cornell`.
 
 Without a CUDA toolkit, `pip install nvidia-cuda-nvrtc-cu12` (the `cuda`
-extra) provides NVRTC, which pytinyopengl3 then finds by itself.
+extra) provides NVRTC, which pytinyopengl3 then finds by itself. When NVRTC
+is missing, the path tracer examples say so and ask whether to pip install
+it (`pytinyopengl3_nvrtc.ensure()`; `pytinyopengl3.nvrtc_error()` says why
+it does not load).
 
 With two GPUs, `tracer.second_device = 1` (C++: `TinyPathTracer::second_device`)
 lets the second trace part of each frame: both build the same BVHs, G-buffer

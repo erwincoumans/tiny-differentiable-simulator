@@ -168,8 +168,9 @@ class Nvrtc {
   explicit Nvrtc(const std::string& library_path) {
     if (!library_.open(library_names(library_path))) {
       throw std::runtime_error(
-          "Cannot load NVRTC, install the CUDA toolkit or "
-          "\"pip install nvidia-cuda-nvrtc-cu12\":\n" +
+          "Cannot load NVRTC (CUDA's run-time compiler): install the CUDA "
+          "toolkit, or pip install \"pytinydiffsim[cuda]\" (NVIDIA's "
+          "nvidia-cuda-nvrtc-cu12). Tried:\n" +
           library_.error());
     }
     bool ok = true;

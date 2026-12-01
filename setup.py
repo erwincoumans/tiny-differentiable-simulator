@@ -337,7 +337,7 @@ setup(
     ],
     # python/examples is installed as pytinydiffsim_examples (python -m pytinydiffsim_examples lists them)
     package_dir={'': 'python', 'pytinydiffsim_data': datadir, 'pytinydiffsim_examples': 'python/examples'},
-    py_modules=['pytinyopengl3_imgui'],
+    py_modules=['pytinyopengl3_imgui', 'pytinyopengl3_nvrtc'],
     # cuda: NVRTC for pytinyopengl3's path tracer where no CUDA toolkit is installed (it also needs an NVIDIA
     # driver); the build itself needs no CUDA
     extras_require={'imgui': ['imgui>=2.0,<3', 'PyOpenGL>=3.1'], 'cuda': ['nvidia-cuda-nvrtc-cu12'],
