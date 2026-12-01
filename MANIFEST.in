@@ -11,3 +11,6 @@ recursive-include third_party/stb_image *.*
 recursive-include third_party/glad *.*
 recursive-include src *.*
 include .
+# not build artifacts, which a working tree's python/ collects (the extensions, bytecode)
+global-exclude *.so *.pyd *.dylib *.o *.pyc
+recursive-exclude python *.egg-info/*
