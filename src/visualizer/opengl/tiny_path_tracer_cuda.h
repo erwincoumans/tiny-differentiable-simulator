@@ -1314,8 +1314,10 @@ extern "C" __global__ void pt_atrous_spec(PtScene s, PtFrame f, PtBuffers b, int
   st4(out_spec, i, sum / wsum);
 }
 
-extern "C" __global__ void pt_composite(PtFrame f, PtBuffers b, const float* final_diff, const float* final_spec,
-                                        unsigned* out_rgba, float* out_depth) {
+// the frame's color, linear: the albedo times the denoised lighting, the
+// reflections, or what a camera ray that missed sees
+extern "C" __global__ void pt_color(PtFrame f, PtBuffers b, const float* final_diff, const float* final_spec,
+                                    float* color) {
   int px, py;
   const int i = pixel_index(f, px, py);
   if (i < 0) return;
@@ -1323,6 +1325,114 @@ extern "C" __global__ void pt_composite(PtFrame f, PtBuffers b, const float* fin
   V3 lin = ld4(b.g_albedo, i);
   if (mt == MAT_LAMBERTIAN) lin = mul(ld4(b.hist_albedo, i), ld4(final_diff, i));
   else if (mt >= 0) lin = ld4(final_spec, i);
+  st4(color, i, lin);
+}
+
+__device__ __forceinline__ V3 to_ycocg(V3 c) {
+  return v3(0.25f * c.x + 0.5f * c.y + 0.25f * c.z, 0.5f * c.x - 0.5f * c.z, -0.25f * c.x + 0.5f * c.y - 0.25f * c.z);
+}
+__device__ __forceinline__ V3 from_ycocg(V3 y) {
+  const float t = y.x - y.z;
+  return v3(t + y.y, y.x + y.z, t - y.y);
+}
+
+// last frame's result at (x, y) (pixel centres at integers): Catmull-Rom, which
+// keeps a moving image sharp where repeated bilinear reads would blur it
+__device__ V3 history_catmull_rom(const float* prev, int width, int height, float x, float y) {
+  const float x1f = floorf(x), y1f = floorf(y);
+  const float tx = x - x1f, ty = y - y1f;
+  float wx[4], wy[4];
+  const float t[2] = {tx, ty};
+  for (int a = 0; a < 2; ++a) {
+    const float u = t[a], u2 = u * u, u3 = u2 * u;
+    float* w = a == 0 ? wx : wy;
+    w[0] = -0.5f * u3 + u2 - 0.5f * u;
+    w[1] = 1.5f * u3 - 2.5f * u2 + 1.f;
+    w[2] = -1.5f * u3 + 2.f * u2 + 0.5f * u;
+    w[3] = 0.5f * u3 - 0.5f * u2;
+  }
+  V3 sum = v3(0.f);
+  for (int j = 0; j < 4; ++j) {
+    const int yy = min(max((int)y1f - 1 + j, 0), height - 1);
+    V3 row = v3(0.f);
+    for (int k = 0; k < 4; ++k) {
+      const int xx = min(max((int)x1f - 1 + k, 0), width - 1);
+      row = row + ld4(prev, yy * width + xx) * wx[k];
+    }
+    sum = sum + row * wy[j];
+  }
+  return sum;
+}
+
+// Temporal anti-aliasing of the final color. The camera's jitter moves edges
+// by a fraction of a pixel each frame, and edge pixels, which hit one surface
+// in one frame and another in the next, keep no lighting history: alone they
+// would flicker. Each pixel's centre is followed back to last frame (its
+// surface moved with its instance, or for the sky the camera's turn), last
+// frame's result read there (Catmull-Rom), clamped to this frame's 3x3
+// neighbourhood (mean +- 1.25 sigma, YCoCg: no ghosts), and 10 % of the new
+// frame blended in, up to 40 % as the image moves faster (less smear).
+extern "C" __global__ void pt_taa(PtScene s, PtFrame f, PtBuffers b, const float* color, const float* prev,
+                                  float* out) {
+  int px, py;
+  const int i = pixel_index(f, px, py);
+  if (i < 0) return;
+  const V3 c = ld4(color, i);
+  if (f.frame_idx == 0) { st4(out, i, c); return; }
+  V3 m1 = v3(0.f), m2 = v3(0.f);
+  for (int dy = -1; dy <= 1; ++dy) {
+    for (int dx = -1; dx <= 1; ++dx) {
+      const int qx = min(max(px + dx, 0), f.width - 1), qy = min(max(py + dy, 0), f.height - 1);
+      const V3 y = to_ycocg(ld4(color, qy * f.width + qx));
+      m1 = m1 + y;
+      m2 = m2 + mul(y, y);
+    }
+  }
+  m1 = m1 / 9.f;
+  const V3 var = m2 / 9.f - mul(m1, m1);
+  const V3 sigma = v3(sqrtf(fmaxf(var.x, 0.f)), sqrtf(fmaxf(var.y, 0.f)), sqrtf(fmaxf(var.z, 0.f)));
+  const V3 lo = m1 - sigma * 1.25f, hi = m1 + sigma * 1.25f;
+
+  const int inst = b.g_inst[i];
+  V3 rel;
+  if (inst >= 0) {
+    const Xf cur = load_xf(s.inst_pos, s.inst_orn, s.inst_scale, inst);
+    const Xf pr = load_xf(s.prev_pos, s.prev_orn, s.prev_scale, inst);
+    rel = xf_from_local(pr, xf_to_local(cur, ld4(b.g_pos, i))) - ld3(f.prev.eye);
+  } else {
+    rel = camera_ray(f.cam, px + 0.5f, py + 0.5f);  // a direction
+  }
+  const float z = dot(rel, ld3(f.prev.w));
+  bool have = false;
+  V3 hist = v3(0.f);
+  float speed = 0.f;
+  if (z > 0.f) {
+    float uf = dot(rel, ld3(f.prev.u)) * (f.prev.d / z) + f.width * 0.5f;
+    float vf = f.height * 0.5f - dot(rel, ld3(f.prev.v)) * (f.prev.d / z);
+    if (inst >= 0) {  // the surface point is the jittered sample's: from it to the pixel's centre
+      uf += 0.5f - f.jitter_x;
+      vf += 0.5f - f.jitter_y;
+    }
+    const float x = uf - 0.5f, y = vf - 0.5f;  // pixel centres at +0.5
+    if (x >= -0.5f && y >= -0.5f && x <= f.width - 0.5f && y <= f.height - 0.5f) {
+      hist = history_catmull_rom(prev, f.width, f.height, x, y);
+      speed = sqrtf((x - px) * (x - px) + (y - py) * (y - py));
+      have = true;
+    }
+  }
+  if (!have) { st4(out, i, c); return; }
+  V3 hy = to_ycocg(hist);
+  hy = v3(fminf(fmaxf(hy.x, lo.x), hi.x), fminf(fmaxf(hy.y, lo.y), hi.y), fminf(fmaxf(hy.z, lo.z), hi.z));
+  st4(out, i, lerp3(from_ycocg(hy), c, 0.1f + 0.3f * fminf(speed * 0.25f, 1.f)));
+}
+
+extern "C" __global__ void pt_composite(PtFrame f, PtBuffers b, const float* color, unsigned* out_rgba,
+                                        float* out_depth) {
+  int px, py;
+  const int i = pixel_index(f, px, py);
+  if (i < 0) return;
+  const int mt = b.g_mat[i];
+  V3 lin = ld4(color, i);
   lin = lin * f.exposure;
   if (f.tonemap == TONEMAP_ACES) lin = v3(aces(lin.x), aces(lin.y), aces(lin.z));
   const int o = (f.height - 1 - py) * f.width + px;

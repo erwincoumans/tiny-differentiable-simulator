@@ -230,8 +230,11 @@ struct TinyPathTracer::Impl {
   DeviceBuffer curr_diff, curr_spec;
   DeviceBuffer hist_diff[2], hist_spec[2], hist_mom[2], hist_len[2], hist_albedo[2];
   DeviceBuffer var_a, var_b, den_a, den_b, spec_a, spec_b;
+  DeviceBuffer color, taa[2];  // the linear frame, and its anti-aliased history
+  int ti{0};
   const float* final_diff{nullptr};
   const float* final_spec{nullptr};
+  const float* final_color{nullptr};
 
   // the radiance cache
   DeviceBuffer sharc_keys, sharc_rad, sharc_hist, sharc_accum, sharc_cnt;
@@ -254,7 +257,7 @@ struct TinyPathTracer::Impl {
     load_module();
     const char* names[] = {"pt_gbuffer",         "pt_sharc_update",   "pt_sharc_resolve", "pt_restir_initial",
                            "pt_restir_reuse",    "pt_shade",          "pt_temporal",      "pt_atrous",
-                           "pt_composite",       "pt_atrous_spec",    "pt_triangle_boxes", "pt_blas_leaf_boxes",
+                           "pt_composite",       "pt_atrous_spec",    "pt_color",         "pt_taa",    "pt_triangle_boxes", "pt_blas_leaf_boxes",
                            "pt_instance_boxes", "pt_tri_lights",      "pt_tri_light_cdf",
                            "pt_bounds_init",     "pt_centroid_bounds", "pt_morton",       "pt_rs_histogram",
                            "pt_rs_scan",         "pt_rs_scatter",     "pt_karras",        "pt_leaves",
@@ -725,6 +728,9 @@ struct TinyPathTracer::Impl {
     den_b.reserve(d, n * 16);
     spec_a.reserve(d, n * 16);
     spec_b.reserve(d, n * 16);
+    color.reserve(d, n * 16);
+    taa[0].reserve(d, n * 16);
+    taa[1].reserve(d, n * 16);
     frame_idx = 0;
     have_prev_cam = false;
   }
@@ -850,6 +856,19 @@ struct TinyPathTracer::Impl {
       }
     }
     final_spec = spec;
+    // the frame's color, anti-aliased over time
+    {
+      float* cp = color.as<float>();
+      const float* fd = final_diff;
+      const float* fs = final_spec;
+      launch("pt_color", pixels, {&f, &b, &fd, &fs, &cp});
+      const float* cin = cp;
+      const float* prev = taa[ti].as<float>();
+      float* out = taa[1 - ti].as<float>();
+      launch("pt_taa", pixels, {&scene, &f, &b, &cin, &prev, &out});
+      ti = 1 - ti;
+      final_color = out;
+    }
     prev_cam = f.cam;
     have_prev_cam = true;
     last_frame = f;
@@ -860,12 +879,9 @@ struct TinyPathTracer::Impl {
 
   void composite(unsigned* rgba, float* depth) {
     PtBuffers b = buffers();
-    b.hist_spec = hist_spec[hi].as<float>();
-    b.hist_albedo = hist_albedo[hi].as<float>();
     PtFrame f = last_frame;
-    const float* fd = final_diff;
-    const float* fs = final_spec;
-    launch("pt_composite", (long long)w * h, {&f, &b, &fd, &fs, &rgba, &depth});
+    const float* fc = final_color;
+    launch("pt_composite", (long long)w * h, {&f, &b, &fc, &rgba, &depth});
   }
 
   // -- OpenGL -----------------------------------------------------------------------------------------------
