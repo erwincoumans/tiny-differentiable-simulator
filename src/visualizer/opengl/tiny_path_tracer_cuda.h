@@ -1659,6 +1659,17 @@ __device__ V3 history_catmull_rom(const float* prev, int width, int height, floa
 // frame's result read there (Catmull-Rom), clamped to this frame's 3x3
 // neighbourhood (mean +- 1.25 sigma, YCoCg: no ghosts), and 10 % of the new
 // frame blended in, up to 40 % as the image moves faster (less smear).
+// TAA's weights for a color: 1 / (1 + its exposed luminance) (Karis): a
+// pixel that the jitter puts on a light smaller than a pixel on some frames
+// and beside it on others does not then swing with it (a lantern is many times
+// brighter than what is around it), and the blend is of what the eye sees.
+__device__ __forceinline__ float taa_weight(const PtFrame& f, V3 c) { return 1.f / (1.f + f.exposure * luminance(c)); }
+// history and this frame's color, this frame's share alpha, weighed so
+__device__ __forceinline__ V3 taa_blend(const PtFrame& f, V3 hist, V3 cur, float alpha) {
+  const float wh = (1.f - alpha) * taa_weight(f, hist), wc = alpha * taa_weight(f, cur);
+  return (hist * wh + cur * wc) / fmaxf(wh + wc, 1e-12f);
+}
+
 extern "C" __global__ void pt_taa(PtScene s, PtFrame f, PtBuffers b, const float* color, const float* prev,
                                   float* out) {
   int px, py;
@@ -1710,7 +1721,7 @@ extern "C" __global__ void pt_taa(PtScene s, PtFrame f, PtBuffers b, const float
   if (!have) { st4(out, i, c); return; }
   V3 hy = to_ycocg(hist);
   hy = v3(fminf(fmaxf(hy.x, lo.x), hi.x), fminf(fmaxf(hy.y, lo.y), hi.y), fminf(fmaxf(hy.z, lo.z), hi.z));
-  st4(out, i, lerp3(from_ycocg(hy), c, 0.1f + 0.3f * fminf(speed * 0.25f, 1.f)));
+  st4(out, i, taa_blend(f, from_ycocg(hy), c, 0.1f + 0.3f * fminf(speed * 0.25f, 1.f)));
 }
 
 // Temporal upscaling: the frame's color, traced at f.width x f.height with a
@@ -1744,7 +1755,7 @@ extern "C" __global__ void pt_taau(PtScene s, PtFrame f, PtBuffers b, const floa
       const int qx = min(max(ix0 + dx, 0), f.width - 1), qy = min(max(iy0 + dy, 0), f.height - 1);
       const V3 c = ld4(color, qy * f.width + qx);
       const float ox = (qx + f.jitter_x - cx) / sx, oy = (qy + f.jitter_y - cy) / sy;  // in output pixels
-      const float w = __expf(-TAAU_SHARPNESS * (ox * ox + oy * oy));
+      const float w = __expf(-TAAU_SHARPNESS * (ox * ox + oy * oy)) * taa_weight(f, c);
       sum = sum + c * w;
       wsum += w;
       if (dx == 0 && dy == 0) wnear = w;
@@ -1800,7 +1811,7 @@ extern "C" __global__ void pt_taau(PtScene s, PtFrame f, PtBuffers b, const floa
   const int mt = b.g_mat[i0];
   const float near = (mt == MAT_METAL || mt == MAT_DIELECTRIC) ? 1.f : TAAU_FLOOR + (1.f - TAAU_FLOOR) * fminf(1.f, wsum);
   const float alpha = (0.1f + 0.3f * fminf(speed * 0.25f, 1.f)) * near;
-  st4(out, io, lerp3(from_ycocg(hy), cur, alpha));
+  st4(out, io, taa_blend(f, from_ycocg(hy), cur, alpha));
 }
 
 // The frame (color: at the output's ow x oh, which may be larger than the
