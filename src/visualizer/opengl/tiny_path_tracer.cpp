@@ -240,7 +240,7 @@ struct TinyPathTracer::Impl {
   int gi{0};  // the G-buffer this frame writes; 1 - gi is last frame's
   int hi{0};  // the history last frame wrote
   DeviceBuffer g_pos[2], g_norm[2], g_inst[2];
-  DeviceBuffer g_albedo, g_depth, g_mat;
+  DeviceBuffer g_albedo, g_depth, g_mat, g_coat;
   DeviceBuffer res_init, res_a, res_b;
   DeviceBuffer curr_diff, curr_spec;
   DeviceBuffer hist_diff[2], hist_spec[2], hist_mom[2], hist_len[2], hist_albedo[2];
@@ -304,7 +304,10 @@ struct TinyPathTracer::Impl {
   CudaDriver::CUstream copy_stream{nullptr};
   CudaDriver::CUevent ev_band[kShadeBands]{};
   CudaDriver::CUevent ev_copied{nullptr};
-  DeviceBuffer shade_packed, shade_in;
+  DeviceBuffer shade_packed, shade_in, shade_packed_spec, shade_in_spec;
+  // whether a shape is a thin pane (glass of index 1): then pixels behind one
+  // have specular light too (its reflection), which the worker sends apart
+  bool has_coat{false};
   bool timed{false};
 
   ~Impl() {
@@ -626,6 +629,7 @@ struct TinyPathTracer::Impl {
         }
         upload(shapes_buf, shapes.data(), shapes.size() * sizeof(PtShape));
         rebuild_tri_lights();
+        update_has_coat();
         ++static_version;
       }
       return false;
@@ -740,9 +744,17 @@ struct TinyPathTracer::Impl {
 
     have_prev_instances = false;
     rebuild_tri_lights();
+    update_has_coat();
     reset();
     ++static_version;
     return true;
+  }
+
+  void update_has_coat() {
+    has_coat = false;
+    for (const PtShape& sh : shapes) {
+      has_coat |= sh.kind >= 0 && sh.material == TINY_MATERIAL_GLASS && sh.param <= 1.0001f;
+    }
   }
 
   // the triangles of the instances of emissive meshes, to sample as lights
@@ -863,6 +875,7 @@ struct TinyPathTracer::Impl {
     g_albedo.reserve(d, n * 16);
     g_depth.reserve(d, n * 4);
     g_mat.reserve(d, n * 4);
+    g_coat.reserve(d, n * 4);
     res_init.reserve(d, n * sizeof(PtReservoir));
     res_a.reserve(d, n * sizeof(PtReservoir));
     res_b.reserve(d, n * sizeof(PtReservoir));
@@ -882,6 +895,7 @@ struct TinyPathTracer::Impl {
     const size_t tiles = size_t((w + tile - 1) / tile) * ((h + tile - 1) / tile);
     sharc_samples.reserve(d, tiles * kSharcTileBytes);
     (is_worker ? shade_packed : shade_in).reserve(d, n * 16);
+    (is_worker ? shade_packed_spec : shade_in_spec).reserve(d, n * 16);
     frame_idx = 0;
     have_prev_cam = false;
   }
@@ -921,6 +935,8 @@ struct TinyPathTracer::Impl {
     b.sharc_cnt = sharc_cnt.as<int>();
     b.sharc_samples = sharc_samples.as<float>();
     b.shade_packed = nullptr;
+    b.shade_packed_spec = nullptr;
+    b.g_coat = g_coat.as<float>();
     return b;
   }
 
@@ -1103,6 +1119,7 @@ struct TinyPathTracer::Impl {
     if (wk) {
       PtBuffers packed = wb;
       packed.shade_packed = wk->shade_packed.as<float>();
+      packed.shade_packed_spec = has_coat ? wk->shade_packed_spec.as<float>() : nullptr;
       const int y0 = theirs.shade_y0, y1 = theirs.shade_y1;
       const int bands = std::max(1, std::min(kShadeBands, y1 - y0));
       wk->timer(0);
@@ -1116,6 +1133,10 @@ struct TinyPathTracer::Impl {
         const size_t from = size_t(band.shade_y0) * w * 16, bytes = size_t(band.shade_y1 - band.shade_y0) * w * 16;
         wk->peer_copy(shade_in.ptr + from, *driver, wk->shade_packed.ptr + from, *wk->driver, bytes,
                       wk->copy_stream);
+        if (has_coat) {
+          wk->peer_copy(shade_in_spec.ptr + from, *driver, wk->shade_packed_spec.ptr + from, *wk->driver, bytes,
+                        wk->copy_stream);
+        }
       }
       wk->timer(1);
       wk->record(wk->ev_copied, wk->copy_stream);
@@ -1128,7 +1149,8 @@ struct TinyPathTracer::Impl {
     if (wk) {
       wait(wk->ev_copied);
       const float* in = shade_in.as<float>();
-      launch("pt_unpack_shade", (long long)w * (theirs.shade_y1 - theirs.shade_y0), {&theirs, &b, &in});
+      const float* in_spec = has_coat ? shade_in_spec.as<float>() : nullptr;
+      launch("pt_unpack_shade", (long long)w * (theirs.shade_y1 - theirs.shade_y0), {&theirs, &b, &in, &in_spec});
       record(ev_done);
       timed = true;
     } else {

@@ -142,12 +142,34 @@ __device__ __forceinline__ float ign(float x, float y) {
   const float g = 52.9829189f * (f - floorf(f));
   return g - floorf(g);
 }
+// A pixel's two random numbers of a dimension of its sampling, in a frame:
+// interleaved gradient noise across the pixels (blue-noise-like: neighbours'
+// errors cancel), each moved on each frame by its own irrational step (the
+// fractional parts of the square roots of primes): no two numbers move in step
+// (when they did, samples of an area light fell on fixed curves across it,
+// frame after frame). For the sun's cone and the bounce's direction; area
+// lights' samples use white_noise(), as interleaved gradient noise's diagonal
+// structure shows as bands next to a large emitter.
+__device__ __forceinline__ float noise_step(int k) {
+  const int primes[16] = {2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53};
+  const float r = sqrtf((float)primes[k & 15]) + 0.31830988618f * (float)(k >> 4);
+  return r - floorf(r);
+}
 __device__ __forceinline__ void pixel_noise(int px, int py, int frame, int dim, float& a, float& b) {
   const float t = (float)(frame & 255);
-  a = ign((float)(px + 37 * dim), (float)(py + 17 * dim)) + 0.61803398875f * t;
-  b = ign((float)(px + 59 * dim + 23), (float)(py + 101 * dim + 7)) + 0.75487766625f * t;
+  a = ign((float)(px + 37 * dim), (float)(py + 17 * dim)) + noise_step(2 * dim) * t;
+  b = ign((float)(px + 59 * dim + 23), (float)(py + 101 * dim + 7)) + noise_step(2 * dim + 1) * t;
   a -= floorf(a);
   b -= floorf(b);
+}
+// two independent uniform numbers of a pixel, frame and dimension (a hash)
+__device__ __forceinline__ void white_noise(int px, int py, int frame, int dim, float& a, float& b) {
+  unsigned h = (unsigned)px * 73856093u ^ (unsigned)py * 19349663u ^ (unsigned)frame * 83492791u ^
+               (unsigned)dim * 2654435761u;
+  h ^= h >> 16; h *= 0x7feb352du; h ^= h >> 15; h *= 0x846ca68bu; h ^= h >> 16;
+  a = (h >> 8) * (1.f / 16777216.f);
+  h ^= 0x9e3779b9u; h *= 0x85ebca6bu; h ^= h >> 13; h *= 0xc2b2ae35u; h ^= h >> 16;
+  b = (h >> 8) * (1.f / 16777216.f);
 }
 __device__ __forceinline__ float srgb_to_linear(float c) {
   return c <= 0.04045f ? c / 12.92f : powf((c + 0.055f) / 1.055f, 2.4f);
@@ -819,13 +841,32 @@ __device__ __forceinline__ V3 camera_miss(const PtLights& L, const PtFrame& f, V
 
 // a miss stores what the camera sees there as its albedo, which the
 // composite shows
+// A thin pane (glass of index 1: a window, or a clear coat such as a polished
+// floor's) is seen through: the surface behind it is the pixel's, shaded and
+// denoised as any, and the pane's reflectance (Schlick's, for index 1) goes in
+// g_coat, for pt_shade to add its reflection.
+__device__ __forceinline__ bool thin_pane(const Surf& sf) { return sf.mat == MAT_DIELECTRIC && sf.param <= 1.0001f; }
+
 extern "C" __global__ void pt_gbuffer(PtScene s, PtLights L, PtFrame f, PtBuffers b) {
   int px, py;
   const int i = pixel_index(f, px, py);
   if (i < 0) return;
   const V3 eye = ld3(f.cam.eye);
   const V3 rd = camera_ray(f.cam, px + f.jitter_x, py + f.jitter_y);
-  const Hit h = trace_closest(s, eye, rd);
+  V3 ro = eye;
+  Hit h = trace_closest(s, ro, rd);
+  float coat = 0.f, travelled = 0.f;
+  for (int pane = 0; pane < 2 && h.inst >= 0; ++pane) {
+    const Surf p = surface(s, ro, rd, h);
+    if (!thin_pane(p)) break;
+    const float c = 1.f - fminf(fabsf(dot(rd, p.ns)), 1.f), c2 = c * c;
+    coat = fmaxf(coat, c2 * c2 * c);
+    const V3 back = dot(rd, p.ns) < 0.f ? -p.ns : p.ns;
+    travelled += h.t;
+    ro = p.p + back * offset_eps(s, p.p);
+    h = trace_closest(s, ro, rd);
+  }
+  b.g_coat[i] = h.inst >= 0 ? coat : 0.f;
   if (h.inst < 0) {
     st4(b.g_pos, i, v3(0.f));
     st4(b.g_norm, i, v3(0.f));
@@ -835,13 +876,13 @@ extern "C" __global__ void pt_gbuffer(PtScene s, PtLights L, PtFrame f, PtBuffer
     b.g_mat[i] = -1;
     return;
   }
-  const Surf sf = surface(s, eye, rd, h);
+  const Surf sf = surface(s, ro, rd, h);
   V3 ng, ns;
   face_forward(sf, rd, ng, ns);
   st4(b.g_pos, i, sf.p);
   st4(b.g_norm, i, sf.mat == MAT_DIELECTRIC ? sf.ns : ns);
   st4(b.g_albedo, i, sf.albedo);
-  b.g_depth[i] = h.t;
+  b.g_depth[i] = travelled + h.t;
   b.g_inst[i] = h.inst;
   b.g_mat[i] = sf.mat;
 }
@@ -1208,7 +1249,10 @@ __device__ V3 specular_radiance(const PtScene& s, const PtLights& L, const PtFra
 // a pixel's shading: its diffuse light and its specular light (at most one
 // of them is not 0), or, on the second of two GPUs, their sum, packed
 __device__ __forceinline__ void shade_out(const PtBuffers& b, int i, V3 diff, V3 spec) {
-  if (b.shade_packed) {
+  if (b.shade_packed && b.shade_packed_spec) {  // (scenes with clear coats: both can be lit)
+    st4(b.shade_packed, i, diff);
+    st4(b.shade_packed_spec, i, spec);
+  } else if (b.shade_packed) {
     st4(b.shade_packed, i, diff + spec);
   } else {
     st4(b.curr_diff, i, diff);
@@ -1218,10 +1262,15 @@ __device__ __forceinline__ void shade_out(const PtBuffers& b, int i, V3 diff, V3
 
 // the second GPU's packed shading (rows f.shade_y0 .. f.shade_y1) back into
 // curr_diff and curr_spec: Lambertian pixels' is diffuse, the others' specular
-extern "C" __global__ void pt_unpack_shade(PtFrame f, PtBuffers b, const float* packed) {
+extern "C" __global__ void pt_unpack_shade(PtFrame f, PtBuffers b, const float* packed, const float* packed_spec) {
   const int i = f.shade_y0 * f.width + blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= f.shade_y1 * f.width) return;
   const V3 v = ld4(packed, i);
+  if (packed_spec) {
+    st4(b.curr_diff, i, v);
+    st4(b.curr_spec, i, ld4(packed_spec, i));
+    return;
+  }
   const bool diffuse = b.g_mat[i] == MAT_LAMBERTIAN;
   st4(b.curr_diff, i, diffuse ? v : v3(0.f));
   st4(b.curr_spec, i, diffuse ? v3(0.f) : v);
@@ -1264,8 +1313,8 @@ extern "C" __global__ void pt_shade(PtScene s, PtLights L, PtFrame f, PtBuffers 
       for (int k = 0; k < spp; ++k) {
         float u0, u1, u2, pick;
         pixel_noise(px, py, f.frame_idx, k == 0 ? 0 : 40 + k, a, c2);
-        pixel_noise(px, py, f.frame_idx, 20 + 2 * k, u0, u1);
-        pixel_noise(px, py, f.frame_idx, 21 + 2 * k, u2, pick);
+        white_noise(px, py, f.frame_idx, 20 + 2 * k, u0, u1);
+        white_noise(px, py, f.frame_idx, 21 + 2 * k, u2, pick);
         const V3 sd = cone(a, c2, ld3(L.sun_dir), L.sun_cos);
         direct = direct + sun_or_emitter(s, L, pos_off, n0, sd, u0, u1, u2, pick) / (float)spp;
       }
@@ -1278,8 +1327,8 @@ extern "C" __global__ void pt_shade(PtScene s, PtLights L, PtFrame f, PtBuffers 
     if (emitters && L.sun_on == 0) {
       for (int k = 0; k < spp; ++k) {
         float u0, u1, u2, unused;
-        pixel_noise(px, py, f.frame_idx, 20 + 2 * k, u0, u1);
-        pixel_noise(px, py, f.frame_idx, 21 + 2 * k, u2, unused);
+        white_noise(px, py, f.frame_idx, 20 + 2 * k, u0, u1);
+        white_noise(px, py, f.frame_idx, 21 + 2 * k, u2, unused);
         V3 l_dir, c;
         float d;
         if (sample_tri_light(s, L, u0, u1, u2, pos_off, n0, l_dir, d, c) &&
@@ -1327,7 +1376,25 @@ extern "C" __global__ void pt_shade(PtScene s, PtLights L, PtFrame f, PtBuffers 
       if (f.clamp_indirect > 0.f && lg > f.clamp_indirect) gi = gi * (f.clamp_indirect / lg);
       gi_sum = gi_sum + gi;
     }
-    shade_out(b, i, direct + gi_sum / (float)spp, v3(0.f));
+    // a thin pane in front (g_coat): its reflection, in the specular light,
+    // and what it lets through of the surface's
+    const float coat = b.g_coat[i];
+    V3 coat_spec = v3(0.f);
+    if (coat > 1e-4f) {
+      const V3 eye = ld3(f.cam.eye);
+      const V3 rd = camera_ray(f.cam, px + f.jitter_x, py + f.jitter_y);
+      const Hit hp = trace_closest(s, eye, rd);
+      if (hp.inst >= 0) {
+        const Surf pane = surface(s, eye, rd, hp);
+        if (thin_pane(pane)) {
+          const V3 front = dot(rd, pane.ns) < 0.f ? pane.ns : -pane.ns;
+          const V3 refl = rd - front * (2.f * dot(rd, front));
+          coat_spec = specular_radiance(s, L, f, b, pane.p + front * offset_eps(s, pane.p), refl, v3(coat), hp.t,
+                                        rng, 1);
+        }
+      }
+    }
+    shade_out(b, i, (direct + gi_sum / (float)spp) * (1.f - coat), coat_spec);
     return;
   }
 
@@ -1498,7 +1565,9 @@ extern "C" __global__ void pt_color(PtFrame f, PtBuffers b, const float* final_d
   if (i < 0) return;
   const int mt = b.g_mat[i];
   V3 lin = ld4(b.g_albedo, i);
-  if (mt == MAT_LAMBERTIAN) lin = mul(current_albedo ? lin : ld4(b.hist_albedo, i), ld4(final_diff, i));
+  if (mt == MAT_LAMBERTIAN) {
+    lin = mul(current_albedo ? lin : ld4(b.hist_albedo, i), ld4(final_diff, i)) + ld4(final_spec, i);
+  }
   else if (mt >= 0) lin = ld4(final_spec, i);
   st4(color, i, lin);
 }

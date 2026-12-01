@@ -171,6 +171,9 @@ struct PtBuffers {
   // specular light (it has one of them), which the first GPU puts back in
   // curr_diff or curr_spec by its material
   float* shade_packed;
+  float* shade_packed_spec;
+  // the reflectance of a thin pane in front of the pixel's surface (0: none)
+  float* g_coat;
 };
 
 )
