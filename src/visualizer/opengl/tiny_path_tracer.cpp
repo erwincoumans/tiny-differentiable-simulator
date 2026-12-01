@@ -36,7 +36,7 @@ using tds::CudaDriver;
 using tds::Nvrtc;
 using CUdeviceptr = CudaDriver::CUdeviceptr;
 
-const int kSharcTableSize = 1 << 18;
+const int kSharcTableSize = 1 << 20;
 const int kSharcTile = 4;
 const int kRadixTile = 256 * 16;  // RS_TILE
 // CU_GRAPHICS_REGISTER_FLAGS_READ_ONLY, _WRITE_DISCARD

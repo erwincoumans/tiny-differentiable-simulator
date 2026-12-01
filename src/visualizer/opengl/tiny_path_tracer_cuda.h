@@ -36,10 +36,11 @@ R"TINYPT(
 #define MAT_EMISSIVE 3
 #define KIND_MESH 0
 #define KIND_SPHERE 1
-#define SHARC_TABLE_SIZE (1 << 18)
+#define SHARC_TABLE_SIZE (1 << 20)
 #define SHARC_MASK (SHARC_TABLE_SIZE - 1)
 #define SHARC_TILE 4
 #define SHARC_CELL_PER_DISTANCE 0.02f
+#define SHARC_STALE_FRAMES 128.f
 #define TONEMAP_ACES 1
 #define PT_STACK 64
 
@@ -625,18 +626,20 @@ __device__ bool reproject(const PtScene& s, const PtFrame& f, const PtBuffers& b
   return false;
 }
 
-// SHARC: a cell's size is a power of two near SHARC_CELL_PER_DISTANCE of its
-// distance from the camera; open addressing, 4 probes. A cell holds what a
-// white Lambertian surface there reflects.
-__device__ __forceinline__ int sharc_level(V3 pos, V3 cam_eye) {
-  const float d = fmaxf(length(pos - cam_eye), 1e-12f);
-  return min(max((int)floorf(log2f(d * SHARC_CELL_PER_DISTANCE)), -60), 60);
+// SHARC: a cell's size is a power of two near SHARC_CELL_PER_DISTANCE of the
+// distance the camera sees it at (along the path, for a surface seen in a
+// mirror or through glass); open addressing, 4 probes. A cell holds what a
+// white Lambertian surface there reflects. Cells no sample reached for
+// SHARC_STALE_FRAMES frames are evicted, so the table holds what the camera
+// sees now, not everything it has seen.
+__device__ __forceinline__ int sharc_level(float dist) {
+  return min(max((int)floorf(log2f(fmaxf(dist, 1e-12f) * SHARC_CELL_PER_DISTANCE)), -60), 60);
 }
 
 // cell coordinates (16 bits each, wrapping), the normal's dominant axis and
 // sign (3 bits), the level (7 bits); never 0, which marks an empty slot
-__device__ unsigned long long sharc_hash_key(V3 pos, V3 normal, V3 cam_eye) {
-  const int level = sharc_level(pos, cam_eye);
+__device__ unsigned long long sharc_hash_key(V3 pos, V3 normal, float dist) {
+  const int level = sharc_level(dist);
   const float cell = exp2f((float)level);
   const long long ix = (long long)floorf(pos.x / cell);
   const long long iy = (long long)floorf(pos.y / cell);
@@ -659,43 +662,48 @@ __device__ __forceinline__ int sharc_slot(unsigned long long key) {
   return (int)(h & (unsigned long long)SHARC_MASK);
 }
 
-__device__ bool sharc_query(V3 pos, V3 normal, V3 cam_eye, const PtBuffers& b, V3& out) {
-  const unsigned long long key = sharc_hash_key(pos, normal, cam_eye);
+// all 4 probes: eviction leaves holes, so an empty slot ends nothing
+__device__ bool sharc_query(V3 pos, V3 normal, float dist, const PtBuffers& b, V3& out) {
+  const unsigned long long key = sharc_hash_key(pos, normal, dist);
   const int base = sharc_slot(key);
   for (int probe = 0; probe < 4; ++probe) {
     const int idx = (base + probe) & SHARC_MASK;
-    const unsigned long long k = b.sharc_keys[idx];
-    if (k == key) { out = ld4(b.sharc_rad, idx); return true; }
-    if (k == 0ull) return false;
+    if (b.sharc_keys[idx] == key) { out = ld4(b.sharc_rad, idx); return true; }
   }
   return false;
 }
 
 // the cache at a point jittered within a cell across the surface, which blurs
 // the cells' edges; else at pos
-__device__ bool sharc_query_jittered(V3 pos, V3 normal, V3 cam_eye, unsigned& rng, const PtBuffers& b, V3& out) {
-  const float cell = exp2f((float)sharc_level(pos, cam_eye));
+__device__ bool sharc_query_jittered(V3 pos, V3 normal, float dist, unsigned& rng, const PtBuffers& b, V3& out) {
+  const float cell = exp2f((float)sharc_level(dist));
   V3 t, bt;
   make_onb(normal, t, bt);
   const float j1 = (randf(rng) - 0.5f) * cell, j2 = (randf(rng) - 0.5f) * cell;
-  if (sharc_query(pos + t * j1 + bt * j2, normal, cam_eye, b, out)) return true;
-  return sharc_query(pos, normal, cam_eye, b, out);
+  if (sharc_query(pos + t * j1 + bt * j2, normal, dist, b, out)) return true;
+  return sharc_query(pos, normal, dist, b, out);
 }
 
-__device__ void sharc_insert(V3 pos, V3 normal, V3 cam_eye, V3 rad, const PtBuffers& b) {
-  const unsigned long long key = sharc_hash_key(pos, normal, cam_eye);
+// to the cell's slot if it has one (an evicted cell's hole may come before
+// it), else to the first empty slot
+__device__ void sharc_insert(V3 pos, V3 normal, float dist, V3 rad, const PtBuffers& b) {
+  const unsigned long long key = sharc_hash_key(pos, normal, dist);
   const int base = sharc_slot(key);
-  for (int probe = 0; probe < 4; ++probe) {
+  int slot = -1;
+  for (int probe = 0; probe < 4 && slot < 0; ++probe) {
+    const int idx = (base + probe) & SHARC_MASK;
+    if (b.sharc_keys[idx] == key) slot = idx;
+  }
+  for (int probe = 0; probe < 4 && slot < 0; ++probe) {
     const int idx = (base + probe) & SHARC_MASK;
     const unsigned long long old = atomicCAS(b.sharc_keys + idx, 0ull, key);
-    if (old == 0ull || old == key) {
-      atomicAdd(b.sharc_accum + 4 * idx + 0, rad.x);
-      atomicAdd(b.sharc_accum + 4 * idx + 1, rad.y);
-      atomicAdd(b.sharc_accum + 4 * idx + 2, rad.z);
-      atomicAdd(b.sharc_cnt + idx, 1);
-      return;
-    }
+    if (old == 0ull || old == key) slot = idx;
   }
+  if (slot < 0) return;
+  atomicAdd(b.sharc_accum + 4 * slot + 0, rad.x);
+  atomicAdd(b.sharc_accum + 4 * slot + 1, rad.y);
+  atomicAdd(b.sharc_accum + 4 * slot + 2, rad.z);
+  atomicAdd(b.sharc_cnt + slot, 1);
 }
 
 // Glass: the new direction (reflected with Schlick's probability, else
@@ -775,10 +783,14 @@ extern "C" __global__ void pt_gbuffer(PtScene s, PtLights L, PtFrame f, PtBuffer
   b.g_mat[i] = sf.mat;
 }
 
-// A path of up to 4 diffuse vertices (metal redirects it without making one)
-// from one pixel of each SHARC_TILE x SHARC_TILE tile. Its tail is the cache
-// at the 5th vertex, or the sky; every vertex's white-surface radiance is
-// added to its cell.
+// A path of up to 4 diffuse vertices (metal and glass redirect it without
+// making one) from one pixel of each SHARC_TILE x SHARC_TILE tile. Its tail is
+// the cache at the 5th vertex, or the sky; every vertex's white-surface
+// radiance is added to its cell: the first vertex's at the distance along the
+// path (a surface in a mirror is as far as it looks), the others' at their
+// distance from the camera, which is how the shading looks them up. A sample
+// over 4 times the firefly clamp is scaled down to that, since a cell that
+// caught one would show as a bright square for frames.
 extern "C" __global__ void pt_sharc_update(PtScene s, PtLights L, PtFrame f, PtBuffers b) {
   const int tw = (f.width + SHARC_TILE - 1) / SHARC_TILE, th = (f.height + SHARC_TILE - 1) / SHARC_TILE;
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -791,10 +803,13 @@ extern "C" __global__ void pt_sharc_update(PtScene s, PtLights L, PtFrame f, PtB
   const float jx = px + randf(rng), jy = py + randf(rng);
   V3 rd = camera_ray(f.cam, jx, jy), ro = eye;
   V3 P[4], N[4], A[4], D[4];
+  float R[4];
   int nv = 0;
+  float path = 0.f;
   V3 tail = v3(0.f);
-  for (int bounce = 0; bounce < 6; ++bounce) {
+  for (int bounce = 0; bounce < 8; ++bounce) {
     const Hit h = trace_closest(s, ro, rd);
+    path += h.t;
     if (h.inst < 0) {
       if (nv > 0) tail = sky_radiance(L, rd);
       break;
@@ -811,11 +826,12 @@ extern "C" __global__ void pt_sharc_update(PtScene s, PtLights L, PtFrame f, PtB
     if (sf.mat == MAT_LAMBERTIAN) {
       if (nv == 4) {
         V3 cached;
-        if (sharc_query(sf.p, n, eye, b, cached)) tail = mul(sf.albedo, cached);
+        if (sharc_query(sf.p, n, length(sf.p - eye), b, cached)) tail = mul(sf.albedo, cached);
         break;
       }
       const V3 off = sf.p + ng * offset_eps(s, sf.p);
       P[nv] = sf.p; N[nv] = n; A[nv] = sf.albedo;
+      R[nv] = nv == 0 ? path : length(sf.p - eye);
       D[nv] = direct_light(s, L, off, n, rng);
       ++nv;
       rd = sample_cosine_hemisphere(rng, n);
@@ -827,24 +843,43 @@ extern "C" __global__ void pt_sharc_update(PtScene s, PtLights L, PtFrame f, PtB
       if (dot(od, ng) <= 0.f) break;
       ro = sf.p + ng * offset_eps(s, sf.p);
       rd = od;
+    } else if (sf.mat == MAT_DIELECTRIC) {
+      V3 nudge;
+      rd = refract_or_reflect(rng, rd, sf.ns, sf.param, nudge);
+      ro = sf.p + nudge * offset_eps(s, sf.p);
     } else {
       break;
     }
   }
   V3 incoming = tail;
   for (int k = nv - 1; k >= 0; --k) {
-    const V3 e = D[k] + incoming;
-    sharc_insert(P[k], N[k], eye, e, b);
+    V3 e = D[k] + incoming;
+    const float le = luminance(e);
+    if (f.clamp_indirect > 0.f && le > 4.f * f.clamp_indirect) e = e * (4.f * f.clamp_indirect / le);
+    sharc_insert(P[k], N[k], R[k], e, b);
     incoming = mul(A[k], e);
   }
 }
 
-// blend each cell's samples from this frame in, over up to 20 frames
+// blend each cell's samples from this frame in, over up to 20 frames; count
+// the frames a cell went without (in its radiance's w) and evict it after
+// SHARC_STALE_FRAMES
 extern "C" __global__ void pt_sharc_resolve(PtBuffers b) {
   const int idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (idx >= SHARC_TABLE_SIZE) return;
   const int cnt = b.sharc_cnt[idx];
-  if (cnt <= 0) return;
+  if (cnt <= 0) {
+    if (b.sharc_keys[idx] == 0ull) return;
+    float4 r = reinterpret_cast<float4*>(b.sharc_rad)[idx];
+    r.w += 1.f;
+    if (r.w > SHARC_STALE_FRAMES) {
+      b.sharc_keys[idx] = 0ull;
+      b.sharc_hist[idx] = 0.f;
+      r = make_float4(0.f, 0.f, 0.f, 0.f);
+    }
+    reinterpret_cast<float4*>(b.sharc_rad)[idx] = r;
+    return;
+  }
   const V3 nr = ld4(b.sharc_accum, idx) / (float)cnt;
   const float h = fminf(b.sharc_hist[idx] + 1.f, 20.f);
   const float alpha = 1.f / h;
@@ -947,7 +982,7 @@ R"TINYPT(
 __device__ V3 diffuse_hit(const PtScene& s, const PtLights& L, const PtFrame& f, const PtBuffers& b, const Surf& sf,
                           V3 ng, V3 n, unsigned& rng) {
   V3 cached;
-  if (sharc_query_jittered(sf.p, n, ld3(f.cam.eye), rng, b, cached)) return mul(sf.albedo, cached);
+  if (sharc_query_jittered(sf.p, n, length(sf.p - ld3(f.cam.eye)), rng, b, cached)) return mul(sf.albedo, cached);
   return mul(sf.albedo, direct_light(s, L, sf.p + ng * offset_eps(s, sf.p), n, rng));
 }
 
@@ -980,17 +1015,17 @@ __device__ GlassSplit glass_split(V3 rd, V3 raw_n, float ior) {
   return g;
 }
 
-// A Lambertian hit seen in a mirror or through glass: the cache averaged over
-// 4 jittered lookups (one would show in a sharp reflection as noise), or
-// direct light where the cache has nothing yet.
+// A Lambertian hit seen in a mirror or through glass, `dist` along the path
+// from the camera: the cache averaged over 4 jittered lookups (one would show
+// in a sharp reflection as noise), or direct light where the cache has nothing
+// yet.
 __device__ V3 diffuse_hit_smooth(const PtScene& s, const PtLights& L, const PtFrame& f, const PtBuffers& b,
-                                 const Surf& sf, V3 ng, V3 n, unsigned& rng) {
-  const V3 eye = ld3(f.cam.eye);
+                                 const Surf& sf, V3 ng, V3 n, float dist, unsigned& rng) {
   V3 sum = v3(0.f);
   int found = 0;
   for (int k = 0; k < 4; ++k) {
     V3 cached;
-    if (sharc_query_jittered(sf.p, n, eye, rng, b, cached)) {
+    if (sharc_query_jittered(sf.p, n, dist, rng, b, cached)) {
       sum = sum + cached;
       ++found;
     }
@@ -1000,31 +1035,35 @@ __device__ V3 diffuse_hit_smooth(const PtScene& s, const PtLights& L, const PtFr
 }
 
 // The radiance along a path through metal and glass from ro along rd, times
-// tp: up to 8 bounces, to the sky, a lamp or a diffuse surface. At its first
+// tp, which the camera sees dist0 from ro: up to 8 bounces, to the sky, a lamp
+// or a diffuse surface. At its first
 // `splits` glass interfaces a path splits in two, the reflection and the
 // refraction, each weighted by its Fresnel share, instead of taking one of
 // them at random (which is what made glass noisy); later interfaces choose.
 #define PT_SPLITS 4
 __device__ V3 specular_radiance(const PtScene& s, const PtLights& L, const PtFrame& f, const PtBuffers& b, V3 ro0,
-                                V3 rd0, V3 tp0, unsigned& rng, int splits) {
+                                V3 rd0, V3 tp0, float dist0, unsigned& rng, int splits) {
   V3 st_o[PT_SPLITS], st_d[PT_SPLITS], st_t[PT_SPLITS];
   int st_b[PT_SPLITS];
-  st_o[0] = ro0; st_d[0] = rd0; st_t[0] = tp0; st_b[0] = 0;
+  float st_r[PT_SPLITS];
+  st_o[0] = ro0; st_d[0] = rd0; st_t[0] = tp0; st_b[0] = 0; st_r[0] = dist0;
   int sp = 1;
   V3 sum = v3(0.f);
   while (sp > 0) {
     --sp;
     V3 ro = st_o[sp], rd = st_d[sp], tp = st_t[sp];
+    float dist = st_r[sp];
     for (int bounce = st_b[sp]; bounce < 8; ++bounce) {
       if (maxc(tp) < 1e-4f) break;
       const Hit h = trace_closest(s, ro, rd);
       if (h.inst < 0) { sum = sum + mul(tp, sky_with_sun(L, rd)); break; }
+      dist += h.t;
       const Surf sf = surface(s, ro, rd, h);
       if (sf.mat == MAT_EMISSIVE) { sum = sum + mul(tp, sf.emission); break; }
       V3 ng, n;
       face_forward(sf, rd, ng, n);
       if (sf.mat == MAT_LAMBERTIAN) {
-        sum = sum + mul(tp, diffuse_hit_smooth(s, L, f, b, sf, ng, n, rng));
+        sum = sum + mul(tp, diffuse_hit_smooth(s, L, f, b, sf, ng, n, dist, rng));
         break;
       }
       if (sf.mat == MAT_DIELECTRIC) {
@@ -1036,6 +1075,7 @@ __device__ V3 specular_radiance(const PtScene& s, const PtLights& L, const PtFra
           st_d[sp] = g.refr;
           st_t[sp] = tp * (1.f - g.F);
           st_b[sp] = bounce + 1;
+          st_r[sp] = dist;
           ++sp;
           tp = tp * g.F;
           rd = g.refl;
@@ -1164,20 +1204,22 @@ extern "C" __global__ void pt_shade(PtScene s, PtLights L, PtFrame f, PtBuffers 
   const V3 eye = ld3(f.cam.eye);
   const V3 rd0 = normalize(pos - eye);
   const float eps0 = offset_eps(s, pos);
+  const float dist0 = length(pos - eye);
   V3 spec = v3(0.f);
   const int spp = mtype == MAT_DIELECTRIC ? PT_GLASS_SPP : 1;
   for (int k = 0; k < spp; ++k) {
     if (mtype == MAT_DIELECTRIC) {
       const GlassSplit g = glass_split(rd0, n0, sh0.param);
-      spec = spec + specular_radiance(s, L, f, b, pos + g.refl_nudge * eps0, g.refl, v3(g.F), rng, 0);
+      spec = spec + specular_radiance(s, L, f, b, pos + g.refl_nudge * eps0, g.refl, v3(g.F), dist0, rng, 0);
       if (g.F < 1.f) {
-        spec = spec + specular_radiance(s, L, f, b, pos + g.refr_nudge * eps0, g.refr, v3(1.f - g.F), rng, 1);
+        spec = spec + specular_radiance(s, L, f, b, pos + g.refr_nudge * eps0, g.refr, v3(1.f - g.F), dist0, rng,
+                                        1);
       }
     } else {
       const V3 refl = rd0 - n0 * (2.f * dot(rd0, n0));
       const V3 od = normalize(refl + random_unit_vec(rng) * sh0.param);
       if (dot(od, n0) > 0.f) {
-        spec = spec + specular_radiance(s, L, f, b, pos + n0 * eps0, od, ld4(b.g_albedo, i), rng, 1);
+        spec = spec + specular_radiance(s, L, f, b, pos + n0 * eps0, od, ld4(b.g_albedo, i), dist0, rng, 1);
       }
     }
   }
