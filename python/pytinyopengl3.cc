@@ -41,6 +41,8 @@
 
 //to expose OpenGL constants
 #include "visualizer/opengl/tiny_opengl_include.h"
+#include "visualizer/opengl/tiny_path_tracer.h"
+#include "visualizer/opengl/tiny_obj_shapes.h"
 
 using namespace TINY;
 typedef ::TINY::FloatUtils MyTinyConstants;
@@ -261,53 +263,10 @@ std::array<float, 16> compute_camera_projection_matrix(float left, float right, 
 
 std::vector<int> my_load_obj_shapes(TinyOpenGL3App& opengl_app, const std::string& obj_filename, const ::TINY::TinyVector3f& pos, const ::TINY::TinyQuaternionf& orn, const ::TINY::TinyVector3f& scaling)
 {
+    // a shape per object and material (tiny_obj_shapes.h); pos, orn and scaling are not used
     std::vector<int> shape_ids;
-
-    tinyobj::attrib_t attrib;
-    std::vector<tinyobj::shape_t> shapes;
-    std::vector<tinyobj::material_t> materials;
-
-    //test Wavefront obj loading
-    std::string warn;
-    std::string err;
-    char basepath[1024];
-    bool triangulate = true;
-
-    ::tds::FileUtils::extract_path(obj_filename.c_str(), basepath, 1024);
-    bool ret = tinyobj::LoadObj(&attrib, &shapes, &materials, &warn, &err, obj_filename.c_str(),
-        basepath, triangulate);
-
-    for (int i = 0; i < shapes.size(); i++)
-    {
-        std::vector<int> indices;
-        std::vector<GfxVertexFormat1> vertices;
-        int textureIndex = -1;
-        TinyMeshUtils::extract_shape(attrib, shapes[i], materials, indices, vertices, textureIndex);
-        textureIndex = -1;
-        ::TINY::TinyVector3f color(1, 1, 1);
-        if (shapes[i].mesh.material_ids.size())
-        {
-            int mat_id = shapes[i].mesh.material_ids[0];
-            if (mat_id >=0 && mat_id < materials.size())
-            {
-                const tinyobj::material_t& mat = materials[mat_id];
-                color.setValue(mat.diffuse[0], mat.diffuse[1], mat.diffuse[2]);
-                if (mat.diffuse_texname.length())
-                {
-                    std::string texture_file_name = std::string(basepath) + mat.diffuse_texname;
-                    std::vector< unsigned char> buffer;
-                    int width, height, n;
-                    unsigned char* image = stbi_load(texture_file_name.c_str(), &width, &height, &n, 3);
-
-                    textureIndex = opengl_app.m_renderer->register_texture(image, width, height);
-                    free(image);
-                }
-            }
-        }
-        int shape = opengl_app.m_renderer->register_shape(&vertices[0].x, vertices.size(), &indices[0], indices.size(), B3_GL_TRIANGLES, textureIndex);
-        shape_ids.push_back(shape);
-    }
-
+    for (const TinyObjShape& shape : tiny_load_obj_shapes(*opengl_app.m_renderer, obj_filename))
+        shape_ids.push_back(shape.shape);
     opengl_app.m_renderer->write_transforms();
     return shape_ids;
 }
@@ -557,6 +516,22 @@ PYBIND11_MODULE(pytinyopengl3, m) {
 
       
 
+    .def("enable_path_tracer", &TinyGLInstancingRenderer::enable_path_tracer,
+         py::arg("enable") = true, py::arg("cuda_device") = 0,
+         "render_scene() traces the scene with CUDA (on cuda_device, the OpenGL context's GPU) instead of "
+         "rasterizing it; see TinyPathTracer")
+    .def_property_readonly("path_tracing", &TinyGLInstancingRenderer::path_tracer_enabled)
+    .def_property_readonly("path_tracer", &TinyGLInstancingRenderer::get_path_tracer,
+                           py::return_value_policy::reference_internal)
+    .def("set_shape_material",
+         [](TinyGLInstancingRenderer& r, int shape, int material, float param, std::array<float, 3> emission) {
+             r.set_shape_material(shape, material, param, ::TINY::TinyVector3f(emission[0], emission[1], emission[2]));
+         },
+         py::arg("shape"), py::arg("material"), py::arg("param") = 0.f,
+         py::arg("emission") = std::array<float, 3>{0.f, 0.f, 0.f},
+         "the path tracer's material of a shape: MATERIAL_LAMBERTIAN, _METAL (param: fuzz), _GLASS (param: index "
+         "of refraction) or _EMISSIVE (emission: radiance)")
+    .def("set_shape_sphere", &TinyGLInstancingRenderer::set_shape_sphere)
     .def("register_texture", &TinyGLInstancingRenderer::register_texture1)
     //.def("update_texture", &TinyGLInstancingRenderer::update_texture)
     .def("remove_texture", &TinyGLInstancingRenderer::remove_texture)
@@ -776,6 +751,69 @@ PYBIND11_MODULE(pytinyopengl3, m) {
   m.def("set_cudart_path", &set_cudart_path);
   
   m.def("load_obj_shapes", &my_load_obj_shapes);
+
+  py::class_<TinyObjShape>(m, "TinyObjShape")
+      .def_readonly("shape", &TinyObjShape::shape)
+      .def_readonly("name", &TinyObjShape::name)
+      .def_readonly("material_name", &TinyObjShape::material_name)
+      .def_property_readonly("color", [](const TinyObjShape& s) { return std::array<float, 3>{s.color[0], s.color[1], s.color[2]}; })
+      .def_readonly("texture", &TinyObjShape::texture)
+      .def_readonly("material", &TinyObjShape::material)
+      .def_readonly("param", &TinyObjShape::param)
+      .def_property_readonly("emission", [](const TinyObjShape& s) { return std::array<float, 3>{s.emission[0], s.emission[1], s.emission[2]}; })
+      .def_property_readonly("bounds_min", [](const TinyObjShape& s) { return std::array<float, 3>{s.bounds_min[0], s.bounds_min[1], s.bounds_min[2]}; })
+      .def_property_readonly("bounds_max", [](const TinyObjShape& s) { return std::array<float, 3>{s.bounds_max[0], s.bounds_max[1], s.bounds_max[2]}; })
+      .def("__repr__", [](const TinyObjShape& s) {
+          return "TinyObjShape(shape=" + std::to_string(s.shape) + ", name='" + s.name + "', material='" +
+                 s.material_name + "', material=" + std::to_string(s.material) + ")";
+      });
+  m.def("load_obj",
+        [](TinyOpenGL3App& app, const std::string& filename, bool double_sided) {
+            auto shapes = tiny_load_obj_shapes(*app.m_renderer, filename, double_sided);
+            app.m_renderer->write_transforms();
+            return shapes;
+        },
+        py::arg("app"), py::arg("filename"), py::arg("double_sided") = true,
+        "An OBJ file (with its .mtl and map_Kd images) as renderer shapes, one per object and material, with "
+        "their path tracer materials set from the .mtl: a list of TinyObjShape (shape, color, ...). The shapes "
+        "have no instances yet.");
+
+  m.attr("MATERIAL_LAMBERTIAN") = int(TINY_MATERIAL_LAMBERTIAN);
+  m.attr("MATERIAL_METAL") = int(TINY_MATERIAL_METAL);
+  m.attr("MATERIAL_GLASS") = int(TINY_MATERIAL_GLASS);
+  m.attr("MATERIAL_EMISSIVE") = int(TINY_MATERIAL_EMISSIVE);
+  m.attr("TONEMAP_CLAMP") = int(TINY_TONEMAP_CLAMP);
+  m.attr("TONEMAP_ACES") = int(TINY_TONEMAP_ACES);
+
+  using V3 = std::array<float, 3>;
+  auto tv = [](const V3& v) { return ::TINY::TinyVector3f(v[0], v[1], v[2]); };
+  py::class_<TinyPathTracer>(m, "TinyPathTracer",
+      "A CUDA path tracer for the renderer's scene (renderer.enable_path_tracer(), renderer.path_tracer)")
+      .def_readwrite("scale", &TinyPathTracer::scale, "the fraction of the viewport's resolution traced")
+      .def_readwrite("tonemap", &TinyPathTracer::tonemap, "TONEMAP_ACES (default) or TONEMAP_CLAMP")
+      .def_readwrite("exposure", &TinyPathTracer::exposure)
+      .def_readwrite("denoise", &TinyPathTracer::denoise)
+      .def("set_sky", [tv](TinyPathTracer& t, V3 zenith, V3 horizon, V3 ground) { t.set_sky(tv(zenith), tv(horizon), tv(ground)); },
+           py::arg("zenith"), py::arg("horizon"), py::arg("ground"))
+      .def("set_sun", [tv](TinyPathTracer& t, V3 direction, V3 radiance, float angle) { t.set_sun(tv(direction), tv(radiance), angle); },
+           py::arg("direction"), py::arg("radiance"), py::arg("angle_degrees") = 1.5f)
+      .def("disable_sun", &TinyPathTracer::disable_sun)
+      .def("set_lamp", [tv](TinyPathTracer& t, V3 corner, V3 u, V3 v, V3 radiance) { t.set_lamp(tv(corner), tv(u), tv(v), tv(radiance)); },
+           py::arg("corner"), py::arg("edge_u"), py::arg("edge_v"), py::arg("radiance"),
+           "a parallelogram lamp, emitting toward cross(edge_u, edge_v)")
+      .def("disable_lamp", &TinyPathTracer::disable_lamp)
+      .def("set_default_lights", &TinyPathTracer::set_default_lights, py::arg("sun") = 1.f, py::arg("sky") = 1.f)
+      .def("reset", &TinyPathTracer::reset, "drop the accumulated history")
+      .def_property_readonly("frame_index", &TinyPathTracer::frame_index)
+      .def_property_readonly("width", &TinyPathTracer::width)
+      .def_property_readonly("height", &TinyPathTracer::height)
+      .def_property_readonly("last_error", &TinyPathTracer::last_error)
+      .def("read_pixels", [](TinyPathTracer& t) {
+          std::vector<unsigned char> pixels = t.read_pixels();
+          py::array_t<unsigned char> out({t.height(), t.width(), 4});
+          if (!pixels.empty()) memcpy(out.mutable_data(), pixels.data(), pixels.size());
+          return out;
+      }, "the last traced frame, height x width x 4 (RGBA), top row first");
   m.def("extract_path", &my_extract_path);
   m.def("compute_camera_view_matrix", &compute_camera_view_matrix);
   m.def("compute_camera_projection_matrix", &compute_camera_projection_matrix);

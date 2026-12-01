@@ -1,0 +1,152 @@
+#ifndef TINY_PATH_TRACER_SHARED_H
+#define TINY_PATH_TRACER_SHARED_H
+
+// The types that TinyPathTracer's host code (tiny_path_tracer.cpp) passes to
+// its CUDA kernels (tiny_path_tracer_cuda.h, compiled at run time with NVRTC)
+// as kernel parameters. TINY_PT_SHARED defines them here and keeps their text
+// in tiny_pt_shared_source, which goes in front of the kernels' source, so that
+// the host and the device see the same layouts. Only plain C++ inside: no
+// comments (the stringified text loses line breaks) and no preprocessor lines.
+
+#define TINY_PT_SHARED(...) \
+  __VA_ARGS__               \
+  static const char* const tiny_pt_shared_source = #__VA_ARGS__;
+
+TINY_PT_SHARED(
+
+struct PtShape {
+  int kind;
+  int vertex_offset;
+  int tri_offset;
+  int num_tris;
+  int node_offset;
+  int texture;
+  int material;
+  float param;
+  float emission[3];
+  int pad;
+};
+
+struct PtTexture {
+  int offset;
+  int width;
+  int height;
+  int filter;
+};
+
+struct PtScene {
+  const float* vertices;
+  const float* inst_pos;
+  const float* inst_orn;
+  const float* inst_color;
+  const float* inst_scale;
+  const float* prev_pos;
+  const float* prev_orn;
+  const float* prev_scale;
+  const int* inst_shape;
+  const PtShape* shapes;
+  const int* tri_vertices;
+  const int* blas_child;
+  const float* blas_box;
+  const int* blas_prim;
+  const int* tlas_child;
+  const float* tlas_box;
+  const int* tlas_prim;
+  const unsigned int* texels;
+  const PtTexture* textures;
+  const float* srgb_lut;
+  int num_instances;
+  int tlas_leaves;
+  float eps_abs;
+  float eps_rel;
+};
+
+struct PtLights {
+  float up[3];
+  float sky_zenith[3];
+  float sky_horizon[3];
+  float sky_ground[3];
+  int sun_on;
+  float sun_dir[3];
+  float sun_cos;
+  float sun_radiance[3];
+  float sun_disk[3];
+  int lamp_on;
+  float lamp_q[3];
+  float lamp_u[3];
+  float lamp_v[3];
+  float lamp_n[3];
+  float lamp_area;
+  float lamp_emit[3];
+};
+
+struct PtCamera {
+  float eye[3];
+  float u[3];
+  float v[3];
+  float w[3];
+  float d;
+  float corner[3];
+};
+
+struct PtFrame {
+  int width;
+  int height;
+  int frame_idx;
+  int cam_moved;
+  float jitter_x;
+  float jitter_y;
+  int tonemap;
+  float exposure;
+  float proj_m10;
+  float proj_m14;
+  int write_depth;
+  int pad;
+  PtCamera cam;
+  PtCamera prev;
+};
+
+struct PtReservoir {
+  float light_u;
+  float light_v;
+  float w_sum;
+  float W;
+  float M;
+  float target_pdf;
+};
+
+struct PtBuffers {
+  float* g_pos;
+  float* g_norm;
+  float* g_albedo;
+  float* g_depth;
+  int* g_inst;
+  int* g_mat;
+  const float* prev_g_pos;
+  const float* prev_g_norm;
+  const int* prev_g_inst;
+  PtReservoir* res_init;
+  const PtReservoir* res_prev;
+  PtReservoir* res_out;
+  const PtReservoir* res_final;
+  float* curr_diff;
+  float* curr_spec;
+  const float* prev_hist_diff;
+  const float* prev_hist_spec;
+  const float* prev_hist_mom;
+  const float* prev_hist_len;
+  float* hist_diff;
+  float* hist_spec;
+  float* hist_mom;
+  float* hist_len;
+  float* var;
+  unsigned long long* sharc_keys;
+  float* sharc_rad;
+  float* sharc_hist;
+  float* sharc_accum;
+  int* sharc_cnt;
+};
+
+)
+
+#endif  // TINY_PATH_TRACER_SHARED_H

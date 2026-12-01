@@ -1,0 +1,1332 @@
+#ifndef TINY_PATH_TRACER_CUDA_H
+#define TINY_PATH_TRACER_CUDA_H
+
+// The CUDA kernels of TinyPathTracer (tiny_path_tracer.h), compiled at run
+// time with NVRTC (src/utils/kernel_nvrtc.hpp): no CUDA toolkit is needed to
+// build. The source comes in pieces (MSVC limits the length of a string
+// literal); tiny_path_tracer.cpp puts tiny_pt_shared_source
+// (tiny_path_tracer_shared.h) in front of them.
+//
+// Each frame:
+//   bvh     the shapes' triangle BVHs refitted to the vertex buffer, the
+//           instances' BVH rebuilt (LBVH: Morton codes, a radix sort,
+//           Karras' hierarchy, bottom-up bounds)
+//   1.      G-buffer: one jittered camera ray per pixel
+//   2.      SHARC, a spatial hash radiance cache, updated from a sixteenth of
+//           the pixels; it stores what a white surface reflects, so that a
+//           query multiplies in the (textured) albedo where it lands
+//   3.      ReSTIR DI for a quad lamp
+//   4.      shading: direct light, one diffuse bounce into the cache or the
+//           sky, up to 8 bounces through metal and glass
+//   5.      SVGF temporal accumulation, reprojected through each instance's
+//           motion and the camera's
+//   6.      four a-trous passes, then the composite: tone mapping, sRGB and
+//           OpenGL depth
+
+static const char* const tiny_path_tracer_cuda_sources[] = {
+// ---------------------------------------------------------------------------
+// Basics: vectors, quaternions, instance transforms, random numbers, color
+// ---------------------------------------------------------------------------
+R"TINYPT(
+#define PT_PI 3.14159265358979323846f
+#define PT_INF __int_as_float(0x7f800000)
+#define MAT_LAMBERTIAN 0
+#define MAT_METAL 1
+#define MAT_DIELECTRIC 2
+#define MAT_EMISSIVE 3
+#define KIND_MESH 0
+#define KIND_SPHERE 1
+#define SHARC_TABLE_SIZE (1 << 18)
+#define SHARC_MASK (SHARC_TABLE_SIZE - 1)
+#define SHARC_TILE 4
+#define SHARC_CELL_PER_DISTANCE 0.02f
+#define TONEMAP_ACES 1
+#define PT_STACK 64
+
+struct V3 { float x, y, z; };
+__device__ __forceinline__ V3 v3(float x, float y, float z) { V3 r; r.x = x; r.y = y; r.z = z; return r; }
+__device__ __forceinline__ V3 v3(float s) { return v3(s, s, s); }
+__device__ __forceinline__ V3 operator+(V3 a, V3 b) { return v3(a.x + b.x, a.y + b.y, a.z + b.z); }
+__device__ __forceinline__ V3 operator-(V3 a, V3 b) { return v3(a.x - b.x, a.y - b.y, a.z - b.z); }
+__device__ __forceinline__ V3 operator-(V3 a) { return v3(-a.x, -a.y, -a.z); }
+__device__ __forceinline__ V3 operator*(V3 a, float s) { return v3(a.x * s, a.y * s, a.z * s); }
+__device__ __forceinline__ V3 operator*(float s, V3 a) { return v3(a.x * s, a.y * s, a.z * s); }
+__device__ __forceinline__ V3 operator/(V3 a, float s) { return v3(a.x / s, a.y / s, a.z / s); }
+__device__ __forceinline__ V3 mul(V3 a, V3 b) { return v3(a.x * b.x, a.y * b.y, a.z * b.z); }
+__device__ __forceinline__ V3 div(V3 a, V3 b) { return v3(a.x / b.x, a.y / b.y, a.z / b.z); }
+__device__ __forceinline__ float dot(V3 a, V3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+__device__ __forceinline__ V3 cross(V3 a, V3 b) {
+  return v3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x);
+}
+__device__ __forceinline__ float length(V3 a) { return sqrtf(dot(a, a)); }
+__device__ __forceinline__ V3 normalize(V3 a) {
+  const float l = length(a);
+  return l > 0.f ? a / l : v3(0.f);
+}
+__device__ __forceinline__ V3 vabs(V3 a) { return v3(fabsf(a.x), fabsf(a.y), fabsf(a.z)); }
+__device__ __forceinline__ V3 lerp3(V3 a, V3 b, float t) { return a * (1.f - t) + b * t; }
+__device__ __forceinline__ float maxc(V3 a) { return fmaxf(fmaxf(a.x, a.y), a.z); }
+__device__ __forceinline__ V3 ld3(const float* p) { return v3(p[0], p[1], p[2]); }
+// element i of an array of 4 floats per element (16-byte aligned)
+__device__ __forceinline__ V3 ld4(const float* p, int i) {
+  const float4 f = reinterpret_cast<const float4*>(p)[i];
+  return v3(f.x, f.y, f.z);
+}
+__device__ __forceinline__ void st4(float* p, int i, V3 v) {
+  float4 f;
+  f.x = v.x; f.y = v.y; f.z = v.z; f.w = 0.f;
+  reinterpret_cast<float4*>(p)[i] = f;
+}
+
+struct Q { float x, y, z, w; };
+__device__ __forceinline__ Q ldq(const float* p, int i) {
+  const float4 f = reinterpret_cast<const float4*>(p)[i];
+  Q q;
+  const float l = sqrtf(f.x * f.x + f.y * f.y + f.z * f.z + f.w * f.w);
+  if (!(l > 1e-12f)) { q.x = 0.f; q.y = 0.f; q.z = 0.f; q.w = 1.f; return q; }
+  q.x = f.x / l; q.y = f.y / l; q.z = f.z / l; q.w = f.w / l;
+  return q;
+}
+__device__ __forceinline__ V3 qrot(Q q, V3 v) {
+  const V3 u = v3(q.x, q.y, q.z);
+  return u * (2.f * dot(u, v)) + v * (q.w * q.w - dot(u, u)) + cross(u, v) * (2.f * q.w);
+}
+__device__ __forceinline__ V3 qrot_inv(Q q, V3 v) {
+  q.x = -q.x; q.y = -q.y; q.z = -q.z;
+  return qrot(q, v);
+}
+
+// An instance's transform, as pytinyopengl3 draws it: scale, rotate, move.
+struct Xf { V3 p; Q q; V3 s; };
+__device__ __forceinline__ float safe_scale(float s) {
+  return fabsf(s) < 1e-12f ? (s < 0.f ? -1e-12f : 1e-12f) : s;
+}
+__device__ __forceinline__ Xf load_xf(const float* pos, const float* orn, const float* scale, int i) {
+  Xf x;
+  x.p = ld4(pos, i);
+  x.q = ldq(orn, i);
+  const V3 s = ld4(scale, i);
+  x.s = v3(safe_scale(s.x), safe_scale(s.y), safe_scale(s.z));
+  return x;
+}
+__device__ __forceinline__ V3 xf_to_local(const Xf& x, V3 p) { return div(qrot_inv(x.q, p - x.p), x.s); }
+__device__ __forceinline__ V3 xf_dir_to_local(const Xf& x, V3 d) { return div(qrot_inv(x.q, d), x.s); }
+__device__ __forceinline__ V3 xf_from_local(const Xf& x, V3 l) { return qrot(x.q, mul(l, x.s)) + x.p; }
+// normals take the inverse transpose: divided by the scale going out, times it coming in
+__device__ __forceinline__ V3 xf_normal_from_local(const Xf& x, V3 n) { return normalize(qrot(x.q, div(n, x.s))); }
+__device__ __forceinline__ V3 xf_normal_to_local(const Xf& x, V3 n) { return mul(qrot_inv(x.q, n), x.s); }
+
+// Warp's PCG random numbers (warp/native/rand.h)
+__device__ __forceinline__ unsigned rand_pcg(unsigned state) {
+  const unsigned b = state * 747796405u + 2891336453u;
+  const unsigned c = ((b >> ((b >> 28u) + 4u)) ^ b) * 277803737u;
+  return (c >> 22u) ^ c;
+}
+__device__ __forceinline__ unsigned rand_init(int seed, int offset) {
+  return rand_pcg((unsigned)seed + rand_pcg((unsigned)offset));
+}
+__device__ __forceinline__ float randf(unsigned& state) {
+  state = rand_pcg(state);
+  return (state >> 8) * (1.0f / 16777216.0f);
+}
+
+__device__ __forceinline__ float luminance(V3 c) { return 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z; }
+__device__ __forceinline__ float srgb_to_linear(float c) {
+  return c <= 0.04045f ? c / 12.92f : powf((c + 0.055f) / 1.055f, 2.4f);
+}
+__device__ __forceinline__ unsigned linear_to_srgb_byte(float c) {
+  c = fminf(fmaxf(c, 0.f), 1.f);
+  const float s = c <= 0.0031308f ? 12.92f * c : 1.055f * powf(c, 1.f / 2.4f) - 0.055f;
+  return (unsigned)fminf(fmaxf(s * 255.f + 0.5f, 0.f), 255.f);
+}
+// Narkowicz's fit of the ACES filmic curve
+__device__ __forceinline__ float aces(float x) {
+  return fminf(fmaxf((x * (2.51f * x + 0.03f)) / (x * (2.43f * x + 0.59f) + 0.14f), 0.f), 1.f);
+}
+
+__device__ __forceinline__ void make_onb(V3 n, V3& t, V3& b) {
+  const V3 a = fabsf(n.x) < 0.9f ? v3(1.f, 0.f, 0.f) : v3(0.f, 1.f, 0.f);
+  t = normalize(cross(n, a));
+  b = cross(n, t);
+}
+__device__ __forceinline__ V3 sample_cosine_hemisphere(unsigned& rng, V3 n) {
+  const float r1 = randf(rng), r2 = randf(rng);
+  const float phi = 2.f * PT_PI * r1, sr2 = sqrtf(r2), z = sqrtf(fmaxf(0.f, 1.f - r2));
+  V3 t, b;
+  make_onb(n, t, b);
+  return normalize(t * (cosf(phi) * sr2) + b * (sinf(phi) * sr2) + n * z);
+}
+__device__ __forceinline__ V3 sample_cone(unsigned& rng, V3 axis, float cos_max) {
+  const float c = 1.f - randf(rng) * (1.f - cos_max);
+  const float s = sqrtf(fmaxf(0.f, 1.f - c * c)), phi = 2.f * PT_PI * randf(rng);
+  V3 t, b;
+  make_onb(axis, t, b);
+  return normalize(t * (cosf(phi) * s) + b * (sinf(phi) * s) + axis * c);
+}
+__device__ __forceinline__ V3 random_unit_vec(unsigned& rng) {
+  const float z = 1.f - 2.f * randf(rng);
+  const float r = sqrtf(fmaxf(0.f, 1.f - z * z)), phi = 2.f * PT_PI * randf(rng);
+  return v3(r * cosf(phi), r * sinf(phi), z);
+}
+__device__ __forceinline__ float offset_eps(const PtScene& s, V3 p) {
+  return s.eps_abs + s.eps_rel * maxc(vabs(p));
+}
+)TINYPT",
+
+// ---------------------------------------------------------------------------
+// Rays: boxes, triangles, unit spheres, the two BVH levels, textures, surfaces
+// ---------------------------------------------------------------------------
+R"TINYPT(
+// The slab test, with each axis' near and far planes chosen by the ray's
+// direction, so that an empty box (min +inf, max -inf) is never hit.
+__device__ __forceinline__ bool ray_box(const float* b, V3 o, V3 inv, float tmax, float& tnear) {
+  const float t0x = ((inv.x >= 0.f ? b[0] : b[3]) - o.x) * inv.x;
+  const float t1x = ((inv.x >= 0.f ? b[3] : b[0]) - o.x) * inv.x;
+  const float t0y = ((inv.y >= 0.f ? b[1] : b[4]) - o.y) * inv.y;
+  const float t1y = ((inv.y >= 0.f ? b[4] : b[1]) - o.y) * inv.y;
+  const float t0z = ((inv.z >= 0.f ? b[2] : b[5]) - o.z) * inv.z;
+  const float t1z = ((inv.z >= 0.f ? b[5] : b[2]) - o.z) * inv.z;
+  const float tn = fmaxf(fmaxf(t0x, t0y), fmaxf(t0z, 0.f));
+  const float tf = fminf(fminf(t1x, t1y), fminf(t1z, tmax));
+  tnear = tn;
+  return tn <= tf;
+}
+
+// Moller-Trumbore, both sides; the hit is (1 - u - v) a + u b + v c
+__device__ __forceinline__ bool ray_triangle(V3 o, V3 d, V3 a, V3 b, V3 c, float tmax, float& t, float& u,
+                                             float& v) {
+  const V3 e1 = b - a, e2 = c - a;
+  const V3 p = cross(d, e2);
+  const float det = dot(e1, p);
+  if (det == 0.f) return false;
+  const float inv = 1.f / det;
+  const V3 tv = o - a;
+  u = dot(tv, p) * inv;
+  if (u < 0.f || u > 1.f) return false;
+  const V3 q = cross(tv, e1);
+  v = dot(d, q) * inv;
+  if (v < 0.f || u + v > 1.f) return false;
+  t = dot(e2, q) * inv;
+  return t > 0.f && t < tmax;
+}
+
+// pytinyopengl3's unit sphere: radius 0.5, in the instance's local frame,
+// where the ray's direction is not of unit length (t carries over)
+__device__ __forceinline__ bool ray_unit_sphere(V3 o, V3 d, float tmax, float& t) {
+  const float a = dot(d, d), b = dot(o, d), c = dot(o, o) - 0.25f;
+  const float disc = b * b - a * c;
+  if (!(disc >= 0.f) || a <= 0.f) return false;
+  const float sq = sqrtf(disc);
+  t = (-b - sq) / a;
+  if (t <= 0.f) t = (-b + sq) / a;
+  return t > 0.f && t < tmax;
+}
+
+struct Hit { float t; int inst; int prim; float b1, b2; };
+
+__device__ __forceinline__ void tri_points(const PtScene& s, int tri, V3& a, V3& b, V3& c) {
+  const int* tv = s.tri_vertices + 3 * tri;
+  a = ld3(s.vertices + 9 * tv[0]);
+  b = ld3(s.vertices + 9 * tv[1]);
+  c = ld3(s.vertices + 9 * tv[2]);
+}
+
+// A shape's BVH: internal nodes node_offset .. node_offset + n - 2, leaves
+// after them, a triangle each. any: stop at the first hit (shadow rays).
+template <bool any>
+__device__ bool blas_trace(const PtScene& s, const PtShape& sh, V3 o, V3 d, Hit& hit, int inst) {
+  const int n = sh.num_tris;
+  if (n <= 0) return false;
+  const V3 inv = v3(1.f / d.x, 1.f / d.y, 1.f / d.z);
+  const int first_leaf = sh.node_offset + n - 1;
+  int stack[PT_STACK];
+  float stack_t[PT_STACK];
+  int sp = 0;
+  int node = sh.node_offset;
+  float tn;
+  if (!ray_box(s.blas_box + 6 * node, o, inv, hit.t, tn)) return false;
+  for (;;) {
+    if (node >= first_leaf) {
+      const int tri = s.blas_prim[node];
+      V3 a, b, c;
+      tri_points(s, tri, a, b, c);
+      float t, u, v;
+      if (ray_triangle(o, d, a, b, c, hit.t, t, u, v)) {
+        hit.t = t; hit.inst = inst; hit.prim = tri; hit.b1 = u; hit.b2 = v;
+        if (any) return true;
+      }
+    } else {
+      int c0 = s.blas_child[2 * node], c1 = s.blas_child[2 * node + 1];
+      float t0, t1;
+      const bool h0 = ray_box(s.blas_box + 6 * c0, o, inv, hit.t, t0);
+      const bool h1 = ray_box(s.blas_box + 6 * c1, o, inv, hit.t, t1);
+      if (h0 && h1) {
+        if (t1 < t0) { const int ci = c0; c0 = c1; c1 = ci; const float tt = t0; t0 = t1; t1 = tt; }
+        if (sp < PT_STACK) { stack[sp] = c1; stack_t[sp] = t1; ++sp; }
+        node = c0;
+        continue;
+      }
+      if (h0) { node = c0; continue; }
+      if (h1) { node = c1; continue; }
+    }
+    bool found = false;
+    while (sp > 0) {
+      --sp;
+      if (stack_t[sp] <= hit.t) { node = stack[sp]; found = true; break; }
+    }
+    if (!found) return false;
+  }
+}
+
+template <bool any>
+__device__ __forceinline__ bool instance_trace(const PtScene& s, int slot, V3 ro, V3 rd, Hit& hit) {
+  const int shape = s.inst_shape[slot];
+  if (shape < 0) return false;
+  const PtShape& sh = s.shapes[shape];
+  if (any && sh.material == MAT_EMISSIVE) return false;  // lamps cast no shadows
+  const Xf x = load_xf(s.inst_pos, s.inst_orn, s.inst_scale, slot);
+  const V3 o = xf_to_local(x, ro), d = xf_dir_to_local(x, rd);
+  if (sh.kind == KIND_SPHERE) {
+    float t;
+    if (ray_unit_sphere(o, d, hit.t, t)) {
+      hit.t = t; hit.inst = slot; hit.prim = -1; hit.b1 = 0.f; hit.b2 = 0.f;
+      return true;
+    }
+    return false;
+  }
+  return blas_trace<any>(s, sh, o, d, hit, slot);
+}
+
+// The instances' BVH: internal nodes 0 .. n - 2, leaves after them.
+template <bool any>
+__device__ bool tlas_trace(const PtScene& s, V3 ro, V3 rd, Hit& hit) {
+  const int n = s.tlas_leaves;
+  if (n <= 0) return false;
+  const V3 inv = v3(1.f / rd.x, 1.f / rd.y, 1.f / rd.z);
+  const int first_leaf = n - 1;
+  int stack[PT_STACK];
+  float stack_t[PT_STACK];
+  int sp = 0;
+  int node = 0;
+  float tn;
+  if (!ray_box(s.tlas_box, ro, inv, hit.t, tn)) return false;
+  for (;;) {
+    if (node >= first_leaf) {
+      if (instance_trace<any>(s, s.tlas_prim[node], ro, rd, hit) && any) return true;
+    } else {
+      int c0 = s.tlas_child[2 * node], c1 = s.tlas_child[2 * node + 1];
+      float t0, t1;
+      const bool h0 = ray_box(s.tlas_box + 6 * c0, ro, inv, hit.t, t0);
+      const bool h1 = ray_box(s.tlas_box + 6 * c1, ro, inv, hit.t, t1);
+      if (h0 && h1) {
+        if (t1 < t0) { const int ci = c0; c0 = c1; c1 = ci; const float tt = t0; t0 = t1; t1 = tt; }
+        if (sp < PT_STACK) { stack[sp] = c1; stack_t[sp] = t1; ++sp; }
+        node = c0;
+        continue;
+      }
+      if (h0) { node = c0; continue; }
+      if (h1) { node = c1; continue; }
+    }
+    bool found = false;
+    while (sp > 0) {
+      --sp;
+      if (stack_t[sp] <= hit.t) { node = stack[sp]; found = true; break; }
+    }
+    if (!found) return false;
+  }
+}
+
+__device__ __forceinline__ Hit trace_closest(const PtScene& s, V3 ro, V3 rd) {
+  Hit hit;
+  hit.t = 1e30f; hit.inst = -1; hit.prim = -1; hit.b1 = 0.f; hit.b2 = 0.f;
+  tlas_trace<false>(s, ro, rd, hit);
+  return hit;
+}
+
+// whether anything but a lamp lies along the ray within max_dist
+__device__ __forceinline__ bool trace_shadow(const PtScene& s, V3 ro, V3 rd, float max_dist) {
+  Hit hit;
+  hit.t = max_dist; hit.inst = -1; hit.prim = -1; hit.b1 = 0.f; hit.b2 = 0.f;
+  return tlas_trace<true>(s, ro, rd, hit);
+}
+
+// Textures as pytinyopengl3 samples them: repeating, bilinear (or nearest),
+// rows from v = 0 up; the texels are sRGB, filtered here in linear.
+__device__ __forceinline__ int wrap_index(int i, int n) {
+  const int r = i % n;
+  return r < 0 ? r + n : r;
+}
+__device__ __forceinline__ V3 texel(const PtScene& s, const PtTexture& t, int x, int y) {
+  const unsigned c = s.texels[t.offset + y * t.width + x];
+  return v3(s.srgb_lut[c & 255u], s.srgb_lut[(c >> 8) & 255u], s.srgb_lut[(c >> 16) & 255u]);
+}
+__device__ V3 sample_texture(const PtScene& s, int tex, float u, float v) {
+  const PtTexture t = s.textures[tex];
+  if (t.width <= 0 || t.height <= 0) return v3(1.f);
+  if (!(fabsf(u) < 1e6f)) u = 0.f;
+  if (!(fabsf(v) < 1e6f)) v = 0.f;
+  float x = u * t.width, y = v * t.height;
+  if (t.filter == 0) {
+    return texel(s, t, wrap_index((int)floorf(x), t.width), wrap_index((int)floorf(y), t.height));
+  }
+  x -= 0.5f;
+  y -= 0.5f;
+  const float fx0 = floorf(x), fy0 = floorf(y);
+  const float fx = x - fx0, fy = y - fy0;
+  const int x0 = wrap_index((int)fx0, t.width), x1 = wrap_index((int)fx0 + 1, t.width);
+  const int y0 = wrap_index((int)fy0, t.height), y1 = wrap_index((int)fy0 + 1, t.height);
+  return lerp3(lerp3(texel(s, t, x0, y0), texel(s, t, x1, y0), fx),
+               lerp3(texel(s, t, x0, y1), texel(s, t, x1, y1), fx), fy);
+}
+
+// What a hit point is: ng and ns, the geometric and the shading normal, point
+// out of the surface (by the triangle's winding and its vertex normals; a
+// sphere's outward); the albedo is the instance's color (sRGB, made linear)
+// times the shape's texture.
+struct Surf { V3 p; V3 ng; V3 ns; V3 albedo; int mat; float param; V3 emission; };
+
+__device__ Surf surface(const PtScene& s, V3 ro, V3 rd, const Hit& h) {
+  Surf r;
+  r.p = ro + rd * h.t;
+  const PtShape& sh = s.shapes[s.inst_shape[h.inst]];
+  const Xf x = load_xf(s.inst_pos, s.inst_orn, s.inst_scale, h.inst);
+  float u = 0.5f, v = 0.5f;
+  if (h.prim < 0) {
+    const V3 l = xf_to_local(x, r.p);
+    r.ng = xf_normal_from_local(x, l);
+    r.ns = r.ng;
+    if (sh.texture >= 0) {
+      // the UVs of pytinyopengl3's sphere mesh: latitude about local y
+      const V3 dl = normalize(l);
+      v = 0.5f + asinf(fminf(fmaxf(dl.y, -1.f), 1.f)) / PT_PI;
+      u = atan2f(dl.z, -dl.x) / (2.f * PT_PI);
+      if (u < 0.f) u += 1.f;
+    }
+  } else {
+    const int* tv = s.tri_vertices + 3 * h.prim;
+    const float* a = s.vertices + 9 * tv[0];
+    const float* b = s.vertices + 9 * tv[1];
+    const float* c = s.vertices + 9 * tv[2];
+    const V3 pa = ld3(a), pb = ld3(b), pc = ld3(c);
+    r.ng = xf_normal_from_local(x, cross(pb - pa, pc - pa));
+    const float w0 = 1.f - h.b1 - h.b2;
+    const V3 nl = ld3(a + 4) * w0 + ld3(b + 4) * h.b1 + ld3(c + 4) * h.b2;
+    r.ns = dot(nl, nl) > 1e-20f ? xf_normal_from_local(x, nl) : r.ng;
+    u = a[7] * w0 + b[7] * h.b1 + c[7] * h.b2;
+    v = a[8] * w0 + b[8] * h.b1 + c[8] * h.b2;
+  }
+  const float4 col = reinterpret_cast<const float4*>(s.inst_color)[h.inst];
+  r.albedo = v3(srgb_to_linear(col.x), srgb_to_linear(col.y), srgb_to_linear(col.z));
+  if (sh.texture >= 0) r.albedo = mul(r.albedo, sample_texture(s, sh.texture, u, v));
+  r.mat = sh.material;
+  r.param = sh.param;
+  r.emission = ld3(sh.emission);
+  return r;
+}
+
+// the geometric normal turned toward the ray's side, the shading normal to
+// that side of the surface
+__device__ __forceinline__ void face_forward(const Surf& sf, V3 rd, V3& ng, V3& ns) {
+  ng = dot(rd, sf.ng) < 0.f ? sf.ng : -sf.ng;
+  ns = dot(sf.ns, ng) >= 0.f ? sf.ns : -sf.ns;
+}
+)TINYPT",
+
+// ---------------------------------------------------------------------------
+// Lights, reprojection, the radiance cache, glass
+// ---------------------------------------------------------------------------
+R"TINYPT(
+__device__ __forceinline__ V3 sky_radiance(const PtLights& L, V3 d) {
+  const float c = dot(d, ld3(L.up));
+  if (c >= 0.f) {
+    const float t = sqrtf(c);
+    return ld3(L.sky_horizon) * (1.f - t) + ld3(L.sky_zenith) * t;
+  }
+  const float t = fminf(-c * 4.f, 1.f);
+  return ld3(L.sky_horizon) * (1.f - t) + ld3(L.sky_ground) * t;
+}
+
+// the sky where a camera ray or a mirror sees it: with the sun's disc
+__device__ __forceinline__ V3 sky_with_sun(const PtLights& L, V3 d) {
+  V3 s = sky_radiance(L, d);
+  if (L.sun_on != 0 && dot(d, ld3(L.sun_dir)) >= L.sun_cos) s = s + ld3(L.sun_disk);
+  return s;
+}
+
+// The lamp's point (lu, lv) seen from pos: what a white surface there reflects
+// from the whole lamp, were all of it like this point (1 / pdf included), the
+// direction and the distance.
+__device__ V3 eval_lamp_unoccluded(const PtLights& L, V3 pos, V3 normal, float lu, float lv, V3& l_dir,
+                                   float& dist) {
+  const V3 lp = ld3(L.lamp_q) + ld3(L.lamp_u) * lu + ld3(L.lamp_v) * lv;
+  const V3 to_l = lp - pos;
+  const float dist2 = dot(to_l, to_l);
+  dist = sqrtf(dist2);
+  l_dir = to_l / fmaxf(dist, 1e-12f);
+  const float cos_s = dot(normal, l_dir), cos_l = -dot(l_dir, ld3(L.lamp_n));
+  if (L.lamp_on == 0 || cos_s <= 0.f || cos_l <= 0.f) return v3(0.f);
+  const float geom = (cos_s * cos_l * L.lamp_area) / (PT_PI * fmaxf(dist2, 1e-12f));
+  return ld3(L.lamp_emit) * geom;
+}
+
+// one shadowed sample of the lamp and one of the sun, from pos (already off
+// the surface): what a white Lambertian surface there reflects
+__device__ V3 direct_light(const PtScene& s, const PtLights& L, V3 pos, V3 n, unsigned& rng) {
+  V3 out = v3(0.f);
+  if (L.lamp_on != 0) {
+    const float lu = randf(rng), lv = randf(rng);
+    V3 l_dir;
+    float l_dist;
+    const V3 irr = eval_lamp_unoccluded(L, pos, n, lu, lv, l_dir, l_dist);
+    if (luminance(irr) > 0.f && !trace_shadow(s, pos, l_dir, l_dist)) out = out + irr;
+  }
+  if (L.sun_on != 0) {
+    const V3 d = sample_cone(rng, ld3(L.sun_dir), L.sun_cos);
+    const float c = dot(n, d);
+    if (c > 0.f && !trace_shadow(s, pos, d, 1e30f)) out = out + ld3(L.sun_radiance) * c;
+  }
+  return out;
+}
+
+// The pixel the surface point pos (on instance inst) showed last frame:
+// carried back by the instance's motion and projected with last frame's
+// camera, valid if that pixel showed the same instance, facing the same way,
+// at the same place.
+__device__ bool reproject(const PtScene& s, const PtFrame& f, const PtBuffers& b, int inst, V3 pos, V3 n,
+                          int& rx, int& ry) {
+  if (inst < 0) return false;
+  const Xf cur = load_xf(s.inst_pos, s.inst_orn, s.inst_scale, inst);
+  const Xf prev = load_xf(s.prev_pos, s.prev_orn, s.prev_scale, inst);
+  const V3 p_prev = xf_from_local(prev, xf_to_local(cur, pos));
+  const V3 n_prev = xf_normal_from_local(prev, xf_normal_to_local(cur, n));
+  const V3 rel = p_prev - ld3(f.prev.eye);
+  const float z = dot(rel, ld3(f.prev.w));
+  if (z <= 0.f) return false;
+  const float uf = dot(rel, ld3(f.prev.u)) * (f.prev.d / z) + f.width * 0.5f;
+  const float vf = f.height * 0.5f - dot(rel, ld3(f.prev.v)) * (f.prev.d / z);
+  if (!(uf >= 0.f && vf >= 0.f && uf < (float)f.width && vf < (float)f.height)) return false;
+  rx = (int)floorf(uf);
+  ry = (int)floorf(vf);
+  if (rx < 0 || rx >= f.width || ry < 0 || ry >= f.height) return false;
+  const int j = ry * f.width + rx;
+  if (b.prev_g_inst[j] != inst) return false;
+  if (dot(n_prev, ld4(b.prev_g_norm, j)) < 0.90f) return false;
+  if (length(p_prev - ld4(b.prev_g_pos, j)) > 0.025f * z) return false;
+  return true;
+}
+
+// SHARC: a cell's size is a power of two near SHARC_CELL_PER_DISTANCE of its
+// distance from the camera; open addressing, 4 probes. A cell holds what a
+// white Lambertian surface there reflects.
+__device__ __forceinline__ int sharc_level(V3 pos, V3 cam_eye) {
+  const float d = fmaxf(length(pos - cam_eye), 1e-12f);
+  return min(max((int)floorf(log2f(d * SHARC_CELL_PER_DISTANCE)), -60), 60);
+}
+
+// cell coordinates (16 bits each, wrapping), the normal's dominant axis and
+// sign (3 bits), the level (7 bits); never 0, which marks an empty slot
+__device__ unsigned long long sharc_hash_key(V3 pos, V3 normal, V3 cam_eye) {
+  const int level = sharc_level(pos, cam_eye);
+  const float cell = exp2f((float)level);
+  const long long ix = (long long)floorf(pos.x / cell);
+  const long long iy = (long long)floorf(pos.y / cell);
+  const long long iz = (long long)floorf(pos.z / cell);
+  const float ax = fabsf(normal.x), ay = fabsf(normal.y), az = fabsf(normal.z);
+  long long nbin;
+  if (ax >= ay && ax >= az) nbin = normal.x >= 0.f ? 0 : 1;
+  else if (ay >= ax && ay >= az) nbin = normal.y >= 0.f ? 2 : 3;
+  else nbin = normal.z >= 0.f ? 4 : 5;
+  return ((unsigned long long)(ix & 0xFFFF)) | ((unsigned long long)(iy & 0xFFFF) << 16) |
+         ((unsigned long long)(iz & 0xFFFF) << 32) | ((unsigned long long)(nbin + 1) << 48) |
+         ((unsigned long long)(level + 64) << 51);
+}
+
+__device__ __forceinline__ int sharc_slot(unsigned long long key) {
+  unsigned long long h = key;
+  h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9ull;
+  h = (h ^ (h >> 27)) * 0x94D049BB133111EBull;
+  h = h ^ (h >> 31);
+  return (int)(h & (unsigned long long)SHARC_MASK);
+}
+
+__device__ bool sharc_query(V3 pos, V3 normal, V3 cam_eye, const PtBuffers& b, V3& out) {
+  const unsigned long long key = sharc_hash_key(pos, normal, cam_eye);
+  const int base = sharc_slot(key);
+  for (int probe = 0; probe < 4; ++probe) {
+    const int idx = (base + probe) & SHARC_MASK;
+    const unsigned long long k = b.sharc_keys[idx];
+    if (k == key) { out = ld4(b.sharc_rad, idx); return true; }
+    if (k == 0ull) return false;
+  }
+  return false;
+}
+
+// the cache at a point jittered within a cell across the surface, which blurs
+// the cells' edges; else at pos
+__device__ bool sharc_query_jittered(V3 pos, V3 normal, V3 cam_eye, unsigned& rng, const PtBuffers& b, V3& out) {
+  const float cell = exp2f((float)sharc_level(pos, cam_eye));
+  V3 t, bt;
+  make_onb(normal, t, bt);
+  const float j1 = (randf(rng) - 0.5f) * cell, j2 = (randf(rng) - 0.5f) * cell;
+  if (sharc_query(pos + t * j1 + bt * j2, normal, cam_eye, b, out)) return true;
+  return sharc_query(pos, normal, cam_eye, b, out);
+}
+
+__device__ void sharc_insert(V3 pos, V3 normal, V3 cam_eye, V3 rad, const PtBuffers& b) {
+  const unsigned long long key = sharc_hash_key(pos, normal, cam_eye);
+  const int base = sharc_slot(key);
+  for (int probe = 0; probe < 4; ++probe) {
+    const int idx = (base + probe) & SHARC_MASK;
+    const unsigned long long old = atomicCAS(b.sharc_keys + idx, 0ull, key);
+    if (old == 0ull || old == key) {
+      atomicAdd(b.sharc_accum + 4 * idx + 0, rad.x);
+      atomicAdd(b.sharc_accum + 4 * idx + 1, rad.y);
+      atomicAdd(b.sharc_accum + 4 * idx + 2, rad.z);
+      atomicAdd(b.sharc_cnt + idx, 1);
+      return;
+    }
+  }
+}
+
+// Glass: the new direction (reflected with Schlick's probability, else
+// refracted) and the side to offset the next ray to. raw_n points out.
+__device__ V3 refract_or_reflect(unsigned& rng, V3 ray_dir, V3 raw_n, float ior, V3& nudge) {
+  const bool front = dot(ray_dir, raw_n) < 0.f;
+  const V3 hn = front ? raw_n : -raw_n;
+  const float eta = front ? 1.f / ior : ior;
+  const float cos_t = fminf(dot(-ray_dir, hn), 1.f);
+  const float sin_t = sqrtf(fmaxf(0.f, 1.f - cos_t * cos_t));
+  float r0 = (1.f - eta) / (1.f + eta);
+  r0 = r0 * r0;
+  const float schlick = r0 + (1.f - r0) * powf(1.f - cos_t, 5.f);
+  V3 od;
+  if (eta * sin_t > 1.f || randf(rng) < schlick) {
+    od = ray_dir - hn * (2.f * dot(ray_dir, hn));
+  } else {
+    const V3 rp = (ray_dir + hn * cos_t) * eta;
+    const V3 ra = hn * (-sqrtf(fmaxf(0.f, 1.f - dot(rp, rp))));
+    od = normalize(rp + ra);
+  }
+  nudge = dot(od, hn) >= 0.f ? hn : -hn;
+  return od;
+}
+
+__device__ __forceinline__ int pixel_index(const PtFrame& f, int& px, int& py) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= f.width * f.height) return -1;
+  px = i % f.width;
+  py = i / f.width;
+  return i;
+}
+__device__ __forceinline__ V3 camera_ray(const PtCamera& c, float x, float y) {
+  return normalize(ld3(c.corner) + ld3(c.u) * x - ld3(c.v) * y);
+}
+)TINYPT",
+
+// ---------------------------------------------------------------------------
+// Passes 1-3: G-buffer, radiance cache, ReSTIR DI
+// ---------------------------------------------------------------------------
+R"TINYPT(
+// a miss stores the sky (with the sun's disc) as its albedo, which the
+// composite shows
+extern "C" __global__ void pt_gbuffer(PtScene s, PtLights L, PtFrame f, PtBuffers b) {
+  int px, py;
+  const int i = pixel_index(f, px, py);
+  if (i < 0) return;
+  const V3 eye = ld3(f.cam.eye);
+  const V3 rd = camera_ray(f.cam, px + f.jitter_x, py + f.jitter_y);
+  const Hit h = trace_closest(s, eye, rd);
+  if (h.inst < 0) {
+    st4(b.g_pos, i, v3(0.f));
+    st4(b.g_norm, i, v3(0.f));
+    st4(b.g_albedo, i, sky_with_sun(L, rd));
+    b.g_depth[i] = -1.f;
+    b.g_inst[i] = -1;
+    b.g_mat[i] = -1;
+    return;
+  }
+  const Surf sf = surface(s, eye, rd, h);
+  V3 ng, ns;
+  face_forward(sf, rd, ng, ns);
+  st4(b.g_pos, i, sf.p);
+  st4(b.g_norm, i, sf.mat == MAT_DIELECTRIC ? sf.ns : ns);
+  st4(b.g_albedo, i, sf.albedo);
+  b.g_depth[i] = h.t;
+  b.g_inst[i] = h.inst;
+  b.g_mat[i] = sf.mat;
+}
+
+// A path of up to 4 diffuse vertices (metal redirects it without making one)
+// from one pixel of each SHARC_TILE x SHARC_TILE tile. Its tail is the cache
+// at the 5th vertex, or the sky; every vertex's white-surface radiance is
+// added to its cell.
+extern "C" __global__ void pt_sharc_update(PtScene s, PtLights L, PtFrame f, PtBuffers b) {
+  const int tw = (f.width + SHARC_TILE - 1) / SHARC_TILE, th = (f.height + SHARC_TILE - 1) / SHARC_TILE;
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= tw * th) return;
+  const int px = (i % tw) * SHARC_TILE + f.frame_idx % SHARC_TILE;
+  const int py = (i / tw) * SHARC_TILE + (f.frame_idx / SHARC_TILE) % SHARC_TILE;
+  if (px >= f.width || py >= f.height) return;
+  unsigned rng = rand_init(918273 + f.frame_idx * 4099, py * f.width + px);
+  const V3 eye = ld3(f.cam.eye);
+  const float jx = px + randf(rng), jy = py + randf(rng);
+  V3 rd = camera_ray(f.cam, jx, jy), ro = eye;
+  V3 P[4], N[4], A[4], D[4];
+  int nv = 0;
+  V3 tail = v3(0.f);
+  for (int bounce = 0; bounce < 6; ++bounce) {
+    const Hit h = trace_closest(s, ro, rd);
+    if (h.inst < 0) {
+      if (nv > 0) tail = sky_radiance(L, rd);
+      break;
+    }
+    const Surf sf = surface(s, ro, rd, h);
+    if (sf.mat == MAT_EMISSIVE) {
+      // with a lamp, an emitter is the lamp, whose light the vertex had as direct light; without one,
+      // emissive surfaces light the scene through the bounces that find them
+      if (nv > 0 && L.lamp_on == 0) tail = sf.emission;
+      break;
+    }
+    V3 ng, n;
+    face_forward(sf, rd, ng, n);
+    if (sf.mat == MAT_LAMBERTIAN) {
+      if (nv == 4) {
+        V3 cached;
+        if (sharc_query(sf.p, n, eye, b, cached)) tail = mul(sf.albedo, cached);
+        break;
+      }
+      const V3 off = sf.p + ng * offset_eps(s, sf.p);
+      P[nv] = sf.p; N[nv] = n; A[nv] = sf.albedo;
+      D[nv] = direct_light(s, L, off, n, rng);
+      ++nv;
+      rd = sample_cosine_hemisphere(rng, n);
+      ro = off;
+      if (dot(rd, ng) <= 0.f) break;
+    } else if (sf.mat == MAT_METAL) {
+      const V3 refl = rd - n * (2.f * dot(rd, n));
+      const V3 od = normalize(refl + random_unit_vec(rng) * sf.param);
+      if (dot(od, ng) <= 0.f) break;
+      ro = sf.p + ng * offset_eps(s, sf.p);
+      rd = od;
+    } else {
+      break;
+    }
+  }
+  V3 incoming = tail;
+  for (int k = nv - 1; k >= 0; --k) {
+    const V3 e = D[k] + incoming;
+    sharc_insert(P[k], N[k], eye, e, b);
+    incoming = mul(A[k], e);
+  }
+}
+
+// blend each cell's samples from this frame in, over up to 20 frames
+extern "C" __global__ void pt_sharc_resolve(PtBuffers b) {
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= SHARC_TABLE_SIZE) return;
+  const int cnt = b.sharc_cnt[idx];
+  if (cnt <= 0) return;
+  const V3 nr = ld4(b.sharc_accum, idx) / (float)cnt;
+  const float h = fminf(b.sharc_hist[idx] + 1.f, 20.f);
+  const float alpha = 1.f / h;
+  st4(b.sharc_rad, idx, ld4(b.sharc_rad, idx) * (1.f - alpha) + nr * alpha);
+  b.sharc_hist[idx] = h;
+  st4(b.sharc_accum, idx, v3(0.f));
+  b.sharc_cnt[idx] = 0;
+}
+
+// 8 lamp candidates by weighted reservoir sampling; the kept one is
+// shadow-tested
+extern "C" __global__ void pt_restir_initial(PtScene s, PtLights L, PtFrame f, PtBuffers b) {
+  int px, py;
+  const int i = pixel_index(f, px, py);
+  if (i < 0) return;
+  PtReservoir r;
+  r.light_u = 0.5f; r.light_v = 0.5f; r.w_sum = 0.f; r.W = 0.f; r.M = 0.f; r.target_pdf = 0.f;
+  if (b.g_mat[i] != MAT_LAMBERTIAN) { b.res_init[i] = r; return; }
+  const V3 pos = ld4(b.g_pos, i), n = ld4(b.g_norm, i);
+  const V3 pos_off = pos + n * offset_eps(s, pos);
+  unsigned rng = rand_init(314159 + f.frame_idx * 10007, py * f.width + px);
+  V3 l_dir;
+  float l_dist;
+  for (int k = 0; k < 8; ++k) {
+    const float lu = randf(rng), lv = randf(rng);
+    const float p_hat = luminance(eval_lamp_unoccluded(L, pos_off, n, lu, lv, l_dir, l_dist));
+    r.w_sum += p_hat;
+    r.M += 1.f;
+    if (r.w_sum > 0.f && randf(rng) * r.w_sum < p_hat) { r.light_u = lu; r.light_v = lv; r.target_pdf = p_hat; }
+  }
+  if (r.target_pdf > 0.f && r.M > 0.f) {
+    r.W = r.w_sum / (r.M * r.target_pdf);
+    eval_lamp_unoccluded(L, pos_off, n, r.light_u, r.light_v, l_dir, l_dist);
+    if (trace_shadow(s, pos_off, l_dir, l_dist)) { r.W = 0.f; r.w_sum = 0.f; }
+  }
+  b.res_init[i] = r;
+}
+
+// merge last frame's reservoir at the reprojected pixel (M capped at 20) and
+// 4 neighbours' (M capped at 8)
+extern "C" __global__ void pt_restir_reuse(PtScene s, PtLights L, PtFrame f, PtBuffers b) {
+  int px, py;
+  const int i = pixel_index(f, px, py);
+  if (i < 0) return;
+  if (b.g_mat[i] != MAT_LAMBERTIAN) { b.res_out[i] = b.res_init[i]; return; }
+  const V3 pos = ld4(b.g_pos, i), n = ld4(b.g_norm, i);
+  const V3 pos_off = pos + n * offset_eps(s, pos);
+  const float depth = b.g_depth[i];
+  const int inst = b.g_inst[i];
+  unsigned rng = rand_init(271828 + f.frame_idx * 7907, py * f.width + px);
+  const PtReservoir c = b.res_init[i];
+  PtReservoir out;
+  out.light_u = c.light_u; out.light_v = c.light_v; out.target_pdf = c.target_pdf;
+  out.w_sum = c.target_pdf * c.W * c.M; out.M = c.M; out.W = 0.f;
+  V3 l_dir;
+  float l_dist;
+  int rx, ry;
+  if (f.frame_idx > 0 && reproject(s, f, b, inst, pos, n, rx, ry)) {
+    const PtReservoir p = b.res_prev[ry * f.width + rx];
+    const float m_prev = fminf(p.M, 20.f);
+    if (m_prev > 0.f) {
+      const float p_hat = luminance(eval_lamp_unoccluded(L, pos_off, n, p.light_u, p.light_v, l_dir, l_dist));
+      const float w = p_hat * p.W * m_prev;
+      out.w_sum += w;
+      out.M += m_prev;
+      if (out.w_sum > 0.f && randf(rng) * out.w_sum < w) {
+        out.light_u = p.light_u; out.light_v = p.light_v; out.target_pdf = p_hat;
+      }
+    }
+  }
+  for (int k = 0; k < 4; ++k) {
+    const float ang = 2.f * PT_PI * randf(rng), rad = 12.f * sqrtf(randf(rng));
+    const int nx = min(max(px + (int)(cosf(ang) * rad), 0), f.width - 1);
+    const int ny = min(max(py + (int)(sinf(ang) * rad), 0), f.height - 1);
+    const int j = ny * f.width + nx;
+    if (b.g_mat[j] != MAT_LAMBERTIAN || b.g_inst[j] != inst) continue;
+    if (dot(n, ld4(b.g_norm, j)) < 0.92f || fabsf(depth - b.g_depth[j]) > 0.05f * depth) continue;
+    const PtReservoir nb = b.res_init[j];
+    const float m_nb = fminf(nb.M, 8.f);
+    if (m_nb <= 0.f) continue;
+    const float p_hat = luminance(eval_lamp_unoccluded(L, pos_off, n, nb.light_u, nb.light_v, l_dir, l_dist));
+    const float w = p_hat * nb.W * m_nb;
+    out.w_sum += w;
+    out.M += m_nb;
+    if (out.w_sum > 0.f && randf(rng) * out.w_sum < w) {
+      out.light_u = nb.light_u; out.light_v = nb.light_v; out.target_pdf = p_hat;
+    }
+  }
+  if (out.target_pdf > 0.f && out.M > 0.f) out.W = out.w_sum / (out.M * out.target_pdf);
+  b.res_out[i] = out;
+}
+)TINYPT",
+
+// ---------------------------------------------------------------------------
+// Passes 4-6: shading, temporal accumulation, a-trous, composite
+// ---------------------------------------------------------------------------
+R"TINYPT(
+// A Lambertian hit seen along a secondary ray: the cache (times its albedo),
+// or direct light where the cache has nothing yet.
+__device__ V3 diffuse_hit(const PtScene& s, const PtLights& L, const PtFrame& f, const PtBuffers& b, const Surf& sf,
+                          V3 ng, V3 n, unsigned& rng) {
+  V3 cached;
+  if (sharc_query_jittered(sf.p, n, ld3(f.cam.eye), rng, b, cached)) return mul(sf.albedo, cached);
+  return mul(sf.albedo, direct_light(s, L, sf.p + ng * offset_eps(s, sf.p), n, rng));
+}
+
+// Lambertian pixels: what a white surface there reflects (direct light, then
+// one diffuse bounce into the cache or the sky), the albedo applied in the
+// composite. Metal, glass and lamps: their radiance, through up to 8 bounces.
+extern "C" __global__ void pt_shade(PtScene s, PtLights L, PtFrame f, PtBuffers b) {
+  int px, py;
+  const int i = pixel_index(f, px, py);
+  if (i < 0) return;
+  const int mtype = b.g_mat[i];
+  if (mtype < 0) { st4(b.curr_diff, i, v3(0.f)); st4(b.curr_spec, i, v3(0.f)); return; }
+  const int inst0 = b.g_inst[i];
+  const PtShape& sh0 = s.shapes[s.inst_shape[inst0]];
+  const V3 pos = ld4(b.g_pos, i), n0 = ld4(b.g_norm, i);
+  unsigned rng = rand_init(555123 + f.frame_idx * 12997, py * f.width + px);
+  if (mtype == MAT_EMISSIVE) { st4(b.curr_diff, i, v3(0.f)); st4(b.curr_spec, i, ld3(sh0.emission)); return; }
+
+  if (mtype == MAT_LAMBERTIAN) {
+    const V3 pos_off = pos + n0 * offset_eps(s, pos);
+    V3 direct = v3(0.f);
+    const PtReservoir r = b.res_final[i];
+    if (L.lamp_on != 0 && r.W > 0.f) {
+      V3 l_dir;
+      float l_dist;
+      const V3 irr = eval_lamp_unoccluded(L, pos_off, n0, r.light_u, r.light_v, l_dir, l_dist);
+      if (luminance(irr) > 0.f && !trace_shadow(s, pos_off, l_dir, l_dist)) direct = irr * r.W;
+    }
+    if (L.sun_on != 0) {
+      const V3 d = sample_cone(rng, ld3(L.sun_dir), L.sun_cos);
+      const float c = dot(n0, d);
+      if (c > 0.f && !trace_shadow(s, pos_off, d, 1e30f)) direct = direct + ld3(L.sun_radiance) * c;
+    }
+    V3 ro = pos_off, rd = sample_cosine_hemisphere(rng, n0);
+    V3 gi = v3(0.f), tp = v3(1.f);
+    for (int bounce = 0; bounce < 5; ++bounce) {
+      const Hit h = trace_closest(s, ro, rd);
+      if (h.inst < 0) { gi = gi + mul(tp, sky_radiance(L, rd)); break; }
+      const Surf sf = surface(s, ro, rd, h);
+      if (sf.mat == MAT_EMISSIVE) {
+        // seen through metal or glass it was no direct light; without a lamp, nothing samples emitters
+        if (bounce > 0 || L.lamp_on == 0) gi = gi + mul(tp, sf.emission);
+        break;
+      }
+      V3 ng, n;
+      face_forward(sf, rd, ng, n);
+      if (sf.mat == MAT_LAMBERTIAN) {
+        gi = gi + mul(tp, diffuse_hit(s, L, f, b, sf, ng, n, rng));
+        break;
+      } else if (sf.mat == MAT_DIELECTRIC) {
+        V3 nudge;
+        rd = refract_or_reflect(rng, rd, sf.ns, sf.param, nudge);
+        ro = sf.p + nudge * offset_eps(s, sf.p);
+      } else {
+        const V3 refl = rd - n * (2.f * dot(rd, n));
+        const V3 od = normalize(refl + random_unit_vec(rng) * sf.param);
+        if (dot(od, ng) <= 0.f) break;
+        tp = mul(tp, sf.albedo);
+        ro = sf.p + ng * offset_eps(s, sf.p);
+        rd = od;
+      }
+    }
+    st4(b.curr_diff, i, direct + gi);
+    st4(b.curr_spec, i, v3(0.f));
+    return;
+  }
+
+  // metal and glass: follow the specular path, up to 8 bounces
+  const V3 eye = ld3(f.cam.eye);
+  V3 rd = normalize(pos - eye), ro = pos;
+  V3 tp = v3(1.f), spec = v3(0.f);
+  if (mtype == MAT_DIELECTRIC) {
+    V3 nudge;
+    rd = refract_or_reflect(rng, rd, n0, sh0.param, nudge);
+    ro = pos + nudge * offset_eps(s, pos);
+  } else {
+    const V3 refl = rd - n0 * (2.f * dot(rd, n0));
+    const V3 od = normalize(refl + random_unit_vec(rng) * sh0.param);
+    if (dot(od, n0) <= 0.f) { st4(b.curr_diff, i, v3(0.f)); st4(b.curr_spec, i, v3(0.f)); return; }
+    tp = ld4(b.g_albedo, i);
+    ro = pos + n0 * offset_eps(s, pos);
+    rd = od;
+  }
+  for (int bounce = 0; bounce < 8; ++bounce) {
+    const Hit h = trace_closest(s, ro, rd);
+    if (h.inst < 0) { spec = spec + mul(tp, sky_with_sun(L, rd)); break; }
+    const Surf sf = surface(s, ro, rd, h);
+    if (sf.mat == MAT_EMISSIVE) { spec = spec + mul(tp, sf.emission); break; }
+    V3 ng, n;
+    face_forward(sf, rd, ng, n);
+    if (sf.mat == MAT_LAMBERTIAN) {
+      spec = spec + mul(tp, diffuse_hit(s, L, f, b, sf, ng, n, rng));
+      break;
+    } else if (sf.mat == MAT_DIELECTRIC) {
+      V3 nudge;
+      rd = refract_or_reflect(rng, rd, sf.ns, sf.param, nudge);
+      ro = sf.p + nudge * offset_eps(s, sf.p);
+    } else {
+      const V3 refl = rd - n * (2.f * dot(rd, n));
+      const V3 od = normalize(refl + random_unit_vec(rng) * sf.param);
+      if (dot(od, ng) <= 0.f) break;
+      tp = mul(tp, sf.albedo);
+      ro = sf.p + ng * offset_eps(s, sf.p);
+      rd = od;
+    }
+  }
+  st4(b.curr_diff, i, v3(0.f));
+  st4(b.curr_spec, i, spec);
+}
+
+extern "C" __global__ void pt_temporal(PtScene s, PtFrame f, PtBuffers b) {
+  int px, py;
+  const int i = pixel_index(f, px, py);
+  if (i < 0) return;
+  const V3 d_in = ld4(b.curr_diff, i), s_in = ld4(b.curr_spec, i);
+  const float l_d = luminance(d_in);
+  int rx = px, ry = py;
+  const bool valid = f.frame_idx > 0 && reproject(s, f, b, b.g_inst[i], ld4(b.g_pos, i), ld4(b.g_norm, i), rx, ry);
+  if (!valid) {
+    st4(b.hist_diff, i, d_in);
+    st4(b.hist_spec, i, s_in);
+    b.hist_mom[2 * i] = l_d;
+    b.hist_mom[2 * i + 1] = l_d * l_d;
+    b.hist_len[i] = 1.f;
+    b.var[i] = 1.f;
+    return;
+  }
+  const int j = ry * f.width + rx;
+  const float n = fminf(b.prev_hist_len[j] + 1.f, 32.f);
+  const float alpha = fmaxf(1.f / n, 0.04f);
+  // reflections stay responsive while the camera moves, and converge when it stops
+  const float max_spec_n = f.cam_moved != 0 ? 6.f : 48.f;
+  const float n_s = fminf(b.prev_hist_len[j] + 1.f, max_spec_n);
+  const float alpha_s = fmaxf(1.f / n_s, 0.025f);
+  st4(b.hist_diff, i, ld4(b.prev_hist_diff, j) * (1.f - alpha) + d_in * alpha);
+  st4(b.hist_spec, i, ld4(b.prev_hist_spec, j) * (1.f - alpha_s) + s_in * alpha_s);
+  const float m1 = b.prev_hist_mom[2 * j] * (1.f - alpha) + l_d * alpha;
+  const float m2 = b.prev_hist_mom[2 * j + 1] * (1.f - alpha) + l_d * l_d * alpha;
+  b.hist_mom[2 * i] = m1;
+  b.hist_mom[2 * i + 1] = m2;
+  b.hist_len[i] = n;
+  b.var[i] = fmaxf(0.f, m2 - m1 * m1);
+}
+
+extern "C" __global__ void pt_atrous(PtFrame f, PtBuffers b, int step, const float* in_diff, const float* in_var,
+                                     float* out_diff, float* out_var) {
+  int px, py;
+  const int i = pixel_index(f, px, py);
+  if (i < 0) return;
+  if (b.g_mat[i] != MAT_LAMBERTIAN) {
+    st4(out_diff, i, ld4(in_diff, i));
+    out_var[i] = in_var[i];
+    return;
+  }
+  const V3 c_p = ld4(in_diff, i), n_p = ld4(b.g_norm, i);
+  const float v_p = in_var[i], l_p = luminance(c_p), d_p = b.g_depth[i];
+  const int s_p = b.g_inst[i];
+  const float sigma_l = 4.f * sqrtf(fmaxf(v_p, 1e-5f)) + 0.05f;
+  const float sigma_z = 0.04f * fmaxf(d_p, 1e-6f);
+  V3 sum_c = v3(0.f);
+  float sum_v = 0.f, sum_w = 0.f;
+  for (int dy = -1; dy <= 1; ++dy) {
+    const float wy = dy == 0 ? 0.5f : 0.25f;
+    const int qy = py + dy * step;
+    if (qy < 0 || qy >= f.height) continue;
+    for (int dx = -1; dx <= 1; ++dx) {
+      const float wx = dx == 0 ? 0.5f : 0.25f;
+      const int qx = px + dx * step;
+      if (qx < 0 || qx >= f.width) continue;
+      const int q = qy * f.width + qx;
+      if (b.g_mat[q] != MAT_LAMBERTIAN || b.g_inst[q] != s_p) continue;
+      const V3 c_q = ld4(in_diff, q);
+      const float w_n = powf(fmaxf(0.f, dot(n_p, ld4(b.g_norm, q))), 64.f);
+      const float w_z = expf(-fabsf(d_p - b.g_depth[q]) / sigma_z);
+      const float w_l = expf(-fabsf(l_p - luminance(c_q)) / sigma_l);
+      const float w = wx * wy * w_n * w_z * w_l;
+      sum_c = sum_c + c_q * w;
+      sum_v += in_var[q] * w * w;
+      sum_w += w;
+    }
+  }
+  if (sum_w > 1e-6f) {
+    st4(out_diff, i, sum_c / sum_w);
+    out_var[i] = sum_v / (sum_w * sum_w);
+  } else {
+    st4(out_diff, i, c_p);
+    out_var[i] = v_p;
+  }
+}
+
+// 8-bit sRGB RGBA and the window-space depth OpenGL's perspective matrix
+// (entries 10 and 14, column-major) gives each pixel's surface, 1 where the
+// ray missed; rows bottom-up, as OpenGL has them
+extern "C" __global__ void pt_composite(PtFrame f, PtBuffers b, const float* final_diff, unsigned* out_rgba,
+                                        float* out_depth) {
+  int px, py;
+  const int i = pixel_index(f, px, py);
+  if (i < 0) return;
+  const int mt = b.g_mat[i];
+  V3 lin = ld4(b.g_albedo, i);
+  if (mt == MAT_LAMBERTIAN) lin = mul(lin, ld4(final_diff, i));
+  else if (mt >= 0) lin = ld4(b.hist_spec, i);
+  lin = lin * f.exposure;
+  if (f.tonemap == TONEMAP_ACES) lin = v3(aces(lin.x), aces(lin.y), aces(lin.z));
+  const int o = (f.height - 1 - py) * f.width + px;
+  out_rgba[o] = linear_to_srgb_byte(lin.x) | (linear_to_srgb_byte(lin.y) << 8) |
+                (linear_to_srgb_byte(lin.z) << 16) | (255u << 24);
+  if (out_depth) {
+    float depth = 1.f;
+    if (f.write_depth != 0 && mt >= 0) {
+      const float z = fmaxf(dot(ld4(b.g_pos, i) - ld3(f.cam.eye), ld3(f.cam.w)), 1e-12f);
+      depth = fminf(fmaxf(0.5f * (f.proj_m14 / z - f.proj_m10) + 0.5f, 0.f), 1.f);
+    }
+    out_depth[o] = depth;
+  }
+}
+)TINYPT",
+
+// ---------------------------------------------------------------------------
+// BVH construction: bounds, Morton codes, a radix sort, Karras' hierarchy,
+// bottom-up boxes. Boxes are 6 floats (min, max); an empty box has min +inf
+// and max -inf.
+// ---------------------------------------------------------------------------
+R"TINYPT(
+__device__ __forceinline__ unsigned float_flip(float f) {
+  const unsigned u = __float_as_uint(f);
+  return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+__device__ __forceinline__ float float_unflip(unsigned u) {
+  return __uint_as_float((u & 0x80000000u) ? (u & 0x7fffffffu) : ~u);
+}
+__device__ __forceinline__ void empty_box(float* o) {
+  o[0] = o[1] = o[2] = PT_INF;
+  o[3] = o[4] = o[5] = -PT_INF;
+}
+
+// a triangle's box in its shape's frame, for triangles first .. first + n - 1
+extern "C" __global__ void pt_triangle_boxes(const float* vertices, const int* tri_vertices, int first, int n,
+                                             float* boxes) {
+  const int k = blockIdx.x * blockDim.x + threadIdx.x;
+  if (k >= n) return;
+  const int* tv = tri_vertices + 3 * (first + k);
+  const V3 a = ld3(vertices + 9 * tv[0]), b = ld3(vertices + 9 * tv[1]), c = ld3(vertices + 9 * tv[2]);
+  float* o = boxes + 6 * k;
+  o[0] = fminf(fminf(a.x, b.x), c.x); o[1] = fminf(fminf(a.y, b.y), c.y); o[2] = fminf(fminf(a.z, b.z), c.z);
+  o[3] = fmaxf(fmaxf(a.x, b.x), c.x); o[4] = fmaxf(fmaxf(a.y, b.y), c.y); o[5] = fmaxf(fmaxf(a.z, b.z), c.z);
+}
+
+// the leaves' boxes of all shapes' BVHs from the vertex buffer as it is now
+extern "C" __global__ void pt_blas_leaf_boxes(const float* vertices, const int* tri_vertices, const int* leaves,
+                                              int count, const int* prim, float* box) {
+  const int k = blockIdx.x * blockDim.x + threadIdx.x;
+  if (k >= count) return;
+  const int node = leaves[k];
+  const int* tv = tri_vertices + 3 * prim[node];
+  const V3 a = ld3(vertices + 9 * tv[0]), b = ld3(vertices + 9 * tv[1]), c = ld3(vertices + 9 * tv[2]);
+  float* o = box + 6 * node;
+  o[0] = fminf(fminf(a.x, b.x), c.x); o[1] = fminf(fminf(a.y, b.y), c.y); o[2] = fminf(fminf(a.z, b.z), c.z);
+  o[3] = fmaxf(fmaxf(a.x, b.x), c.x); o[4] = fmaxf(fmaxf(a.y, b.y), c.y); o[5] = fmaxf(fmaxf(a.z, b.z), c.z);
+}
+
+// each instance's world box: its shape's box (its BVH's root, or the unit
+// sphere's) under the instance's transform; empty for an instance that is not
+// traced or that is invisible (alpha 0)
+extern "C" __global__ void pt_instance_boxes(PtScene s, float* boxes) {
+  const int slot = blockIdx.x * blockDim.x + threadIdx.x;
+  if (slot >= s.num_instances) return;
+  float* o = boxes + 6 * slot;
+  const int shape = s.inst_shape[slot];
+  const float4 col = reinterpret_cast<const float4*>(s.inst_color)[slot];
+  if (shape < 0 || !(col.w > 0.f)) { empty_box(o); return; }
+  const PtShape& sh = s.shapes[shape];
+  V3 lo, hi;
+  if (sh.kind == KIND_SPHERE) {
+    lo = v3(-0.5f); hi = v3(0.5f);
+  } else {
+    if (sh.num_tris <= 0) { empty_box(o); return; }
+    const float* rb = s.blas_box + 6 * sh.node_offset;
+    lo = ld3(rb); hi = ld3(rb + 3);
+    if (!(lo.x <= hi.x)) { empty_box(o); return; }
+  }
+  const Xf x = load_xf(s.inst_pos, s.inst_orn, s.inst_scale, slot);
+  const V3 c = mul((lo + hi) * 0.5f, x.s), e = vabs(mul((hi - lo) * 0.5f, x.s));
+  const V3 r0 = qrot(x.q, v3(1.f, 0.f, 0.f)), r1 = qrot(x.q, v3(0.f, 1.f, 0.f)), r2 = qrot(x.q, v3(0.f, 0.f, 1.f));
+  const V3 we = vabs(r0) * e.x + vabs(r1) * e.y + vabs(r2) * e.z;
+  const V3 wc = qrot(x.q, c) + x.p;
+  o[0] = wc.x - we.x; o[1] = wc.y - we.y; o[2] = wc.z - we.z;
+  o[3] = wc.x + we.x; o[4] = wc.y + we.y; o[5] = wc.z + we.z;
+}
+
+extern "C" __global__ void pt_bounds_init(unsigned* bounds) {
+  if (threadIdx.x < 3) { bounds[threadIdx.x] = 0xffffffffu; bounds[3 + threadIdx.x] = 0u; }
+}
+
+// the box of the boxes' centres, as order-preserving unsigned ints
+extern "C" __global__ void pt_centroid_bounds(const float* boxes, int n, unsigned* bounds) {
+  const int k = blockIdx.x * blockDim.x + threadIdx.x;
+  unsigned lo[3] = {0xffffffffu, 0xffffffffu, 0xffffffffu}, hi[3] = {0u, 0u, 0u};
+  if (k < n) {
+    const float* b = boxes + 6 * k;
+    if (b[0] <= b[3]) {
+      for (int a = 0; a < 3; ++a) {
+        const unsigned c = float_flip(0.5f * (b[a] + b[3 + a]));
+        lo[a] = c; hi[a] = c;
+      }
+    }
+  }
+  for (int off = 16; off > 0; off >>= 1) {
+    for (int a = 0; a < 3; ++a) {
+      lo[a] = min(lo[a], __shfl_xor_sync(0xffffffffu, lo[a], off));
+      hi[a] = max(hi[a], __shfl_xor_sync(0xffffffffu, hi[a], off));
+    }
+  }
+  if ((threadIdx.x & 31) == 0) {
+    for (int a = 0; a < 3; ++a) {
+      if (lo[a] != 0xffffffffu) atomicMin(bounds + a, lo[a]);
+      if (hi[a] != 0u) atomicMax(bounds + 3 + a, hi[a]);
+    }
+  }
+}
+
+__device__ __forceinline__ unsigned expand_bits(unsigned v) {
+  v = (v * 0x00010001u) & 0xFF0000FFu;
+  v = (v * 0x00000101u) & 0x0F00F00Fu;
+  v = (v * 0x00000011u) & 0xC30C30C3u;
+  v = (v * 0x00000005u) & 0x49249249u;
+  return v;
+}
+
+// 30-bit Morton codes of the boxes' centres; empty boxes sort last
+extern "C" __global__ void pt_morton(const float* boxes, int n, const unsigned* bounds, unsigned* keys,
+                                     unsigned* vals) {
+  const int k = blockIdx.x * blockDim.x + threadIdx.x;
+  if (k >= n) return;
+  vals[k] = (unsigned)k;
+  const float* b = boxes + 6 * k;
+  if (!(b[0] <= b[3])) { keys[k] = 0xffffffffu; return; }
+  unsigned code = 0;
+  for (int a = 0; a < 3; ++a) {
+    const float lo = float_unflip(bounds[a]), hi = float_unflip(bounds[3 + a]);
+    const float c = 0.5f * (b[a] + b[3 + a]);
+    const float t = hi > lo ? (c - lo) / (hi - lo) : 0.5f;
+    const unsigned q = (unsigned)fminf(fmaxf(t * 1024.f, 0.f), 1023.f);
+    code |= expand_bits(q) << (2 - a);
+  }
+  keys[k] = code;
+}
+
+// LSD radix sort of (key, value) pairs, 8 bits a pass: per-tile digit
+// histograms, one scan over them, a stable scatter.
+#define RS_THREADS 256
+#define RS_ITEMS 16
+#define RS_TILE (RS_THREADS * RS_ITEMS)
+
+extern "C" __global__ void pt_rs_histogram(const unsigned* keys, int n, int shift, unsigned* hist) {
+  __shared__ unsigned h[256];
+  h[threadIdx.x] = 0u;
+  __syncthreads();
+  const int base = blockIdx.x * RS_TILE;
+  for (int k = 0; k < RS_ITEMS; ++k) {
+    const int i = base + k * RS_THREADS + threadIdx.x;
+    if (i < n) atomicAdd(h + ((keys[i] >> shift) & 255u), 1u);
+  }
+  __syncthreads();
+  hist[threadIdx.x * gridDim.x + blockIdx.x] = h[threadIdx.x];
+}
+
+// exclusive scan in place, one block of 1024 threads
+extern "C" __global__ void pt_rs_scan(unsigned* data, int count) {
+  __shared__ unsigned sums[1024];
+  const int t = threadIdx.x;
+  const int per = (count + 1023) / 1024;
+  const int begin = min(t * per, count), end = min(begin + per, count);
+  unsigned sum = 0u;
+  for (int k = begin; k < end; ++k) sum += data[k];
+  sums[t] = sum;
+  __syncthreads();
+  for (int off = 1; off < 1024; off <<= 1) {
+    const unsigned v = t >= off ? sums[t - off] : 0u;
+    __syncthreads();
+    sums[t] += v;
+    __syncthreads();
+  }
+  unsigned run = t > 0 ? sums[t - 1] : 0u;
+  for (int k = begin; k < end; ++k) {
+    const unsigned x = data[k];
+    data[k] = run;
+    run += x;
+  }
+}
+
+extern "C" __global__ void pt_rs_scatter(const unsigned* keys_in, const unsigned* vals_in, unsigned* keys_out,
+                                         unsigned* vals_out, int n, int shift, const unsigned* hist) {
+  __shared__ unsigned digit_base[256];
+  __shared__ unsigned warp_count[8][256];
+  const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+  digit_base[t] = hist[t * gridDim.x + blockIdx.x];
+  const int base = blockIdx.x * RS_TILE;
+  for (int k = 0; k < RS_ITEMS; ++k) {
+    for (int w = 0; w < 8; ++w) warp_count[w][t] = 0u;
+    __syncthreads();
+    const int i = base + k * RS_THREADS + t;
+    const bool valid = i < n;
+    const unsigned key = valid ? keys_in[i] : 0u;
+    const unsigned digit = (key >> shift) & 255u;
+    const unsigned valid_mask = __ballot_sync(0xffffffffu, valid);
+    const unsigned peers = __match_any_sync(0xffffffffu, valid ? digit : 256u + (unsigned)lane) & valid_mask;
+    const unsigned rank = __popc(peers & ((1u << lane) - 1u));
+    if (valid && rank == 0u) warp_count[warp][digit] = __popc(peers);
+    __syncthreads();
+    unsigned run = 0u;
+    for (int w = 0; w < 8; ++w) {
+      const unsigned c = warp_count[w][t];
+      warp_count[w][t] = run;
+      run += c;
+    }
+    __syncthreads();
+    if (valid) {
+      const unsigned dst = digit_base[digit] + warp_count[warp][digit] + rank;
+      keys_out[dst] = key;
+      vals_out[dst] = vals_in[i];
+    }
+    __syncthreads();
+    digit_base[t] += run;
+    __syncthreads();
+  }
+}
+
+// Karras (2012): internal node i of n - 1, from the sorted keys; ties broken by
+// index. Internal nodes base .. base + n - 2, leaves base + n - 1 .. .
+__device__ __forceinline__ int pt_delta(const unsigned* keys, int n, int i, int j) {
+  if (j < 0 || j >= n) return -1;
+  const unsigned a = keys[i], b = keys[j];
+  if (a == b) return 32 + __clz((unsigned)(i ^ j));
+  return __clz(a ^ b);
+}
+
+extern "C" __global__ void pt_karras(const unsigned* keys, int n, int base, int* child, int* parent) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n - 1) return;
+  const int d = (pt_delta(keys, n, i, i + 1) - pt_delta(keys, n, i, i - 1)) >= 0 ? 1 : -1;
+  const int dmin = pt_delta(keys, n, i, i - d);
+  int lmax = 2;
+  while (pt_delta(keys, n, i, i + lmax * d) > dmin) lmax <<= 1;
+  int l = 0;
+  for (int t = lmax >> 1; t >= 1; t >>= 1) {
+    if (pt_delta(keys, n, i, i + (l + t) * d) > dmin) l += t;
+  }
+  const int j = i + l * d;
+  const int dnode = pt_delta(keys, n, i, j);
+  int s = 0, t = l;
+  do {
+    t = (t + 1) >> 1;
+    if (pt_delta(keys, n, i, i + (s + t) * d) > dnode) s += t;
+  } while (t > 1);
+  const int gamma = i + s * d + min(d, 0);
+  const int first_leaf = base + n - 1;
+  const int left = min(i, j) == gamma ? first_leaf + gamma : base + gamma;
+  const int right = max(i, j) == gamma + 1 ? first_leaf + gamma + 1 : base + gamma + 1;
+  child[2 * (base + i)] = left;
+  child[2 * (base + i) + 1] = right;
+  parent[left] = base + i;
+  parent[right] = base + i;
+}
+
+// leaf j: primitive prim_offset + vals[j], with its box
+extern "C" __global__ void pt_leaves(const unsigned* vals, const float* prim_boxes, int n, int base,
+                                     int prim_offset, int* prim, float* box) {
+  const int j = blockIdx.x * blockDim.x + threadIdx.x;
+  if (j >= n) return;
+  const int node = base + n - 1 + j;
+  const int p = (int)vals[j];
+  prim[node] = prim_offset + p;
+  for (int a = 0; a < 6; ++a) box[6 * node + a] = prim_boxes[6 * p + a];
+}
+
+// Internal nodes' boxes from their children's, bottom up: a thread climbs
+// from each leaf, the second to reach a node goes on. flags start at 0.
+extern "C" __global__ void pt_refit(const int* leaves, int first_leaf, int count, const int* parent,
+                                    const int* child, float* box, int* flags) {
+  const int k = blockIdx.x * blockDim.x + threadIdx.x;
+  if (k >= count) return;
+  int node = leaves ? leaves[k] : first_leaf + k;
+  int p = parent[node];
+  while (p >= 0) {
+    __threadfence();
+    if (atomicAdd(flags + p, 1) == 0) return;
+    const volatile float* a = box + 6 * child[2 * p];
+    const volatile float* b = box + 6 * child[2 * p + 1];
+    float* o = box + 6 * p;
+    for (int c = 0; c < 3; ++c) {
+      o[c] = fminf(a[c], b[c]);
+      o[3 + c] = fmaxf(a[3 + c], b[3 + c]);
+    }
+    p = parent[p];
+  }
+}
+)TINYPT",
+};
+
+#endif  // TINY_PATH_TRACER_CUDA_H

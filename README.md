@@ -110,6 +110,28 @@ Disabling it permits unpaced application rendering where supported, but cannot
 force the compositor to present asynchronously or enable visible tearing.
 Explicit frame limits in an example are independent of VSYNC.
 
+#### Path tracing
+
+`renderer.enable_path_tracer(True)` makes `render_scene()` path-trace the
+renderer's own scene with CUDA instead of rasterizing it: the same shapes,
+instances, textures and camera, in the same window
+(`src/visualizer/opengl/tiny_path_tracer.h`). The kernels (two-level BVH,
+radiance cache, ReSTIR for a quad lamp, SVGF denoising) are compiled at run
+time with NVRTC and launched through the CUDA driver, so building needs no
+CUDA toolkit; running needs an NVIDIA driver and NVRTC (the CUDA toolkit or
+`pip install nvidia-cuda-nvrtc-cu12`). The CUDA device must be the window's GPU.
+
+```python
+app = p.TinyOpenGL3App("Path traced", 1024, 768)
+shapes = p.load_obj(app, "data/cornell/cornell_box.obj")  # OBJ + MTL + PNG, materials from the .mtl
+...
+app.renderer.enable_path_tracer(True)
+app.renderer.set_shape_material(sphere, p.MATERIAL_GLASS, 1.5)
+app.renderer.path_tracer.set_lamp(corner, edge_u, edge_v, radiance)
+```
+
+`examples/opengl_pathtracer_cornell.cpp` is a C++ example, without Python.
+
 ### MeshCat Visualization
 
 * [MeshCat](https://github.com/rdeits/meshcat), a web-based visualizer that uses WebGL

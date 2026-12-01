@@ -936,6 +936,8 @@ int TinyOpenGL3App::register_graphics_unit_sphere_shape(
       break;
     }
   };
+  // the path tracer traces it as a sphere, not as its triangles
+  if (graphicsShapeIndex >= 0) m_instancingRenderer->set_shape_sphere(graphicsShapeIndex, true);
   return graphicsShapeIndex;
 }
 

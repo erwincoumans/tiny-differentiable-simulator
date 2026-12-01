@@ -1,0 +1,6 @@
+# For TinyPathTracer (tiny_obj_shapes.h): Pm 1 makes a metal, Pr its fuzz; Kd is linear.
+
+newmtl ColourPalette
+Kd 0.4500 0.4700 0.5200
+Pm 1
+Pr 0.2

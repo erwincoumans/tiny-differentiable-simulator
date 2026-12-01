@@ -53,8 +53,15 @@ struct TinyViewportTile
   std::array<float, 16> projection_matrix;
 };
 
+class TinyPathTracer;
+struct TinyPathTracerScene;
+
 class TinyGLInstancingRenderer {
   std::vector<struct b3GraphicsInstance*> m_graphicsInstances;
+
+  TinyPathTracer* m_pathTracer{nullptr};
+  bool m_pathTracing{false};
+  int m_pathTracerDevice{0};
 
   struct InternalDataRenderer* m_data;
 
@@ -259,6 +266,23 @@ class TinyGLInstancingRenderer {
   virtual void clear_z_buffer();
 
   virtual void set_render_frame_buffer(unsigned int renderFrameBuffer);
+
+  // Path tracing (tiny_path_tracer.h): when enabled, render_scene() traces
+  // the scene with CUDA (on cuda_device, the OpenGL context's GPU) instead of
+  // rasterizing it.
+  void enable_path_tracer(bool enable, int cuda_device = 0);
+  bool path_tracer_enabled() const;
+  // the path tracer's settings and lights (created on first use)
+  TinyPathTracer& get_path_tracer();
+  // a shape's material for the path tracer: TinyPathTracerMaterial, its
+  // parameter (metal: fuzz, glass: index of refraction) and, for emissive, its
+  // radiance
+  void set_shape_material(int shapeIndex, int material, float param,
+                          const ::TINY::TinyVector3f& emission);
+  // traces the shape as pytinyopengl3's unit sphere (radius 0.5) instead of
+  // its triangles; register_graphics_unit_sphere_shape() sets it
+  void set_shape_sphere(int shapeIndex, bool sphere);
+  void get_path_tracer_scene(TinyPathTracerScene& scene) const;
 
 private:
   ::TINY::TinyVector3f get_camera_position() const;

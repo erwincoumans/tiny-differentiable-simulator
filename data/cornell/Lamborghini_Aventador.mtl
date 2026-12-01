@@ -1,0 +1,11 @@
+# For TinyPathTracer (tiny_obj_shapes.h): Pm 1 makes a metal, Pr its fuzz; Kd is linear.
+
+newmtl _Lamborghini_AventadorLamborghini_Aventador_BodySG
+Kd 0.7200 0.1200 0.1000
+Pm 1
+Pr 0.08
+
+newmtl _Lamborghini_AventadorLamborghini_Aventador_GlassSG
+Kd 0.0400 0.0400 0.0500
+Pm 1
+Pr 0.02

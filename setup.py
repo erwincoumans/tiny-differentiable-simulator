@@ -127,6 +127,8 @@ pytinyopengl3_sources = ["python/pytinyopengl3.cc",\
 "src/visualizer/opengl/tiny_open_sans.cpp",\
 "src/visualizer/opengl/tiny_opengl_fontstashcallbacks.cpp",\
 "src/visualizer/opengl/tiny_opengl3_app.cpp",\
+"src/visualizer/opengl/tiny_path_tracer.cpp",\
+"src/visualizer/opengl/tiny_obj_shapes.cpp",\
 "src/visualizer/opengl/utils/tiny_logging.cpp",\
 "third_party/stb_image/stb_image_write.cpp",\
 "third_party/glad/gl.c",\

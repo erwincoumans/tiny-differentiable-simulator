@@ -1,0 +1,144 @@
+#ifndef TINY_PATH_TRACER_H
+#define TINY_PATH_TRACER_H
+
+// A real-time path tracer for TinyGLInstancingRenderer, in CUDA.
+//
+// renderer.enable_path_tracer(true) makes render_scene() trace the scene
+// instead of rasterizing it: the window, the camera, picking, lines drawn
+// before or after render_scene(), ImGui panels and frame capture stay as they
+// are. Everything it traces it reads from the renderer itself:
+//
+// - the shapes' triangles, normals and UVs from the renderer's vertex buffer
+//   (through CUDA-OpenGL interop, every frame, so meshes a program deforms in
+//   that buffer are traced deformed) and their index buffers; shapes
+//   registered with register_graphics_unit_sphere_shape() are traced as
+//   spheres;
+// - the instances' positions, orientations, scalings and colors from the
+//   instance buffer, every frame; an instance of alpha 0 is not traced;
+// - the shapes' textures (read back from OpenGL when the scene changes),
+//   sampled as the rasterizer does: instance color times texel, repeating,
+//   bilinear;
+// - each shape's material, set_shape_material(): Lambertian (default), metal
+//   (param: fuzz), glass (param: index of refraction) or emissive (radiance).
+//   tiny_load_obj_shapes() (tiny_obj_shapes.h) sets them from .mtl files.
+//   Emissive surfaces are seen, and light the scene through the paths that
+//   hit them; for a quad light, set_lamp() over it samples it directly (much
+//   less noise), and then emissive surfaces are taken to be that lamp.
+//
+// Lights: a sky (a gradient about the up axis), a sun (a cone, for soft
+// shadows) and a quad lamp. By default, a sun and a sky about the camera's up
+// axis.
+//
+// The kernels are compiled at run time with NVRTC (from the CUDA toolkit or
+// the nvidia-cuda-nvrtc package) and launched through the CUDA driver, both
+// loaded when first used; neither is needed to build. The compiled kernels
+// are cached in $TINY_PATH_TRACER_CACHE, or $XDG_CACHE_HOME/tinyopengl3, or
+// ~/.cache/tinyopengl3. The CUDA device must be the one the OpenGL context
+// renders on (with CUDA_VISIBLE_DEVICES, its index among the visible ones).
+
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "math/tiny/tiny_float_utils.h"
+
+class TinyGLInstancingRenderer;
+
+enum TinyPathTracerMaterial {
+  TINY_MATERIAL_LAMBERTIAN = 0,
+  TINY_MATERIAL_METAL = 1,
+  TINY_MATERIAL_GLASS = 2,
+  TINY_MATERIAL_EMISSIVE = 3,
+};
+
+enum TinyPathTracerTonemap {
+  TINY_TONEMAP_CLAMP = 0,
+  TINY_TONEMAP_ACES = 1,
+};
+
+// What TinyGLInstancingRenderer::get_path_tracer_scene() reports.
+struct TinyPathTracerShapeDesc {
+  int vertex_offset{0};
+  int num_vertices{0};
+  unsigned int index_buffer{0};
+  int num_indices{0};
+  int primitive_type{0};
+  int texture{-1};
+  int instance_offset{0};
+  int num_instances{0};
+  bool sphere{false};
+  int material{TINY_MATERIAL_LAMBERTIAN};
+  float param{0.f};
+  float emission[3]{0.f, 0.f, 0.f};
+};
+
+struct TinyPathTracerTextureDesc {
+  unsigned int gl_texture{0};
+  int width{0};
+  int height{0};
+  bool filtering{true};
+  int version{0};
+};
+
+struct TinyPathTracerScene {
+  unsigned int vbo{0};
+  long long vertex_bytes{0};  // the vertex part of the vbo, the instances after it
+  int total_instances{0};
+  int up_axis{1};
+  float view[16];
+  float projection[16];
+  std::vector<TinyPathTracerShapeDesc> shapes;
+  std::vector<TinyPathTracerTextureDesc> textures;
+};
+
+class TinyPathTracer {
+ public:
+  // cuda_device: the CUDA device of the OpenGL context
+  explicit TinyPathTracer(int cuda_device = 0);
+  ~TinyPathTracer();
+  TinyPathTracer(const TinyPathTracer&) = delete;
+  TinyPathTracer& operator=(const TinyPathTracer&) = delete;
+
+  // Traces the renderer's scene for its camera over the current OpenGL
+  // viewport and draws it there, with depth. False (with the reason in
+  // last_error()) if CUDA, NVRTC or the interop are not available.
+  bool render(TinyGLInstancingRenderer& renderer);
+
+  // the fraction of the viewport's resolution traced (0.5: half)
+  float scale{1.f};
+  int tonemap{TINY_TONEMAP_ACES};
+  float exposure{1.f};
+  bool denoise{true};
+
+  // Lights. Setting any of them stops the default sun and sky; lights are in
+  // linear RGB, a sun's radiance is what a white surface facing it reflects.
+  void set_sky(const ::TINY::TinyVector3f& zenith, const ::TINY::TinyVector3f& horizon,
+               const ::TINY::TinyVector3f& ground);
+  void set_sun(const ::TINY::TinyVector3f& direction, const ::TINY::TinyVector3f& radiance,
+               float angle_degrees = 1.5f);
+  void disable_sun();
+  // the parallelogram corner + s edge_u + t edge_v (s, t in 0..1), emitting
+  // toward cross(edge_u, edge_v)
+  void set_lamp(const ::TINY::TinyVector3f& corner, const ::TINY::TinyVector3f& edge_u,
+                const ::TINY::TinyVector3f& edge_v, const ::TINY::TinyVector3f& radiance);
+  void disable_lamp();
+  // back to the default: a sun 50 degrees up and a sky, about the camera's up
+  // axis, scaled by sun and sky
+  void set_default_lights(float sun = 1.f, float sky = 1.f);
+
+  // drops the accumulated history (temporal accumulation, the radiance cache)
+  void reset();
+
+  int frame_index() const;
+  int width() const;
+  int height() const;
+  const std::string& last_error() const;
+  // the traced frame (after render()) as RGBA8, top row first
+  std::vector<unsigned char> read_pixels();
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+#endif  // TINY_PATH_TRACER_H

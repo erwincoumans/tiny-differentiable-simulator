@@ -70,6 +70,7 @@ struct caster2 {
 #endif  //__APPLE__
 #endif  // B3_USE_GLFW
 #include "tiny_gl_instancing_renderer.h"
+#include "tiny_path_tracer.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -173,6 +174,12 @@ struct b3GraphicsInstance {
   TinyVector3f m_materialSpecularColor;
   int m_flags;  // transparency etc
 
+  // for TinyPathTracer: the material, and whether the shape is the unit sphere
+  int m_ptMaterial;
+  float m_ptParam;
+  float m_ptEmission[3];
+  bool m_ptSphere;
+
   b3GraphicsInstance()
       : m_cube_vao(-1),
         m_index_vbo(-1),
@@ -185,7 +192,12 @@ struct b3GraphicsInstance {
         m_primitiveType(B3_GL_TRIANGLES),
         m_materialShinyNess(41),
         m_materialSpecularColor(TinyVector3f(.5, .5, .5)),
-        m_flags(0) {}
+        m_flags(0),
+        m_ptMaterial(0),
+        m_ptParam(0.f),
+        m_ptSphere(false) {
+    m_ptEmission[0] = m_ptEmission[1] = m_ptEmission[2] = 0.f;
+  }
 };
 
 bool m_ortho = false;
@@ -206,6 +218,7 @@ struct InternalTextureHandle {
   int m_width;
   int m_height;
   int m_enableFiltering;
+  int m_version;  // counts update_texture() calls, for TinyPathTracer
 };
 
 struct TinyPublicGraphicsInstanceData {
@@ -417,6 +430,8 @@ void TinyGLInstancingRenderer::remove_all_instances() {
 }
 
 TinyGLInstancingRenderer::~TinyGLInstancingRenderer() {
+  delete m_pathTracer;
+  m_pathTracer = nullptr;
   delete m_data->m_shadowMap;
   glDeleteTextures(1, &m_data->m_shadowTexture);
   glDeleteTextures(1, &m_data->m_defaultTexturehandle);
@@ -1058,6 +1073,7 @@ int TinyGLInstancingRenderer::register_texture(const unsigned char* texels,
   h.m_width = width;
   h.m_height = height;
   h.m_enableFiltering = true;
+  h.m_version = 0;
   m_data->m_textureHandles.push_back(h);
   if (texels) {
     update_texture(textureIndex, texels, flipPixelsY);
@@ -1111,6 +1127,7 @@ void TinyGLInstancingRenderer::update_texture(int textureIndex,
                    GL_UNSIGNED_BYTE, &texels[0]);
     }
     assert(glGetError() == GL_NO_ERROR);
+    h.m_version++;
     if (h.m_enableFiltering) {
       glGenerateMipmap(GL_TEXTURE_2D);
     }
@@ -1721,6 +1738,11 @@ void TinyGLInstancingRenderer::render_scene() {
   // todo: figure out what is going on on that machine
 
   // glFlush();
+
+  if (m_pathTracing) {
+    if (get_path_tracer().render(*this)) return;
+    m_pathTracing = false;  // it failed and said why: rasterize from now on
+  }
 
   std::vector<TinyViewportTile> tiles;
   
@@ -3280,3 +3302,77 @@ int TinyGLInstancingRenderer::get_total_num_instances() const {
 }
 
 #endif  // NO_OPENGL3
+
+// -- TinyPathTracer --------------------------------------------------------
+
+TinyPathTracer& TinyGLInstancingRenderer::get_path_tracer() {
+  if (!m_pathTracer) m_pathTracer = new TinyPathTracer(m_pathTracerDevice);
+  return *m_pathTracer;
+}
+
+void TinyGLInstancingRenderer::enable_path_tracer(bool enable, int cuda_device) {
+  if (m_pathTracer && cuda_device != m_pathTracerDevice) {
+    delete m_pathTracer;
+    m_pathTracer = nullptr;
+  }
+  m_pathTracerDevice = cuda_device;
+  m_pathTracing = enable;
+  if (enable) get_path_tracer();
+}
+
+bool TinyGLInstancingRenderer::path_tracer_enabled() const { return m_pathTracing; }
+
+void TinyGLInstancingRenderer::set_shape_material(int shapeIndex, int material, float param,
+                                                  const ::TINY::TinyVector3f& emission) {
+  if (shapeIndex < 0 || shapeIndex >= int(m_graphicsInstances.size())) return;
+  b3GraphicsInstance* gfxObj = m_graphicsInstances[shapeIndex];
+  gfxObj->m_ptMaterial = material;
+  gfxObj->m_ptParam = param;
+  gfxObj->m_ptEmission[0] = float(emission[0]);
+  gfxObj->m_ptEmission[1] = float(emission[1]);
+  gfxObj->m_ptEmission[2] = float(emission[2]);
+}
+
+void TinyGLInstancingRenderer::set_shape_sphere(int shapeIndex, bool sphere) {
+  if (shapeIndex < 0 || shapeIndex >= int(m_graphicsInstances.size())) return;
+  m_graphicsInstances[shapeIndex]->m_ptSphere = sphere;
+}
+
+void TinyGLInstancingRenderer::get_path_tracer_scene(TinyPathTracerScene& scene) const {
+  scene.vbo = m_data->m_vbo;
+  scene.vertex_bytes = m_data->m_maxShapeCapacityInBytes;
+  scene.total_instances = m_data->m_totalNumInstances;
+  const TinyCamera* cam = get_active_camera();
+  scene.up_axis = cam ? cam->get_camera_up_axis() : m_upAxis;
+  for (int i = 0; i < 16; ++i) {
+    scene.view[i] = m_data->m_viewMatrix[i];
+    scene.projection[i] = m_data->m_projectionMatrix[i];
+  }
+  scene.shapes.resize(m_graphicsInstances.size());
+  for (size_t i = 0; i < m_graphicsInstances.size(); ++i) {
+    const b3GraphicsInstance* g = m_graphicsInstances[i];
+    TinyPathTracerShapeDesc& d = scene.shapes[i];
+    d.vertex_offset = g->m_vertexArrayOffset;
+    d.num_vertices = g->m_numVertices;
+    d.index_buffer = g->m_index_vbo;
+    d.num_indices = g->m_numIndices;
+    d.primitive_type = g->m_primitiveType;
+    d.texture = (g->m_flags & B3_INSTANCE_TEXTURE) ? int(g->m_textureIndex) : -1;
+    d.instance_offset = g->m_instanceOffset;
+    d.num_instances = g->m_numGraphicsInstances;
+    d.sphere = g->m_ptSphere;
+    d.material = g->m_ptMaterial;
+    d.param = g->m_ptParam;
+    for (int a = 0; a < 3; ++a) d.emission[a] = g->m_ptEmission[a];
+  }
+  scene.textures.resize(m_data->m_textureHandles.size());
+  for (size_t i = 0; i < m_data->m_textureHandles.size(); ++i) {
+    const InternalTextureHandle& h = m_data->m_textureHandles[i];
+    TinyPathTracerTextureDesc& d = scene.textures[i];
+    d.gl_texture = h.m_glTexture;
+    d.width = h.m_width;
+    d.height = h.m_height;
+    d.filtering = h.m_enableFiltering != 0;
+    d.version = h.m_version;
+  }
+}

@@ -168,6 +168,11 @@ class CudaDriver {
                                        CUstream) = nullptr;
   CUresult (*cuGraphicsResourceGetMappedPointer)(CUdeviceptr*, size_t*,
                                                  CUgraphicsResource) = nullptr;
+  // memset, nullptr if the driver does not have them
+  CUresult (*cuMemsetD8Async)(CUdeviceptr, unsigned char, size_t,
+                              CUstream) = nullptr;
+  CUresult (*cuMemsetD32Async)(CUdeviceptr, unsigned, size_t,
+                               CUstream) = nullptr;
 
  private:
   DynamicLibrary library_;
@@ -222,6 +227,8 @@ class CudaDriver {
     library_.load(cuGraphicsUnmapResources, "cuGraphicsUnmapResources");
     library_.load(cuGraphicsResourceGetMappedPointer,
                   "cuGraphicsResourceGetMappedPointer_v2");
+    library_.load(cuMemsetD8Async, "cuMemsetD8Async");
+    library_.load(cuMemsetD32Async, "cuMemsetD32Async");
     check(cuInit(0), "cuInit");
     cuDriverGetVersion(&driver_version_);
     int count = 0;

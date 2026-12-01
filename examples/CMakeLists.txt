@@ -123,6 +123,12 @@ IF(APPLE)
   target_link_libraries(laikago_footstep_ik ${COCOA} ${OPENGL_gl_LIBRARY} ${OPENGL_glu_LIBRARY})
 ENDIF()
 
+# the Cornell box, path traced with CUDA (TinyPathTracer); run it from the
+# repository's root, or pass --data <root>/data/cornell
+add_executable(opengl_pathtracer_cornell opengl_pathtracer_cornell.cpp ${TDS_HDRS})
+target_include_directories(opengl_pathtracer_cornell PRIVATE ../third_party ../src)
+target_link_libraries(opengl_pathtracer_cornell opengl_window ${CMAKE_DL_LIBS})
+
 add_executable(opengl_test opengl_test.cpp  ../third_party/stb_image/stb_image.cpp ../third_party/tinyobjloader/tiny_obj_loader.cc  ${TDS_HDRS})
 target_include_directories(opengl_test PRIVATE ../third_party/tinyobjloader)
 target_include_directories(opengl_test PRIVATE ../third_party ../src)
