@@ -119,6 +119,8 @@ struct PtFrame {
   int shade_y1;
   int tile_y0;
   int tile_y1;
+  // the SHARC tiles' size: one cache path a tile, about kSharcPaths a frame
+  int sharc_tile;
 };
 
 struct PtReservoir {

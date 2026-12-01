@@ -38,7 +38,6 @@ R"TINYPT(
 #define KIND_SPHERE 1
 #define SHARC_TABLE_SIZE (1 << 20)
 #define SHARC_MASK (SHARC_TABLE_SIZE - 1)
-#define SHARC_TILE 4
 #define SHARC_CELL_PER_DISTANCE 0.02f
 #define SHARC_STALE_FRAMES 128.f
 #define TONEMAP_ACES 1
@@ -823,7 +822,7 @@ extern "C" __global__ void pt_gbuffer(PtScene s, PtLights L, PtFrame f, PtBuffer
 }
 
 // A path of up to 4 diffuse vertices (metal and glass redirect it without
-// making one) from one pixel of each SHARC_TILE x SHARC_TILE tile (of the tile
+// making one) from one pixel of each f.sharc_tile x f.sharc_tile tile (of the tile
 // rows f.tile_y0 .. f.tile_y1). Its tail is the cache at the 5th vertex, or
 // the sky; every vertex's white-surface radiance is a sample of its cell,
 // written to b.sharc_samples for pt_sharc_insert: the first vertex's at the
@@ -832,13 +831,14 @@ extern "C" __global__ void pt_gbuffer(PtScene s, PtLights L, PtFrame f, PtBuffer
 // them up. A sample over 4 times the firefly clamp is scaled down to that,
 // since a cell that caught one would show as a bright square for frames.
 extern "C" __global__ void pt_sharc_update(PtScene s, PtLights L, PtFrame f, PtBuffers b) {
-  const int tw = (f.width + SHARC_TILE - 1) / SHARC_TILE, th = (f.height + SHARC_TILE - 1) / SHARC_TILE;
+  const int tile = f.sharc_tile;
+  const int tw = (f.width + tile - 1) / tile, th = (f.height + tile - 1) / tile;
   const int i = f.tile_y0 * tw + blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= min(f.tile_y1, th) * tw) return;
   float4* rec = reinterpret_cast<float4*>(b.sharc_samples) + 12 * i;
   for (int k = 0; k < 4; ++k) rec[3 * k + 1] = make_float4(0.f, 0.f, 0.f, 0.f);
-  const int px = (i % tw) * SHARC_TILE + f.frame_idx % SHARC_TILE;
-  const int py = (i / tw) * SHARC_TILE + (f.frame_idx / SHARC_TILE) % SHARC_TILE;
+  const int px = (i % tw) * tile + f.frame_idx % tile;
+  const int py = (i / tw) * tile + (f.frame_idx / tile) % tile;
   if (px >= f.width || py >= f.height) return;
   unsigned rng = rand_init(918273 + f.frame_idx * 4099, py * f.width + px);
   const V3 eye = ld3(f.cam.eye);

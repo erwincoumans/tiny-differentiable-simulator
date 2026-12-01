@@ -5,6 +5,7 @@
 #include "tiny_path_tracer.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -37,8 +38,17 @@ using tds::Nvrtc;
 using CUdeviceptr = CudaDriver::CUdeviceptr;
 
 const int kSharcTableSize = 1 << 20;
+// The radiance cache's paths: one from each tile of kSharcTile x kSharcTile
+// pixels, or of larger tiles that keep them to about kSharcPaths a frame (more
+// would not fill the cache faster: its cells are sized by distance, not by
+// pixels).
 const int kSharcTile = 4;
+const int kSharcPaths = 24 * 1024;
 const size_t kSharcTileBytes = 4 * 48;  // a tile's cache path: 4 vertices of 3 float4
+int sharc_tile(int w, int h) {
+  const double pixels = double(w) * h;
+  return std::max(kSharcTile, int(std::ceil(std::sqrt(pixels / kSharcPaths))));
+}
 // the second GPU shades its rows in bands, each copied to the first while it
 // shades the next
 const int kShadeBands = 4;
@@ -268,6 +278,25 @@ struct TinyPathTracer::Impl {
   bool vertex_hash_known{false};
   CudaDriver::CUevent ev_scene{nullptr}, ev_done{nullptr}, ev_end{nullptr};
   CudaDriver::CUevent ev_time[2]{nullptr, nullptr};  // the shading's start and end
+  // This GPU's work goes to `stream`, a non-blocking stream of its own (the
+  // legacy default stream synchronizes with the others, which blocked the
+  // host in launches). The radiance cache's paths run on aux_stream,
+  // alongside the G-buffer and the shading (which read last frame's cache).
+  CudaDriver::CUstream stream{nullptr};
+  CudaDriver::CUstream aux_stream{nullptr};
+  CudaDriver::CUevent ev_aux_go{nullptr}, ev_aux_done{nullptr};
+  // Alongside or before the shading is measured: in the Bistro, alongside
+  // hides most of the paths' 12-16 ms; in small scenes it costs about 2 ms a
+  // frame (the GPU idles after the frame, waiting on OpenGL). Every
+  // kTrialEvery frames, kTrialFrames go each way; the shorter frame period
+  // (between render() calls) of the second half of each wins (the first half
+  // lets the frames already queued, which the host can be many ahead, drain).
+  static const int kTrialStart = 16, kTrialEvery = 600, kTrialFrames = 48;
+  bool alongside_choice{false}, last_alongside{false}, last_counted{false};
+  double trial_ms[2]{0.0, 0.0};
+  int trial_n[2]{0, 0};
+  std::chrono::steady_clock::time_point last_render{};
+  bool have_last_render{false};
   // the worker's: a stream for the copies of its shading to the first GPU,
   // the bands' events, the copies' end; its packed shading, and where the
   // first GPU receives it
@@ -288,7 +317,15 @@ struct TinyPathTracer::Impl {
       for (CudaDriver::CUevent e : ev_band) {
         if (e) driver->cuEventDestroy(e);
       }
+      for (CudaDriver::CUevent e : {ev_aux_go, ev_aux_done}) {
+        if (e) driver->cuEventDestroy(e);
+      }
       if (copy_stream && driver->cuStreamDestroy) driver->cuStreamDestroy(copy_stream);
+      if (aux_stream && driver->cuStreamDestroy) driver->cuStreamDestroy(aux_stream);
+      if (stream && driver->cuStreamDestroy) {
+        driver->cuStreamSynchronize(stream);
+        driver->cuStreamDestroy(stream);
+      }
     }
   }
 
@@ -302,6 +339,7 @@ struct TinyPathTracer::Impl {
       throw std::runtime_error("the CUDA driver has no OpenGL interop or memset");
     }
     driver->make_current();
+    if (driver->cuStreamCreate) driver->check(driver->cuStreamCreate(&stream, 1), "cuStreamCreate");  // non-blocking
     load_module();
     const char* names[] = {"pt_gbuffer",         "pt_sharc_update",   "pt_sharc_resolve", "pt_restir_initial",
                            "pt_restir_reuse",    "pt_shade",          "pt_temporal",      "pt_atrous",
@@ -318,6 +356,11 @@ struct TinyPathTracer::Impl {
         driver->check(driver->cuEventCreate(e, no_timing), "cuEventCreate");
       }
       for (auto& e : ev_time) driver->check(driver->cuEventCreate(&e, 0), "cuEventCreate");
+      if (driver->cuStreamCreate && driver->cuStreamWaitEvent) {
+        driver->check(driver->cuStreamCreate(&aux_stream, 1), "cuStreamCreate");  // CU_STREAM_NON_BLOCKING
+        driver->check(driver->cuEventCreate(&ev_aux_go, no_timing), "cuEventCreate");
+        driver->check(driver->cuEventCreate(&ev_aux_done, no_timing), "cuEventCreate");
+      }
       if (is_worker) {
         if (!driver->cuStreamCreate) throw std::runtime_error("the CUDA driver has no streams");
         const unsigned non_blocking = 1;  // CU_STREAM_NON_BLOCKING
@@ -383,39 +426,40 @@ struct TinyPathTracer::Impl {
   void upload(DeviceBuffer& buf, const void* data, size_t bytes) {
     buf.reserve(*driver, bytes);
     driver->make_current();
-    if (bytes) driver->check(driver->cuMemcpyHtoDAsync(buf.ptr, data, bytes, nullptr), "cuMemcpyHtoD");
+    if (bytes) driver->check(driver->cuMemcpyHtoDAsync(buf.ptr, data, bytes, stream), "cuMemcpyHtoD");
   }
   void memset8(DeviceBuffer& buf, unsigned char value, size_t bytes = size_t(-1)) {
     if (bytes == size_t(-1)) bytes = buf.bytes;
     driver->make_current();
-    if (bytes) driver->check(driver->cuMemsetD8Async(buf.ptr, value, bytes, nullptr), "cuMemsetD8");
+    if (bytes) driver->check(driver->cuMemsetD8Async(buf.ptr, value, bytes, stream), "cuMemsetD8");
   }
   void memset32(CUdeviceptr ptr, unsigned value, size_t count) {
     driver->make_current();
-    if (count) driver->check(driver->cuMemsetD32Async(ptr, value, count, nullptr), "cuMemsetD32");
+    if (count) driver->check(driver->cuMemsetD32Async(ptr, value, count, stream), "cuMemsetD32");
   }
   void copy(CUdeviceptr dst, CUdeviceptr src, size_t bytes) {
     driver->make_current();
-    if (bytes) driver->check(driver->cuMemcpyDtoDAsync(dst, src, bytes, nullptr), "cuMemcpyDtoD");
+    if (bytes) driver->check(driver->cuMemcpyDtoDAsync(dst, src, bytes, stream), "cuMemcpyDtoD");
   }
   // a copy between this GPU and the worker's (either way), on a stream of this
   // GPU (its default one unless given)
   void peer_copy(CUdeviceptr dst, const CudaDriver& dst_driver, CUdeviceptr src, const CudaDriver& src_driver,
-                 size_t bytes, CudaDriver::CUstream stream = nullptr) {
+                 size_t bytes, CudaDriver::CUstream on = nullptr) {
     driver->make_current();
     if (bytes) {
-      driver->check(driver->cuMemcpyPeerAsync(dst, dst_driver.context(), src, src_driver.context(), bytes, stream),
+      driver->check(driver->cuMemcpyPeerAsync(dst, dst_driver.context(), src, src_driver.context(), bytes,
+                                              on ? on : stream),
                     "cuMemcpyPeerAsync");
     }
   }
-  void record(CudaDriver::CUevent e, CudaDriver::CUstream stream = nullptr) {
+  void record(CudaDriver::CUevent e, CudaDriver::CUstream on = nullptr) {
     driver->make_current();
-    driver->check(driver->cuEventRecord(e, stream), "cuEventRecord");
+    driver->check(driver->cuEventRecord(e, on ? on : stream), "cuEventRecord");
   }
-  // a stream of this GPU waits for the event (of either GPU)
-  void wait(CudaDriver::CUevent e, CudaDriver::CUstream stream = nullptr) {
+  // a stream of this GPU (its main one unless given) waits for the event (of either GPU)
+  void wait(CudaDriver::CUevent e, CudaDriver::CUstream on = nullptr) {
     driver->make_current();
-    driver->check(driver->cuStreamWaitEvent(stream, e, 0), "cuStreamWaitEvent");
+    driver->check(driver->cuStreamWaitEvent(on ? on : stream, e, 0), "cuStreamWaitEvent");
   }
 
   void launch(const char* name, long long threads, std::initializer_list<const void*> args, int block = 128) {
@@ -423,12 +467,20 @@ struct TinyPathTracer::Impl {
     std::vector<void*> params;
     for (const void* a : args) params.push_back(const_cast<void*>(a));
     const unsigned grid = unsigned((threads + block - 1) / block);
-    driver->check(driver->launch(functions.at(name), grid, unsigned(block), params.data(), nullptr), name);
+    driver->check(driver->launch(functions.at(name), grid, unsigned(block), params.data(), stream), name);
+  }
+  void launch_on(CudaDriver::CUstream stream, const char* name, long long threads,
+                 std::initializer_list<const void*> args, int block = 128) {
+    if (threads <= 0) return;
+    std::vector<void*> params;
+    for (const void* a : args) params.push_back(const_cast<void*>(a));
+    const unsigned grid = unsigned((threads + block - 1) / block);
+    driver->check(driver->launch(functions.at(name), grid, unsigned(block), params.data(), stream), name);
   }
   void launch_blocks(const char* name, unsigned grid, int block, std::initializer_list<const void*> args) {
     std::vector<void*> params;
     for (const void* a : args) params.push_back(const_cast<void*>(a));
-    driver->check(driver->launch(functions.at(name), grid, unsigned(block), params.data(), nullptr), name);
+    driver->check(driver->launch(functions.at(name), grid, unsigned(block), params.data(), stream), name);
   }
 
   void reset() {
@@ -822,7 +874,8 @@ struct TinyPathTracer::Impl {
     color.reserve(d, n * 16);
     taa[0].reserve(d, n * 16);
     taa[1].reserve(d, n * 16);
-    const size_t tiles = size_t((w + kSharcTile - 1) / kSharcTile) * ((h + kSharcTile - 1) / kSharcTile);
+    const int tile = sharc_tile(w, h);
+    const size_t tiles = size_t((w + tile - 1) / tile) * ((h + tile - 1) / tile);
     sharc_samples.reserve(d, tiles * kSharcTileBytes);
     (is_worker ? shade_packed : shade_in).reserve(d, n * 16);
     frame_idx = 0;
@@ -865,6 +918,61 @@ struct TinyPathTracer::Impl {
     b.sharc_samples = sharc_samples.as<float>();
     b.shade_packed = nullptr;
     return b;
+  }
+
+  // the cache paths of the frame (paths of them): on the aux stream
+  // (alongside what comes next) or on this GPU's stream
+  void cache_paths(PtScene& scene, const PtLights& L, const PtFrame& f, PtBuffers& b, int paths, bool alongside) {
+    if (alongside) {
+      record(ev_aux_go);
+      wait(ev_aux_go, aux_stream);
+      launch_on(aux_stream, "pt_sharc_update", paths, {&scene, &L, &f, &b});
+      record(ev_aux_done, aux_stream);
+    } else {
+      launch("pt_sharc_update", paths, {&scene, &L, &f, &b});
+    }
+  }
+  // the cache paths' samples into the cache, once they are traced
+  void cache_insert(PtBuffers& b, int paths, bool alongside) {
+    if (alongside) wait(ev_aux_done);
+    int samples = paths * 4;
+    launch("pt_sharc_insert", samples, {&b, &samples});
+    launch("pt_sharc_resolve", kSharcTableSize, {&b}, 256);
+  }
+  // whether this frame's cache paths go alongside the shading: never on a
+  // frame without a cache (the first after a reset); else as measured (see
+  // kTrialEvery)
+  bool cache_alongside() {
+    const auto now = std::chrono::steady_clock::now();
+    if (have_last_render && last_counted) {
+      const int k = last_alongside ? 1 : 0;
+      trial_ms[k] += std::chrono::duration<double, std::milli>(now - last_render).count();
+      ++trial_n[k];
+    }
+    last_render = now;
+    have_last_render = true;
+    bool mode = alongside_choice;
+    bool counted = false;
+    if (!aux_stream || frame_idx == 0) {
+      mode = false;
+    } else if (frame_idx >= kTrialStart) {
+      const int c = (frame_idx - kTrialStart) % kTrialEvery;
+      if (c == 2 * kTrialFrames && trial_n[0] > 0 && trial_n[1] > 0) {
+        // the trial is over: keep the faster way (by 5%)
+        const double ms[2] = {trial_ms[0] / trial_n[0], trial_ms[1] / trial_n[1]};
+        const int now_k = alongside_choice ? 1 : 0;
+        if (ms[1 - now_k] < 0.95 * ms[now_k]) alongside_choice = !alongside_choice;
+        trial_ms[0] = trial_ms[1] = 0.0;
+        trial_n[0] = trial_n[1] = 0;
+        mode = alongside_choice;
+      } else if (c < 2 * kTrialFrames) {
+        mode = c < kTrialFrames ? alongside_choice : !alongside_choice;
+        counted = c % kTrialFrames >= kTrialFrames / 2;
+      }
+    }
+    last_alongside = mode;
+    last_counted = counted;
+    return mode;
   }
 
   // G-buffer and ReSTIR, of the whole frame (on each GPU: the same)
@@ -938,7 +1046,9 @@ struct TinyPathTracer::Impl {
     f.jitter_x = halton(frame_idx % 16 + 1, 2);
     f.jitter_y = halton(frame_idx % 16 + 1, 3);
     const long long pixels = (long long)w * h;
-    const int tw = (w + kSharcTile - 1) / kSharcTile, th = (h + kSharcTile - 1) / kSharcTile;
+    const int tile = sharc_tile(w, h);
+    const int tw = (w + tile - 1) / tile, th = (h + tile - 1) / tile;
+    f.sharc_tile = tile;
     f.shade_y0 = 0;
     f.shade_y1 = h;
     f.tile_y0 = 0;
@@ -960,19 +1070,28 @@ struct TinyPathTracer::Impl {
       wk = nullptr;
     }
 
-    // 1. G-buffer, and ReSTIR DI for the lamp: the whole frame, on each GPU
+    // 1. the radiance cache's paths, all of them on each GPU (the same
+    // samples). When they take long, they go on the aux stream, alongside the
+    // G-buffer and the shading (they only read the cache, as those do), and
+    // their samples go into the cache after the shading, which so reads last
+    // frame's cache; else before the shading. (The worker does as this GPU
+    // decides: the two caches stay the same.)
+    const bool alongside = cache_alongside() && (!wk || wk->aux_stream);
+    if (alongside) {
+      if (wk) wk->cache_paths(*wscene, L, f, wb, tw * th, true);
+      cache_paths(scene, L, f, b, tw * th, true);
+    }
+    // 2. G-buffer, and ReSTIR DI for the lamp: the whole frame, on each GPU
     if (wk) wk->gbuffer_restir(*wscene, L, f, wb);
     gbuffer_restir(scene, L, f, b);
-    // 2. the radiance cache: all its paths, on each GPU (the same samples)
-    if (wk) wk->launch("pt_sharc_update", (long long)tw * th, {wscene, &L, &f, &wb});
-    launch("pt_sharc_update", (long long)tw * th, {&scene, &L, &f, &b});
-    int samples = tw * th * 4;
-    if (wk) {
-      wk->launch("pt_sharc_insert", samples, {&wb, &samples});
-      wk->launch("pt_sharc_resolve", kSharcTableSize, {&wb}, 256);
+    if (!alongside) {
+      if (wk) {
+        wk->cache_paths(*wscene, L, f, wb, tw * th, false);
+        wk->cache_insert(wb, tw * th, false);
+      }
+      cache_paths(scene, L, f, b, tw * th, false);
+      cache_insert(b, tw * th, false);
     }
-    launch("pt_sharc_insert", samples, {&b, &samples});
-    launch("pt_sharc_resolve", kSharcTableSize, {&b}, 256);
     // 3. shading: each GPU its rows. The worker's, packed (a float4 a pixel),
     // go in bands to this GPU on its copy stream as it shades the next band;
     // this GPU unpacks them into curr_diff and curr_spec.
@@ -995,10 +1114,12 @@ struct TinyPathTracer::Impl {
       }
       wk->timer(1);
       wk->record(wk->ev_copied, wk->copy_stream);
+      if (alongside) wk->cache_insert(wb, tw * th, true);
     }
     timer(0);
     launch("pt_shade", (long long)w * (mine.shade_y1 - mine.shade_y0), {&scene, &L, &mine, &b});
     timer(1);
+    if (alongside) cache_insert(b, tw * th, true);
     if (wk) {
       wait(wk->ev_copied);
       const float* in = shade_in.as<float>();
@@ -1097,16 +1218,16 @@ struct TinyPathTracer::Impl {
                     "cuGraphicsGLRegisterBuffer(vertex buffer)");
       vbo = buffer;
     }
-    driver->check(driver->cuGraphicsMapResources(1, &vbo_resource, nullptr), "cuGraphicsMapResources");
+    driver->check(driver->cuGraphicsMapResources(1, &vbo_resource, stream), "cuGraphicsMapResources");
     const auto r = driver->cuGraphicsResourceGetMappedPointer(&base, &size, vbo_resource);
     if (r != 0) {
-      driver->cuGraphicsUnmapResources(1, &vbo_resource, nullptr);
+      driver->cuGraphicsUnmapResources(1, &vbo_resource, stream);
       driver->check(r, "cuGraphicsResourceGetMappedPointer");
     }
   }
   void unmap_vbo() {
     driver->make_current();
-    if (vbo_resource) driver->cuGraphicsUnmapResources(1, &vbo_resource, nullptr);
+    if (vbo_resource) driver->cuGraphicsUnmapResources(1, &vbo_resource, stream);
   }
 
   void ensure_present(int width, int height) {
@@ -1173,7 +1294,7 @@ struct TinyPathTracer::Impl {
   void present() {
     driver->make_current();
     ensure_present(w, h);
-    driver->check(driver->cuGraphicsMapResources(2, pbo_resource, nullptr), "cuGraphicsMapResources(pixels)");
+    driver->check(driver->cuGraphicsMapResources(2, pbo_resource, stream), "cuGraphicsMapResources(pixels)");
     CUdeviceptr ptr[2] = {0, 0};
     size_t size[2] = {0, 0};
     CudaDriver::CUresult r = 0;
@@ -1183,11 +1304,11 @@ struct TinyPathTracer::Impl {
         composite(reinterpret_cast<unsigned*>(static_cast<uintptr_t>(ptr[0])),
                   reinterpret_cast<float*>(static_cast<uintptr_t>(ptr[1])));
       } catch (...) {
-        driver->cuGraphicsUnmapResources(2, pbo_resource, nullptr);
+        driver->cuGraphicsUnmapResources(2, pbo_resource, stream);
         throw;
       }
     }
-    driver->cuGraphicsUnmapResources(2, pbo_resource, nullptr);
+    driver->cuGraphicsUnmapResources(2, pbo_resource, stream);
     driver->check(r, "cuGraphicsResourceGetMappedPointer(pixels)");
 
     GLint prev_program = 0, prev_vao = 0, prev_active = 0, prev_tex0 = 0, prev_tex1 = 0, prev_unpack = 0;
@@ -1339,8 +1460,8 @@ struct TinyPathTracer::Impl {
     launch_blocks("pt_hash_words", 512, 256, {&words, &n, &out});
     unsigned long long h = 0;
     driver->make_current();
-    driver->check(driver->cuMemcpyDtoHAsync(&h, hash_buf.ptr, 8, nullptr), "cuMemcpyDtoH");
-    driver->check(driver->cuStreamSynchronize(nullptr), "cuStreamSynchronize");
+    driver->check(driver->cuMemcpyDtoHAsync(&h, hash_buf.ptr, 8, stream), "cuMemcpyDtoH");
+    driver->check(driver->cuStreamSynchronize(stream), "cuStreamSynchronize");
     const bool changed = !vertex_hash_known || h != vertex_hash;
     vertex_hash = h;
     vertex_hash_known = true;
