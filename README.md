@@ -130,6 +130,15 @@ app.renderer.set_shape_material(sphere, p.MATERIAL_GLASS, 1.5)
 app.renderer.path_tracer.set_lamp(corner, edge_u, edge_v, radiance)
 ```
 
+To try it on Linux with an NVIDIA GPU, from a wheel that `./build_manylinux_wheels.sh` builds:
+
+```sh
+pip install "pytinydiffsim-<version>-cp313-...whl[cuda,examples]"   # cuda: NVRTC, if no CUDA toolkit
+tinyopengl3-pathtracer-hello        # a few shapes; T toggles the rasterizer
+tinyopengl3-pathtracer              # casual-effects.com models (downloaded on first use) and a menu
+pytinydiffsim-examples              # all of python/examples: python -m pytinydiffsim_examples.<name>
+```
+
 `examples/opengl_pathtracer_cornell.cpp` is a C++ example, without Python.
 `python/examples/pathtracer_casual_effects.py` is a viewer with free flight
 (WASD/QE, mouse) and a menu of scenes: models from Morgan McGuire's Computer

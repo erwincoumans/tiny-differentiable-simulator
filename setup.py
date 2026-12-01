@@ -335,10 +335,20 @@ setup(
         'Topic :: Scientific/Engineering :: Artificial Intelligence',
         'Framework :: Robot Framework'
     ],
-    package_dir={'': 'python', 'pytinydiffsim_data': datadir},
+    # python/examples is installed as pytinydiffsim_examples (python -m pytinydiffsim_examples lists them)
+    package_dir={'': 'python', 'pytinydiffsim_data': datadir, 'pytinydiffsim_examples': 'python/examples'},
     py_modules=['pytinyopengl3_imgui'],
     # cuda: NVRTC for pytinyopengl3's path tracer where no CUDA toolkit is installed (it also needs an NVIDIA
     # driver); the build itself needs no CUDA
-    extras_require={'imgui': ['imgui>=2.0,<3', 'PyOpenGL>=3.1'], 'cuda': ['nvidia-cuda-nvrtc-cu12']},
-    packages=[x for x in find_packages('python')] + ['pytinydiffsim_data'],
-    package_data={'pytinydiffsim_data': need_files})
+    extras_require={'imgui': ['imgui>=2.0,<3', 'PyOpenGL>=3.1'], 'cuda': ['nvidia-cuda-nvrtc-cu12'],
+                    'examples': ['pillow', 'PyOpenGL>=3.1']},
+    packages=[x for x in find_packages('python', exclude=['examples', 'examples.*'])] +
+             ['pytinydiffsim_data', 'pytinydiffsim_examples'],
+    package_data={'pytinydiffsim_data': need_files,
+                  'pytinydiffsim_examples': ['*.vxl', 'voxels/*.py', 'whole_body_control/*.py',
+                                             'whole_body_control/*.pt']},
+    entry_points={'console_scripts': [
+        'tinyopengl3-pathtracer = pytinydiffsim_examples.pathtracer_casual_effects:main',
+        'tinyopengl3-pathtracer-hello = pytinydiffsim_examples.pathtracer_hello:main',
+        'pytinydiffsim-examples = pytinydiffsim_examples.__main__:main',
+    ]})

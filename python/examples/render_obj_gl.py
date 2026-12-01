@@ -1,3 +1,4 @@
+import tds_data  # the data folder: a checkout's, or pip's pytinydiffsim_data
 import argparse
 _viewer_parser = argparse.ArgumentParser(description="OpenGL visualization example")
 _vsync_options = _viewer_parser.add_mutually_exclusive_group()
@@ -31,7 +32,7 @@ opacity = 0.4
 app.renderer.write_transforms()
 
 #bunny_file = "../../data/bunny.obj"
-bunny_file = "../../data/cube.obj"
+bunny_file = tds_data.data_path("cube.obj")
 
 #bunny_file = "../../data/laikago/chassis.obj"
 

@@ -14,7 +14,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import tds_data  # the data folder: a checkout's, or pip's pytinydiffsim_data
 import pytinydiffsim as dp
 urdf_parser = dp.TinyUrdfParser()
-urdf_data = urdf_parser.load_urdf("../../data/laikago/laikago_toes_zup.urdf")
+urdf_data = urdf_parser.load_urdf(tds_data.data_path("laikago", "laikago_toes_zup.urdf"))
 print("robot_name=",urdf_data.robot_name)
