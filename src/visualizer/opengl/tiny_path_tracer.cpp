@@ -215,6 +215,15 @@ struct TinyPathTracer::Impl {
   DeviceBuffer shapes_buf, inst_shape, tri_vertices;
   DeviceBuffer blas_child, blas_box, blas_prim, blas_parent, blas_flags, blas_leaves, blas_node;
   DeviceBuffer texels, textures, srgb_lut;
+  // the textures in texels (see update_scene), by OpenGL texture: its version
+  // and place; the texels in use (those of textures since dropped too)
+  struct CachedTexture {
+    int version;
+    size_t offset;
+    int width, height;
+  };
+  std::map<unsigned, CachedTexture> texture_cache;
+  size_t texels_used{0};
   // the emissive triangles: (slot, triangle) pairs, their world-space data, the running power
   DeviceBuffer tri_light_ids, tri_lights, tri_light_cdf;
   int tri_light_count{0};
@@ -731,23 +740,26 @@ struct TinyPathTracer::Impl {
     upload(inst_shape, slot_shape.data(), slot_shape.size() * 4);
     slot_shape_host = slot_shape;
 
-    // the textures the shapes use, read back from OpenGL as RGBA8, rows from
-    // v = 0 up as OpenGL has them
-    // (their sizes first, then all of them into one buffer, not zeroed: growing
-    // a vector texture by texture zeroed and copied gigabytes, 2 s in the Bistro)
+    // the textures the shapes use, as RGBA8 (rows from v = 0 up, as OpenGL has
+    // them), in `texels`, which keeps them from scene to scene: a texture that
+    // is there (the same OpenGL texture and version: the renderer's versions
+    // are unique) stays where it is; the others are copied in from OpenGL on the
+    // GPU (CUDA-OpenGL interop), or, one CUDA cannot map (not RGBA8: RGB8,
+    // say), read back through the host. Never every frame: only when the scene
+    // changes (this function returns above when it did not).
     std::vector<PtTexture> tex_table(std::max<size_t>(sc.textures.size(), 1), PtTexture{0, 0, 0, 1});
     std::vector<char> used(sc.textures.size(), 0);
     for (const auto& s : shapes) {
       if (s.kind >= 0 && s.texture >= 0 && s.texture < int(used.size())) used[s.texture] = 1;
     }
-    GLint previous_texture = 0, previous_pack_buffer = 0, previous_pack_alignment = 4;
+    GLint previous_texture = 0;
     glGetIntegerv(GL_TEXTURE_BINDING_2D, &previous_texture);
-    glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &previous_pack_buffer);
-    glGetIntegerv(GL_PACK_ALIGNMENT, &previous_pack_alignment);
-    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
-    glPixelStorei(GL_PACK_ALIGNMENT, 4);
-    std::vector<size_t> read;  // the textures read back
-    size_t total = 0;
+    struct Wanted {
+      size_t i;
+      int width, height;
+    };
+    std::vector<Wanted> wanted;
+    size_t live = 0;
     for (size_t i = 0; i < sc.textures.size(); ++i) {
       const TinyPathTracerTextureDesc& d = sc.textures[i];
       if (!used[i] || !d.gl_texture || !glIsTexture(d.gl_texture)) continue;
@@ -756,20 +768,109 @@ struct TinyPathTracer::Impl {
       glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &tw);
       glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &th);
       if (tw <= 0 || th <= 0) continue;
-      tex_table[i] = PtTexture{int(total), tw, th, d.filtering ? 1 : 0};
-      read.push_back(i);
-      total += size_t(tw) * th;
+      wanted.push_back(Wanted{i, tw, th});
+      live += size_t(tw) * th;
     }
-    std::unique_ptr<unsigned[]> pixels(new unsigned[std::max<size_t>(total, 1)]);
-    if (total == 0) pixels[0] = 0xffffffffu;
-    for (size_t i : read) {
-      glBindTexture(GL_TEXTURE_2D, sc.textures[i].gl_texture);
-      glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels.get() + tex_table[i].offset);
+    // (once textures no longer used are most of it, all are copied in anew)
+    if (texels_used > 2 * live + (size_t(1) << 20)) {
+      texture_cache.clear();
+      texels_used = 0;
+    }
+    const size_t kept = texels_used;
+    std::vector<size_t> read;  // the textures to copy in
+    for (const Wanted& w : wanted) {
+      const TinyPathTracerTextureDesc& d = sc.textures[w.i];
+      const int filter = d.filtering ? 1 : 0;
+      auto it = texture_cache.find(d.gl_texture);
+      if (it != texture_cache.end() && it->second.version == d.version && it->second.width == w.width &&
+          it->second.height == w.height) {
+        tex_table[w.i] = PtTexture{int(it->second.offset), w.width, w.height, filter};
+        continue;
+      }
+      texture_cache[d.gl_texture] = CachedTexture{d.version, texels_used, w.width, w.height};
+      tex_table[w.i] = PtTexture{int(texels_used), w.width, w.height, filter};
+      texels_used += size_t(w.width) * w.height;
+      read.push_back(w.i);
+    }
+    // room for them, keeping what is there
+    const size_t need = std::max<size_t>(texels_used, 1) * 4;
+    if (need > texels.bytes) {
+      DeviceBuffer bigger;
+      bigger.reserve(*driver, std::max(need, texels.bytes + texels.bytes / 2));
+      driver->make_current();
+      if (texels.ptr && kept) {
+        driver->check(driver->cuMemcpyDtoDAsync(bigger.ptr, texels.ptr, kept * 4, stream), "cuMemcpyDtoD(texels)");
+        driver->check(driver->cuStreamSynchronize(stream), "cuStreamSynchronize");  // before the old one goes
+      }
+      std::swap(texels.ptr, bigger.ptr);
+      std::swap(texels.bytes, bigger.bytes);
+      std::swap(texels.driver, bigger.driver);
+    }
+    if (texels_used == 0) {
+      const unsigned white = 0xffffffffu;
+      upload(texels, &white, 4);
+    }
+    std::vector<size_t> through_host;
+    if (driver->cuGraphicsGLRegisterImage && driver->cuGraphicsSubResourceGetMappedArray && driver->cuMemcpy2DAsync) {
+      driver->make_current();
+      std::vector<CudaDriver::CUgraphicsResource> resources;
+      std::vector<size_t> mapped;  // their textures
+      for (size_t i : read) {
+        CudaDriver::CUgraphicsResource r = nullptr;
+        if (driver->cuGraphicsGLRegisterImage(&r, sc.textures[i].gl_texture, GL_TEXTURE_2D, kRegisterReadOnly) == 0 &&
+            r) {
+          resources.push_back(r);
+          mapped.push_back(i);
+        } else {
+          through_host.push_back(i);
+        }
+      }
+      if (!resources.empty()) {
+        const bool ok = driver->cuGraphicsMapResources(unsigned(resources.size()), resources.data(), stream) == 0;
+        for (size_t k = 0; k < mapped.size(); ++k) {
+          const PtTexture& t = tex_table[mapped[k]];
+          CudaDriver::CUarray array = nullptr;
+          bool copied = ok && driver->cuGraphicsSubResourceGetMappedArray(&array, resources[k], 0, 0) == 0;
+          if (copied) {
+            CudaDriver::CUDA_MEMCPY2D c{};
+            c.srcMemoryType = 3;  // array
+            c.srcArray = array;
+            c.dstMemoryType = 2;  // device
+            c.dstDevice = texels.ptr + CUdeviceptr(size_t(t.offset) * 4);
+            c.dstPitch = size_t(t.width) * 4;
+            c.WidthInBytes = size_t(t.width) * 4;
+            c.Height = size_t(t.height);
+            copied = driver->cuMemcpy2DAsync(&c, stream) == 0;
+          }
+          if (!copied) through_host.push_back(mapped[k]);
+        }
+        if (ok) driver->cuGraphicsUnmapResources(unsigned(resources.size()), resources.data(), stream);
+        for (CudaDriver::CUgraphicsResource r : resources) driver->cuGraphicsUnregisterResource(r);
+      }
+    } else {
+      through_host = read;
+    }
+    if (!through_host.empty()) {
+      GLint previous_pack_buffer = 0, previous_pack_alignment = 4;
+      glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &previous_pack_buffer);
+      glGetIntegerv(GL_PACK_ALIGNMENT, &previous_pack_alignment);
+      glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+      glPixelStorei(GL_PACK_ALIGNMENT, 4);
+      std::vector<unsigned> pixels;
+      for (size_t i : through_host) {
+        const PtTexture& t = tex_table[i];
+        pixels.resize(size_t(t.width) * t.height);
+        glBindTexture(GL_TEXTURE_2D, sc.textures[i].gl_texture);
+        glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+        driver->make_current();
+        driver->check(driver->cuMemcpyHtoDAsync(texels.ptr + CUdeviceptr(size_t(t.offset) * 4), pixels.data(),
+                                                pixels.size() * 4, stream),
+                      "cuMemcpyHtoD(texture)");
+      }
+      glBindBuffer(GL_PIXEL_PACK_BUFFER, GLuint(previous_pack_buffer));
+      glPixelStorei(GL_PACK_ALIGNMENT, previous_pack_alignment);
     }
     glBindTexture(GL_TEXTURE_2D, GLuint(previous_texture));
-    glBindBuffer(GL_PIXEL_PACK_BUFFER, GLuint(previous_pack_buffer));
-    glPixelStorei(GL_PACK_ALIGNMENT, previous_pack_alignment);
-    upload(texels, pixels.get(), std::max<size_t>(total, 1) * 4);
     upload(textures, tex_table.data(), tex_table.size() * sizeof(PtTexture));
     if (shapes.empty()) shapes.push_back(PtShape{-1});
     upload(shapes_buf, shapes.data(), shapes.size() * sizeof(PtShape));

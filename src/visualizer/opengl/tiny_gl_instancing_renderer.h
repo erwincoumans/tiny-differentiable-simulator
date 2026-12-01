@@ -128,10 +128,12 @@ class TinyGLInstancingRenderer {
   }
   virtual int register_texture(const unsigned char* texels, int width,
                                int height, bool flipPixelsY = true);
-  // 4 bytes a texel; the path tracer takes alpha below 0.5 as a hole
-  // (cut-out leaves, chains)
+  // 4 bytes a texel; with alphaHoles, the path tracer takes alpha below 0.5 as
+  // a hole (cut-out leaves, chains). (Textures are RGBA8 in OpenGL, either way:
+  // RGBA texels upload without a conversion.)
   int register_texture_rgba(const unsigned char* texels, int width,
-                            int height, bool flipPixelsY = true);
+                            int height, bool flipPixelsY = true,
+                            bool alphaHoles = true);
   virtual void update_texture(int textureIndex, const unsigned char* texels,
                               bool flipPixelsY = true);
   virtual void activate_texture(int textureIndex);

@@ -218,9 +218,14 @@ struct InternalTextureHandle {
   int m_width;
   int m_height;
   int m_enableFiltering;
-  int m_version;  // counts update_texture() calls, for TinyPathTracer
-  int m_channels;  // 3: RGB, 4: RGBA (register_texture_rgba)
+  int m_version;  // changes with each update_texture(), unique: for TinyPathTracer's texture cache
+  int m_channels;  // the texels given: 3 RGB, 4 RGBA (register_texture_rgba)
+  bool m_alphaHoles;  // alpha below 0.5 is a hole (the path tracer's alpha test)
 };
+
+// TinyPathTracer keeps textures in CUDA memory by OpenGL texture and version:
+// versions unique across textures (a deleted texture's name can come back)
+static int s_textureVersions = 0;
 
 struct TinyPublicGraphicsInstanceData {
   int m_shapeIndex;
@@ -1058,9 +1063,10 @@ void TinyGLInstancingRenderer::remove_texture(int textureIndex) {
 
 int TinyGLInstancingRenderer::register_texture_rgba(const unsigned char* texels,
                                                     int width, int height,
-                                                    bool flipPixelsY) {
+                                                    bool flipPixelsY, bool alphaHoles) {
   const int index = register_texture(nullptr, width, height, flipPixelsY);
   m_data->m_textureHandles[index].m_channels = 4;
+  m_data->m_textureHandles[index].m_alphaHoles = alphaHoles;
   if (texels) update_texture(index, texels, flipPixelsY);
   return index;
 }
@@ -1085,6 +1091,7 @@ int TinyGLInstancingRenderer::register_texture(const unsigned char* texels,
   h.m_enableFiltering = true;
   h.m_version = 0;
   h.m_channels = 3;
+  h.m_alphaHoles = false;
   m_data->m_textureHandles.push_back(h);
   if (texels) {
     update_texture(textureIndex, texels, flipPixelsY);
@@ -1128,16 +1135,16 @@ void TinyGLInstancingRenderer::update_texture(int textureIndex,
       }
 
       glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-      glTexImage2D(GL_TEXTURE_2D, 0, format, h.m_width, h.m_height, 0, format,
+      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, h.m_width, h.m_height, 0, format,
                    GL_UNSIGNED_BYTE, &flippedTexels[0]);
     } else {
       glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-      glTexImage2D(GL_TEXTURE_2D, 0, format, h.m_width, h.m_height, 0, format,
+      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, h.m_width, h.m_height, 0, format,
                    GL_UNSIGNED_BYTE, &texels[0]);
     }
     glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
     assert(glGetError() == GL_NO_ERROR);
-    h.m_version++;
+    h.m_version = ++s_textureVersions;
     if (h.m_enableFiltering) {
       glGenerateMipmap(GL_TEXTURE_2D);
     }
@@ -3384,6 +3391,6 @@ void TinyGLInstancingRenderer::get_path_tracer_scene(TinyPathTracerScene& scene)
     d.height = h.m_height;
     d.filtering = h.m_enableFiltering != 0;
     d.version = h.m_version;
-    d.alpha = h.m_channels == 4;
+    d.alpha = h.m_alphaHoles;
   }
 }

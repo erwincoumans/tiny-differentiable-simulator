@@ -31,6 +31,23 @@ class CudaDriver {
   using CUdeviceptr = unsigned long long;
   using CUgraphicsResource = struct CUgraphicsResource_st*;
   using CUevent = struct CUevent_st*;
+  using CUarray = struct CUarray_st*;
+  // cuMemcpy2D's description (CUDA_MEMCPY2D); memory types: 1 host, 2 device, 3 array
+  struct CUDA_MEMCPY2D {
+    size_t srcXInBytes, srcY;
+    int srcMemoryType;
+    const void* srcHost;
+    CUdeviceptr srcDevice;
+    CUarray srcArray;
+    size_t srcPitch;
+    size_t dstXInBytes, dstY;
+    int dstMemoryType;
+    void* dstHost;
+    CUdeviceptr dstDevice;
+    CUarray dstArray;
+    size_t dstPitch;
+    size_t WidthInBytes, Height;
+  };
 
   // The driver of the device, loaded on first use. Throws if there is no
   // CUDA driver or device.
@@ -201,6 +218,10 @@ class CudaDriver {
                                 CUcontext, size_t, CUstream) = nullptr;
   CUresult (*cuDeviceCanAccessPeer)(int*, CUdevice, CUdevice) = nullptr;
   CUresult (*cuCtxEnablePeerAccess)(CUcontext, unsigned) = nullptr;
+  // OpenGL textures as CUDA arrays, and copies from them
+  CUresult (*cuGraphicsGLRegisterImage)(CUgraphicsResource*, unsigned, unsigned, unsigned) = nullptr;
+  CUresult (*cuGraphicsSubResourceGetMappedArray)(CUarray*, CUgraphicsResource, unsigned, unsigned) = nullptr;
+  CUresult (*cuMemcpy2DAsync)(const CUDA_MEMCPY2D*, CUstream) = nullptr;
   // page-locked host memory, which asynchronous copies to the host can use
   // without blocking
   CUresult (*cuMemAllocHost)(void**, size_t) = nullptr;
@@ -272,6 +293,9 @@ class CudaDriver {
     library_.load(cuDeviceCanAccessPeer, "cuDeviceCanAccessPeer");
     library_.load(cuCtxEnablePeerAccess, "cuCtxEnablePeerAccess");
     library_.load(cuMemAllocHost, "cuMemAllocHost_v2");
+    library_.load(cuGraphicsGLRegisterImage, "cuGraphicsGLRegisterImage");
+    library_.load(cuGraphicsSubResourceGetMappedArray, "cuGraphicsSubResourceGetMappedArray");
+    library_.load(cuMemcpy2DAsync, "cuMemcpy2DAsync_v2");
     library_.load(cuMemFreeHost, "cuMemFreeHost");
     check(cuInit(0), "cuInit");
     cuDriverGetVersion(&driver_version_);

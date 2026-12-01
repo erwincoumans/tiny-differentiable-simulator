@@ -88,8 +88,9 @@ void weld(std::vector<GfxVertexFormat1>& vertices, std::vector<int>& indices) {
 
 // A map_Kd image as a renderer texture: RGBA when it has an alpha channel or
 // a map_d mask (alpha below 0.5 is a hole to the path tracer), else RGB.
-// a material's map_Kd image (and map_d mask), decoded: RGBA if the alpha has
-// holes (below 128), else RGB
+// a material's map_Kd image (and map_d mask), decoded as RGBA, bottom row
+// first (as OpenGL has textures: the renderer need not flip it), and whether
+// its alpha has holes (below 128)
 struct DecodedTexture {
   std::string file, mask;
   std::vector<unsigned char> pixels;
@@ -98,6 +99,7 @@ struct DecodedTexture {
 };
 
 void decode_texture(DecodedTexture& t, const std::string& obj_filename) {
+  stbi_set_flip_vertically_on_load_thread(1);  // (this thread's setting)
   int width = 0, height = 0, channels = 0;
   unsigned char* rgba = stbi_load(t.file.c_str(), &width, &height, &channels, 4);
   if (!rgba) {
@@ -118,13 +120,7 @@ void decode_texture(DecodedTexture& t, const std::string& obj_filename) {
     if (m) stbi_image_free(m);
   }
   for (size_t i = 0; i < n && !t.holes; ++i) t.holes = rgba[4 * i + 3] < 128;
-  if (t.holes) {
-    t.pixels.assign(rgba, rgba + 4 * n);
-  } else {
-    t.pixels.resize(3 * n);
-    for (size_t i = 0; i < n; ++i)
-      for (int c = 0; c < 3; ++c) t.pixels[3 * i + c] = rgba[4 * i + c];
-  }
+  t.pixels.assign(rgba, rgba + 4 * n);
   stbi_image_free(rgba);
   t.width = width;
   t.height = height;
@@ -183,8 +179,8 @@ std::vector<int> register_textures(TinyGLInstancingRenderer& renderer, std::vect
     for (size_t i = begin; i < end; ++i) {
       DecodedTexture& t = wanted[i];
       if (t.ok) {
-        index[i] = t.holes ? renderer.register_texture_rgba(t.pixels.data(), t.width, t.height)
-                           : renderer.register_texture(t.pixels.data(), t.width, t.height);
+        // RGBA, flipped already: OpenGL takes it as it is (no conversion, no copy)
+        index[i] = renderer.register_texture_rgba(t.pixels.data(), t.width, t.height, false, t.holes);
       }
       std::vector<unsigned char>().swap(t.pixels);
     }
