@@ -961,9 +961,12 @@ def main():
     parser.add_argument("--vertex-mb", type=int, default=512,
                         help="the renderer's vertex buffer, in MB, for all the scenes loaded (bistro takes about 110); "
                              "above 512 MB the driver may keep it where CUDA maps it slowly, every frame")
+    # without --vsync, it draws as fast as it traces: vsync is turned off (the driver's own default is often on)
     vsync = parser.add_mutually_exclusive_group()
-    vsync.add_argument("--vsync", dest="vsync", action="store_true", default=None, help="synchronize to the display")
-    vsync.add_argument("--no-vsync", dest="vsync", action="store_false", help="draw as fast as possible")
+    vsync.add_argument("--vsync", dest="vsync", action="store_true", default=False,
+                       help="synchronize to the display, at its refresh rate (such as 60 FPS); without it, as fast "
+                            "as it traces")
+    vsync.add_argument("--no-vsync", dest="vsync", action="store_false", help=argparse.SUPPRESS)  # the default
     parser.add_argument("--idle", type=float, default=3.0, metavar="SECONDS",
                         help="in a window: once the view (camera, scene, window, settings) has not changed for this "
                              "long, stop tracing and wait for input, keeping the image (0: always trace)")
@@ -997,8 +1000,8 @@ def main():
                                maxShapeCapacityInBytes=args.vertex_mb << 20)
     else:
         app = p.TinyOpenGL3App(title, args.width, args.height, maxShapeCapacityInBytes=args.vertex_mb << 20)
-        if args.vsync is not None:
-            app.set_vsync(args.vsync)
+        if not app.set_vsync(args.vsync):
+            print(f"could not turn vsync {'on' if args.vsync else 'off'} (the driver's setting applies)")
         splash(app, "Please wait a little while loading assets")
     if not args.raster:
         app.renderer.enable_path_tracer(True, args.cuda_device)
@@ -1109,12 +1112,16 @@ def main():
     panel = p.TinyPathTracerPanel(app) if hasattr(p, "TinyPathTracerPanel") else None
     if panel:
         panel.set_help(HELP)
+        # The panel keeps its key (H) from on_key, so a key is noted here, in front of the panel's callback: H
+        # shows the panel even while idling (below), which stops while the panel shows.
+        window.set_keyboard_callback(noted(window.get_keyboard_callback()))
     window.set_window_title(title)
     print(__doc__.split("Controls: ")[1].split("\n\n")[0])
     fps_t, fps_frames = time.perf_counter(), 0
     # Idling (--idle): once the view (the camera, the scene, the window's size; a key or the settings panel) has not
     # changed for --idle seconds, nothing is traced: the loop handles the window's events and sleeps between them,
-    # keeping the last image, until there is input (which draws a frame: the camera may move).
+    # keeping the last image, until there is input (which draws a frame: the camera may move). Not while the panel
+    # shows: it traces on, every frame (ImGui needs frames to handle the mouse).
     idle = dict(view=None, since=time.perf_counter(), drawn=False)
     try:
         while not app.window.requested_exit():
@@ -1124,7 +1131,7 @@ def main():
                 state["changed"] = True     # (the panel's settings)
             if view != idle["view"] or state["changed"]:
                 idle["view"], idle["since"], state["changed"] = view, now, False
-            resting = args.idle > 0 and now - idle["since"] >= args.idle
+            resting = args.idle > 0 and now - idle["since"] >= args.idle and not (panel and panel.visible)
             if resting and idle["drawn"] and not state["input"]:
                 window.pump_messages()
                 time.sleep(1 / 60)

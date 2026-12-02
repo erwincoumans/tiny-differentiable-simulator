@@ -104,7 +104,9 @@ PYTINYOPENGL3_WINDOW_BACKEND=wayland python python/examples/render_gl.py --no-vs
 ```
 
 All Python OpenGL examples accept mutually exclusive `--vsync` and
-`--no-vsync` flags. Omitting both leaves the platform default unchanged.
+`--no-vsync` flags. Omitting both leaves the platform default unchanged, except
+in `pathtracer_demo.py` (`tinyopengl3-pathtracer`), which turns VSYNC off unless
+given `--vsync`: the NVIDIA driver's default would cap it at the display's rate.
 The Wayland backend routes VSYNC requests through GLFW's EGL swap interval.
 Disabling it permits unpaced application rendering where supported, but cannot
 force the compositor to present asynchronously or enable visible tearing.
