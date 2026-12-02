@@ -1,8 +1,10 @@
 """NVRTC, CUDA's run-time compiler, which pytinyopengl3's path tracer compiles its kernels with.
 
-It comes with the CUDA toolkit, or from pip as NVIDIA's nvidia-cuda-nvrtc-cu12 package, which
-pip install "pytinydiffsim[cuda]" adds and pytinyopengl3 finds by itself. ensure() checks that NVRTC loads and,
-if it does not, asks whether to pip install that package:
+The wheels require the pytinydiffsim-cubins package, the kernels compiled for each GPU architecture of CUDA 13,
+which pytinyopengl3 finds by itself: NVRTC is needed only for other GPUs, for drivers older than CUDA 13, and for
+builds from source. It comes with the CUDA toolkit, or from pip as NVIDIA's nvidia-cuda-nvrtc-cu12 package, which
+pip install "pytinydiffsim[cuda]" adds and pytinyopengl3 finds by itself. ensure() checks that there is a cubin
+for the GPU or NVRTC loads and, if neither, asks whether to pip install that package:
 
     import pytinyopengl3_nvrtc
     if not pytinyopengl3_nvrtc.ensure():    # asks first (if there is a terminal to ask in)
@@ -64,10 +66,19 @@ def install():
     return False
 
 
-def ensure(ask=True):
-    """Whether NVRTC loads. If it does not: with ask and a terminal, asks whether to pip install
-    nvidia-cuda-nvrtc-cu12 and does, else says how to get NVRTC."""
-    if not error():
+def shipped(cuda_device=0):
+    """The cubin of the path tracer's kernels, compiled ahead of time, that it loads on the CUDA device without
+    NVRTC: its path in the pytinydiffsim-cubins package, which the wheels require (or its name, if built into
+    pytinyopengl3). An empty string if there is none."""
+    import pytinyopengl3
+    return pytinyopengl3.path_tracer_cubin(cuda_device) if hasattr(pytinyopengl3, "path_tracer_cubin") else ""
+
+
+def ensure(ask=True, cuda_device=0):
+    """Whether the path tracer has its kernels on the CUDA device: a cubin for its GPU (the wheels require the
+    pytinydiffsim-cubins package), or else NVRTC loads to compile them. If not: with ask and a terminal, asks
+    whether to pip install nvidia-cuda-nvrtc-cu12 and does, else says how to get NVRTC."""
+    if shipped(cuda_device) or not error():
         return True
     print(f"The path tracer needs NVRTC, CUDA's run-time compiler, which is not installed. It comes with the CUDA\n"
           f"toolkit, or from pip as {PACKAGE} (about 90 MB): pip install \"pytinydiffsim[cuda]\" adds it.",

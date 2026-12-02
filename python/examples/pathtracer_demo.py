@@ -1027,12 +1027,13 @@ def main():
 
     import pytinyopengl3 as p
     if not args.raster:
-        # NVRTC compiles the path tracer's kernels: if it is missing, offer to pip install it
+        # the path tracer's kernels: the wheels ship them compiled for the GPU, else NVRTC compiles them (if it is
+        # missing, offer to pip install it)
         try:
             import pytinyopengl3_nvrtc
         except ImportError:
             pytinyopengl3_nvrtc = None
-        if pytinyopengl3_nvrtc and not pytinyopengl3_nvrtc.ensure():
+        if pytinyopengl3_nvrtc and not pytinyopengl3_nvrtc.ensure(cuda_device=args.cuda_device):
             raise SystemExit("The path tracer needs NVRTC to compile its kernels (--raster rasterizes instead).")
     title = "TinyPathTracer"
     if args.headless:

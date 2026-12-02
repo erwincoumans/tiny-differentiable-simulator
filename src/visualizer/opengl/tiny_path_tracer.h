@@ -31,10 +31,15 @@
 // shadows) and a quad lamp. By default, a sun and a sky about the camera's up
 // axis.
 //
-// The kernels are compiled at run time with NVRTC (from the CUDA toolkit or
-// the nvidia-cuda-nvrtc package) and launched through the CUDA driver, both
-// loaded when first used; neither is needed to build. The compiled kernels
-// are cached in $TINY_PATH_TRACER_CACHE, or $XDG_CACHE_HOME/tinyopengl3, or
+// The kernels are launched through the CUDA driver, loaded when first used.
+// They come compiled ahead of time for each GPU architecture (cubins, see
+// tiny_path_tracer_kernels.h): the wheels require the pytinydiffsim-cubins
+// package, whose folder pytinyopengl3 passes to
+// tiny_path_tracer_set_cubin_dir, and a build can also have them built in.
+// Elsewhere, or for a GPU or a driver those do not serve, they are compiled at
+// run time with NVRTC (from the CUDA toolkit or the nvidia-cuda-nvrtc package,
+// also loaded when first used: neither is needed to build), once: they are
+// cached in $TINY_PATH_TRACER_CACHE, or $XDG_CACHE_HOME/tinyopengl3, or
 // ~/.cache/tinyopengl3. The CUDA device must be the one the OpenGL context
 // renders on (with CUDA_VISIBLE_DEVICES, its index among the visible ones).
 
@@ -46,6 +51,18 @@
 
 class TinyGLInstancingRenderer;
 struct TinyViewportTile;
+
+// A folder of cubins of the kernels, compiled ahead of time (such as the
+// pytinydiffsim-cubins package's), that the path tracer looks in before it
+// compiles them with NVRTC. Set it before creating a path tracer.
+void tiny_path_tracer_set_cubin_dir(const std::string& dir);
+
+// The cubin of the kernels, compiled ahead of time, that the path tracer
+// loads on a GPU of this compute capability (such as 120 for sm_120): its
+// name if it is built into the program, else its path in the cubin folder.
+// An empty string if there is none: the path tracer then compiles its kernels
+// with NVRTC.
+std::string tiny_path_tracer_shipped_cubin(int compute_capability);
 
 enum TinyPathTracerMaterial {
   TINY_MATERIAL_LAMBERTIAN = 0,

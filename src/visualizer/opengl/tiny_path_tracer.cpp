@@ -28,8 +28,7 @@
 
 #include "tiny_gl_instancing_renderer.h"
 #include "tiny_opengl_include.h"
-#include "tiny_path_tracer_cuda.h"
-#include "tiny_path_tracer_shared.h"
+#include "tiny_path_tracer_kernels.h"
 #include "../../utils/kernel_cuda_driver.hpp"
 #include "../../utils/kernel_nvrtc.hpp"
 
@@ -113,12 +112,27 @@ float halton(int index, int base) {
   return r;
 }
 
-unsigned long long fnv1a(const std::string& s, unsigned long long h = 1469598103934665603ull) {
-  for (unsigned char c : s) {
-    h ^= c;
-    h *= 1099511628211ull;
-  }
-  return h;
+// the file's content, or an empty string
+std::string read_file(const std::string& path) {
+  std::ifstream file(path, std::ios::binary);
+  if (!file) return "";
+  std::ostringstream content;
+  content << file.rdbuf();
+  return content.str();
+}
+
+// the existing file's full path (from / on Linux), or the path itself if that fails
+std::string absolute_path(const std::string& path) {
+#ifdef _WIN32
+  char full[_MAX_PATH];
+  return _fullpath(full, path.c_str(), _MAX_PATH) ? std::string(full) : path;
+#else
+  char* full = realpath(path.c_str(), nullptr);
+  if (!full) return path;
+  const std::string result(full);
+  free(full);
+  return result;
+#endif
 }
 
 std::string cache_dir() {
@@ -186,6 +200,46 @@ void main() {
 )";
 
 }  // namespace
+
+#ifdef TINY_PT_EMBEDDED_CUBINS
+extern const TinyPtEmbeddedCubin tiny_pt_embedded_cubins[];  // setup.py generates them
+#endif
+
+static std::string& cubin_dir() {
+  static std::string dir;
+  return dir;
+}
+
+void tiny_path_tracer_set_cubin_dir(const std::string& dir) { cubin_dir() = dir; }
+
+// a cubin of the kernels compiled ahead of time: built in, or a file in the cubin folder
+struct ShippedCubin {
+  const TinyPtEmbeddedCubin* embedded{nullptr};
+  std::string path;
+  std::string name() const { return embedded ? embedded->name : path; }
+};
+
+// the cubin for a GPU of this compute capability; none if neither
+static ShippedCubin shipped_cubin(int compute_capability) {
+  // a cubin runs on its architecture's major version, from its minor version up (sm_86 on 8.6 to 8.9)
+  for (int arch = compute_capability; arch >= compute_capability / 10 * 10; --arch) {
+    const std::string name = tiny_path_tracer_cubin_name(arch);
+#ifdef TINY_PT_EMBEDDED_CUBINS
+    for (const TinyPtEmbeddedCubin* c = tiny_pt_embedded_cubins; c->name; ++c) {
+      if (name == c->name && c->size > 0) return {c, ""};
+    }
+#endif
+    if (!cubin_dir().empty()) {
+      const std::string path = cubin_dir() + "/" + name;
+      if (std::ifstream(path, std::ios::binary)) return {nullptr, path};
+    }
+  }
+  return {};
+}
+
+std::string tiny_path_tracer_shipped_cubin(int compute_capability) {
+  return shipped_cubin(compute_capability).name();
+}
 
 struct TinyPathTracer::Impl {
   int device{0};
@@ -455,40 +509,77 @@ struct TinyPathTracer::Impl {
     reset();
   }
 
+  // Loads the kernels, and prints where from: a cubin compiled ahead of time, else NVRTC's cubin or PTX (the
+  // driver compiles that) from the cache, else compiled from source with NVRTC now.
   void load_module() {
-    std::string source = tiny_pt_shared_source;
-    source += "\n";
-    for (const char* piece : tiny_path_tracer_cuda_sources) source += piece;
+    const int cc = driver->compute_capability();
+    char gpu[48];
+    snprintf(gpu, sizeof(gpu), "GPU %d (sm_%d)", device, cc);
+    // a cubin compiled ahead of time, unless the driver cannot load it (older than the CUDA that compiled it)
+    const ShippedCubin cubin = shipped_cubin(cc);
+    if (!cubin.name().empty()) {
+      const std::string where = cubin.embedded ? std::string(cubin.embedded->name) + ", built in"
+                                               : absolute_path(cubin.path);
+      try {
+        const std::string file = cubin.embedded ? std::string() : read_file(cubin.path);
+        if (!cubin.embedded && file.size() < 2) throw std::runtime_error("it does not read");
+        module = driver->load_module(cubin.embedded ? static_cast<const void*>(cubin.embedded->data) : file.data());
+        printf("TinyPathTracer: %s loaded the precompiled cubin %s\n", gpu, where.c_str());
+        fflush(stdout);
+        return;
+      } catch (const std::exception& e) {
+        printf("TinyPathTracer: %s cannot load the precompiled cubin %s: %s\n", gpu, where.c_str(), e.what());
+      }
+    }
+    // else compiled with NVRTC, and cached
+    const std::string source = tiny_path_tracer_kernel_source();
+    const std::vector<std::string>& options = tiny_path_tracer_kernel_options();
     const Nvrtc* nvrtc_ = &Nvrtc::get();  // a static instance
     const Nvrtc& nvrtc = *nvrtc_;
-    const int cc = driver->compute_capability();
-    const std::vector<std::string> options = {"-DTINY_PATH_TRACER=1"};
+    const std::string nvrtc_name =
+        "NVRTC " + std::to_string(nvrtc.version() / 1000) + "." + std::to_string(nvrtc.version() % 1000 / 10);
     std::string key = std::to_string(cc) + "-" + std::to_string(nvrtc.version());
     for (const auto& o : options) key += o;
     char name[64];
-    snprintf(name, sizeof(name), "pathtracer-%016llx.bin", fnv1a(key, fnv1a(source)));
+    snprintf(name, sizeof(name), "pathtracer-%016llx.bin", tiny_pt_fnv1a(key, tiny_pt_fnv1a(source)));
     const std::string dir = cache_dir();
     const std::string path = dir.empty() ? std::string() : dir + "/" + name;
-    std::string image;
-    if (!path.empty()) {
-      std::ifstream file(path, std::ios::binary);
-      if (file) {
-        std::ostringstream content;
-        content << file.rdbuf();
-        image = content.str();
+    std::string image = path.empty() ? std::string() : read_file(path);
+    if (image.size() >= 2) {
+      // a cubin is an ELF file, PTX is text
+      if (image.compare(0, 4, "\x7f" "ELF") == 0) {
+        printf("TinyPathTracer: %s loaded the cubin %s compiled before, %s\n", gpu, nvrtc_name.c_str(),
+               absolute_path(path).c_str());
+      } else {
+        printf("TinyPathTracer: %s loaded the PTX %s compiled before, %s, which the driver compiles for sm_%d\n",
+               gpu, nvrtc_name.c_str(), absolute_path(path).c_str(), cc);
       }
-    }
-    if (image.size() < 2) {
+    } else {
+      printf("TinyPathTracer: %s %scompiling the kernels from source with %s, once (about a minute)\n", gpu,
+             cubin.name().empty() ? "has no precompiled cubin: " : "", nvrtc_name.c_str());
+      fflush(stdout);
+      const auto start = std::chrono::steady_clock::now();
       const Nvrtc::Result result = nvrtc.compile(source, "tiny_path_tracer.cu", cc, options);
+      const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
       image = result.image;
       if (result.is_ptx) image.push_back('\0');
+      bool cached = false;
       if (!path.empty() && make_dirs(dir)) {
         std::ofstream file(path + ".tmp", std::ios::binary);
         file.write(image.data(), std::streamsize(image.size()));
         file.close();
-        std::rename((path + ".tmp").c_str(), path.c_str());
+        cached = file && std::rename((path + ".tmp").c_str(), path.c_str()) == 0;
+      }
+      const std::string cached_in = cached ? ", cached in " + absolute_path(path) : std::string();
+      if (result.is_ptx) {
+        printf("TinyPathTracer: %s compiled the kernels to PTX for %s in %.0f s (%s has no sm_%d)%s; the driver "
+               "compiles that for sm_%d\n",
+               gpu, result.arch.c_str(), seconds, nvrtc_name.c_str(), cc, cached_in.c_str(), cc);
+      } else {
+        printf("TinyPathTracer: %s compiled the kernels to a cubin in %.0f s%s\n", gpu, seconds, cached_in.c_str());
       }
     }
+    fflush(stdout);
     module = driver->load_module(image.data());
   }
 

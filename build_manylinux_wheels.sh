@@ -12,6 +12,19 @@
 #   IMAGE       manylinux image                              default: quay.io/pypa/manylinux_2_28_<machine>
 #   CCACHE_DIR  compiler cache, kept between runs            default: tds-manylinux-ccache in $TMPDIR or /tmp
 #   DOCKER_ARGS more docker run options, such as --cpuset-cpus=0-21 to leave some cores free
+#   NVRTC_VERSION  the nvidia-cuda-nvrtc package (pip) that     default: 13.4.92
+#               compiles the path tracer's kernels
+#   CUBIN_ARCHS the GPU architectures they are compiled for   default: "75 80 86 89 90 100 110 120"
+#
+# The path tracer's CUDA kernels, compiled for each GPU architecture of CUDA 13 (cubins, 2.4 to 3.6 MB each), come
+# in a wheel of their own, pytinydiffsim-cubins (python/cubins_package), which the wheels require at their version,
+# so that pytinyopengl3 does not compile them at run time (about a minute). It is pure (py3-none-any): one wheel
+# serves every Python version and platform, so upload it once (twine upload --skip-existing, as the x86_64 and
+# aarch64 builds both make it). A cubin also runs on the later GPUs of its major version: sm_86 on 8.7, 8.8 and
+# 8.9, sm_100 on 10.3 and 10.7, sm_120 on 12.1. They compile at once, one process per architecture (about a minute:
+# one kernel takes most of it), before the Python versions, with NVRTC from pip: no CUDA toolkit or GPU is needed.
+# They are kept in the cache directory by NVRTC version and by a hash of the kernels' source, so that reruns
+# compile them only when the kernels change.
 #
 # The wheels hold every extension setup.py builds, pytinydiffsim_ad and pytinykernels too, so the CppAD and
 # CppADCodeGen submodules must be checked out (git submodule update --init third_party/CppAD
@@ -85,11 +98,70 @@ if [[ "${1:-}" == --build ]]; then
   fi
   rm -rf /work/dist /work/wheelhouse /work/logs
   mkdir -p "$HOME" /work/dist /work/wheelhouse /work/logs
+
+  # The path tracer's cubins (see the top), staged in a copy of the pytinydiffsim-cubins package, which the wheels
+  # require (setup.py, $PYTINYDIFFSIM_REQUIRE_CUBINS) and which is built after them, at their version.
+  first_py=${PYTHONS%% *}
+  nvrtc_dir=/ccache/nvrtc/$NVRTC_VERSION-$(uname -m)
+  if [[ ! -f $nvrtc_dir/.complete ]]; then
+    echo "=== installing nvidia-cuda-nvrtc==$NVRTC_VERSION"
+    rm -rf "$nvrtc_dir"
+    "/opt/python/$first_py-$first_py/bin/python" -m pip install -q --disable-pip-version-check --no-deps \
+      --target "$nvrtc_dir" "nvidia-cuda-nvrtc==$NVRTC_VERSION"
+    touch "$nvrtc_dir/.complete"
+  fi
+  nvrtc=$(find "$nvrtc_dir/nvidia" -name 'libnvrtc.so.*' ! -name '*builtins*' | sort | tail -1)
+  g++ -std=c++17 -O2 -I/work/src/src /work/src/src/visualizer/opengl/tools/tiny_path_tracer_cubins.cpp \
+    -o /work/tiny_path_tracer_cubins -ldl
+  cubins=/ccache/pathtracer-cubins/$NVRTC_VERSION
+  mkdir -p "$cubins"
+  echo "=== the path tracer's cubins for $CUBIN_ARCHS (NVRTC $NVRTC_VERSION), all at once, from $(date +%T)"
+  printf '%s\n' $CUBIN_ARCHS |
+    TDS_NVRTC_LIBRARY=$nvrtc xargs -P "$(wc -w <<< "$CUBIN_ARCHS")" -I{} /work/tiny_path_tracer_cubins "$cubins" {}
+  rm -rf /work/cubins-package
+  cp -r /work/src/python/cubins_package /work/cubins-package
+  cubin_names=()
+  for arch in $CUBIN_ARCHS; do
+    cubin_names+=("$(/work/tiny_path_tracer_cubins --name "$arch")")
+    cp "$cubins/${cubin_names[-1]}" /work/cubins-package/pytinydiffsim_cubins/
+  done
+  export PYTINYDIFFSIM_REQUIRE_CUBINS=1
+
   echo "=== $PYTHONS, $JOBS at a time, from $(date +%T)"
   printf '%s\n' $PYTHONS | xargs -P "$JOBS" -I{} "$0" --build-one {}
   for whl in /work/dist/*.whl; do
     auditwheel repair "$whl" --plat "$PLAT" -w /work/wheelhouse
   done
+  # the cubins' wheel, at the wheels' version
+  wheels=(/work/wheelhouse/pytinydiffsim-*.whl)
+  version=$(basename "${wheels[0]}" | cut -d- -f2)
+  if PYTINYDIFFSIM_VERSION=$version "/opt/python/$first_py-$first_py/bin/pip" wheel -v --no-deps \
+      -w /work/wheelhouse /work/cubins-package > /work/logs/cubins.log 2>&1; then
+    echo "=== pytinydiffsim-cubins $version built"
+  else
+    echo "=== pytinydiffsim-cubins FAILED, the end of logs/cubins.log:"
+    tail -40 /work/logs/cubins.log
+    exit 1
+  fi
+  # it has a cubin for each architecture, and each wheel requires it
+  "/opt/python/$first_py-$first_py/bin/python" - "$version" "${cubin_names[@]}" <<'EOF'
+import glob, os, sys, zipfile
+version, names = sys.argv[1], sys.argv[2:]
+cubins = glob.glob(f"/work/wheelhouse/pytinydiffsim_cubins-{version}-py3-none-any.whl")
+if len(cubins) != 1:
+    sys.exit(f"there is no pytinydiffsim_cubins-{version}-py3-none-any.whl")
+missing = sorted(set("pytinydiffsim_cubins/" + n for n in names) - set(zipfile.ZipFile(cubins[0]).namelist()))
+if missing:
+    sys.exit(f"{os.path.basename(cubins[0])} lacks {' '.join(missing)}")
+print(f"{os.path.basename(cubins[0])}: {len(names)} cubins, {os.path.getsize(cubins[0]) / 1e6:.1f} MB")
+requirement = f"Requires-Dist: pytinydiffsim-cubins=={version}"
+for whl in sorted(glob.glob("/work/wheelhouse/pytinydiffsim-*.whl")):
+    z = zipfile.ZipFile(whl)
+    metadata = z.read(next(n for n in z.namelist() if n.endswith(".dist-info/METADATA"))).decode()
+    if requirement not in metadata.splitlines():
+        sys.exit(f"{os.path.basename(whl)} does not require pytinydiffsim-cubins=={version}")
+    print(f"{os.path.basename(whl)}: {os.path.getsize(whl) / 1e6:.1f} MB, requires pytinydiffsim-cubins=={version}")
+EOF
   if command -v ccache >/dev/null; then ccache -s; fi
   exit 0
 fi
@@ -102,6 +174,8 @@ PLAT=manylinux_2_28_$MACHINE
 IMAGE=${IMAGE:-quay.io/pypa/$PLAT}
 PYTHONS=${PYTHONS:-cp311 cp312 cp313 cp314}
 JOBS=${JOBS:-$(wc -w <<< "$PYTHONS")}
+NVRTC_VERSION=${NVRTC_VERSION:-13.4.92}
+CUBIN_ARCHS=${CUBIN_ARCHS:-75 80 86 89 90 100 110 120}
 WORK=${WORK_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/tds-manylinux.XXXXXX")}
 CCACHE=${CCACHE_DIR:-${TMPDIR:-/tmp}/tds-manylinux-ccache}
 SUBMODULES=(third_party/CppAD third_party/CppADCodeGen)
@@ -128,7 +202,7 @@ cp "$SCRIPT" "$WORK/build_manylinux_wheels.sh"
 echo "building $PYTHONS for $PLAT"
 # shellcheck disable=SC2086
 docker run --rm ${DOCKER_ARGS:-} -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
-  -e PYTHONS="$PYTHONS" -e JOBS="$JOBS" -e PLAT="$PLAT" \
+  -e PYTHONS="$PYTHONS" -e JOBS="$JOBS" -e PLAT="$PLAT" -e NVRTC_VERSION="$NVRTC_VERSION" -e CUBIN_ARCHS="$CUBIN_ARCHS" \
   -v "$WORK:/work" -v "$CCACHE:/ccache" \
   "$IMAGE" /work/build_manylinux_wheels.sh --in-container
 

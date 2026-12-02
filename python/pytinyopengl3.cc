@@ -45,6 +45,7 @@
 #include "visualizer/opengl/tiny_path_tracer.h"
 #include "visualizer/opengl/tiny_path_tracer_panel.h"
 #include "visualizer/opengl/tiny_obj_shapes.h"
+#include "utils/kernel_cuda_driver.hpp"
 #include "utils/kernel_nvrtc.hpp"
 
 using namespace TINY;
@@ -352,6 +353,14 @@ if not _os.environ.get("TDS_NVRTC_LIBRARY"):
   } catch (...) {
   }
 
+  // The path tracer's kernels compiled ahead of time for each GPU architecture (cubins), from the
+  // pytinydiffsim-cubins package, which the wheels require: then it need not compile them with NVRTC.
+  try {
+    tiny_path_tracer_set_cubin_dir(
+        py::module_::import("pytinydiffsim_cubins").attr("directory")().cast<std::string>());
+  } catch (...) {
+  }
+
   m.def("nvrtc_error", []() -> std::string {
           try {
             tds::Nvrtc::get();
@@ -369,6 +378,21 @@ if not _os.environ.get("TDS_NVRTC_LIBRARY"):
           }
         },
         "the NVRTC library the path tracer uses, or an empty string if none loads");
+  m.def("path_tracer_cubin", [](int cuda_device, int compute_capability) -> std::string {
+          try {
+            if (compute_capability <= 0) {
+              compute_capability = tds::CudaDriver::get(cuda_device).compute_capability();
+            }
+            return tiny_path_tracer_shipped_cubin(compute_capability);
+          } catch (const std::exception&) {
+            return std::string();
+          }
+        },
+        py::arg("cuda_device") = 0, py::arg("compute_capability") = 0,
+        "the cubin of the path tracer's kernels, compiled ahead of time, that it loads on this CUDA device (or on a "
+        "GPU of this compute capability, such as 120 for sm_120): its path in the pytinydiffsim-cubins package, "
+        "which the wheels require (or its name, if built in). An empty string if there is none: the path tracer "
+        "then compiles its kernels with NVRTC");
 
   m.doc() = R"pbdoc(
         tiny opengl3 graphics engine python binding
