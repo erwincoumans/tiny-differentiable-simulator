@@ -42,6 +42,23 @@
 //                 links (the poses of the links at next_state)
 // The engine can build the contact rows of the links from dof_axis and the
 // response of the bodies to their impulses from factor.
+//
+// With the solver "slots" (WorldSpec::solver), the contacts are an input of
+// the step: each contact slot (WorldSpec::ContactSlot) of a body is a
+// manifold of a link with a static surface, of up to P points, found by
+// another engine or filled by the user, and the step solves them, the body's
+// loop closures (WorldSpec::Loop) and its dynamics as Metamorphysics solves a
+// robot's manifolds (the soft step of Box2D v3), see step_slots:
+//   step: state, control, contacts, impulses -> next_state, impulses_next,
+//         links (the poses at next_state), dof_axis (see write_dof_axes)
+// contacts, per slot (contacts_dim() in all): the normal (x, y, z, world,
+//   from the surface toward the link), the friction coefficient, then per
+//   point: its world position at the step's start (x, y, z), its separation
+//   along the normal (negative: overlapping) and whether it is in use (1, 0).
+// impulses, the accumulated impulses of the warm start (impulses_dim()):
+//   per slot the P normal impulses, the two friction impulses at the friction
+//   centre (along perp(normal) and normal x perp(normal)... see step_slots)
+//   and the twist impulse, then per body its loops' row impulses.
 
 #include <algorithm>
 #include <array>
@@ -132,6 +149,25 @@ class WorldModel {
     // the degrees of freedom that move each link (index link + 1, the base
     // is -1), ancestors first
     std::vector<std::vector<int>> link_dofs;
+    // a clamped PD keeps its implicit inertia (WorldSpec::Control)
+    bool clamp_implicit{false};
+    // loop closures (WorldSpec::Loop), their links' indices (-1: the base)
+    struct LoopClosure {
+      int link_a, link_b, num_rows;
+      std::array<double, 3> anchor_a, anchor_b, axis_a, axis_b;
+    };
+    std::vector<LoopClosure> loops;
+    // the loops' rows in use, (loop, row), and those left out (see
+    // choose_loop_rows), and where their impulses are
+    std::vector<std::pair<int, int>> loop_rows;
+    std::vector<std::pair<int, int>> dropped_loop_rows;
+    int loop_impulse_offset{0};
+    // contact slots (solver "slots"): link, points, offsets in contacts and
+    // impulses
+    struct Slot {
+      int link, points, contact_offset, impulse_offset;
+    };
+    std::vector<Slot> slots;
 
     int control_dim() const {
       const int n = static_cast<int>(actuated_links.size());
@@ -173,15 +209,22 @@ class WorldModel {
     world.set_gravity(Vector3(Algebra::from_double(spec.gravity[0]),
                               Algebra::from_double(spec.gravity[1]),
                               Algebra::from_double(spec.gravity[2])));
-    if (spec.has_ground && !external_contacts()) add_ground();
+    if (spec.has_ground && !external_contacts() && !slots_mode()) add_ground();
     for (const auto& body_spec : spec.bodies) add_body(body_spec);
     assign_offsets();
-    if (!external_contacts()) find_geometry_pairs();
+    if (!external_contacts() && !slots_mode()) find_geometry_pairs();
     setup_factorization();
+    assign_slot_offsets();
   }
 
   // whether another engine solves the contacts, see above
   bool external_contacts() const { return spec.solver == "external"; }
+  // whether the contacts are inputs of the step (solver "slots"), see above
+  bool slots_mode() const { return spec.solver == "slots"; }
+  // the floats of a contact slot of P points in contacts, see above
+  static int slot_floats(int points) { return 4 + 5 * points; }
+  int contacts_dim() const { return contacts_dim_; }
+  int impulses_dim() const { return impulses_dim_; }
 
   WorldModel(const WorldModel&) = delete;
   WorldModel& operator=(const WorldModel&) = delete;
@@ -610,6 +653,563 @@ class WorldModel {
     write_links(links);
   }
 
+  // ---- The solver "slots" ------------------------------------------------
+
+  // A damped spring of `hertz` and damping ratio zeta for a step h: Box2D
+  // v3's b2MakeSoft (Metamorphysics' makeSoft).
+  struct Softness {
+    double bias_rate{0}, mass_scale{0}, impulse_scale{0};
+  };
+  static Softness make_soft(double hertz, double zeta, double h) {
+    Softness s;
+    if (hertz == 0) return s;
+    const double omega = 2 * M_PI * hertz;
+    const double a1 = 2 * zeta + h * omega;
+    const double a2 = h * omega * a1;
+    const double a3 = 1 / (1 + a2);
+    s.bias_rate = omega / a1;
+    s.mass_scale = a2 * a3;
+    s.impulse_scale = a3;
+    return s;
+  }
+
+  // The world motion vectors of the degrees of freedom of a body after
+  // forward kinematics, as write_dof_axes: angular w and linear v (at the
+  // world origin), so that a point p of a link moves with the sum of
+  // (v + w x p) qd(i) over link_dofs.
+  void dof_axes(const Body& b, std::vector<Vector3>& w,
+                std::vector<Vector3>& v) const {
+    MultiBody& mb = *b.mb;
+    const int n = mb.dof_qd();
+    w.assign(n, Algebra::zero3());
+    v.assign(n, Algebra::zero3());
+    if (mb.is_floating()) {
+      const Vector3 x = mb.base_X_world().translation;
+      for (int k = 0; k < 3; ++k) {
+        Vector3 e = Algebra::zero3();
+        e[k] = Algebra::one();
+        w[k] = e;
+        v[k] = Algebra::cross(x, e);
+        v[3 + k] = e;
+      }
+    }
+    for (const auto& link : mb) {
+      if (link.joint_type == JOINT_FIXED) continue;
+      if (link.joint_type == JOINT_SPHERICAL) {
+        throw std::runtime_error(
+            "WorldModel: spherical joints are not supported with the solver "
+            "\"slots\".");
+      }
+      const tds::MotionVector<Algebra> s = link.X_world.apply_inverse(link.S);
+      w[link.qd_index] = s.top;
+      v[link.qd_index] = s.bottom;
+    }
+  }
+
+  const Transform& link_transform(const Body& b, int link) const {
+    return link < 0 ? b.mb->base_X_world() : b.mb->links()[link].X_world;
+  }
+
+  static Vector3 vec3(const std::array<double, 3>& a) {
+    return Vector3(Algebra::from_double(a[0]), Algebra::from_double(a[1]),
+                   Algebra::from_double(a[2]));
+  }
+
+  // A loop at the links' poses now: its anchors, both axes and the two
+  // directions perpendicular to A's axis (Bullet's btPlaneSpace1, as
+  // Metamorphysics' loopFrame).
+  struct LoopFrame {
+    Vector3 pa, pb, xa, xb, u1, u2;
+  };
+  LoopFrame loop_frame(const Body& b,
+                       const typename Body::LoopClosure& l) const {
+    const Transform& ta = link_transform(b, l.link_a);
+    const Transform& tb = link_transform(b, l.link_b);
+    LoopFrame f;
+    f.pa = ta.apply(vec3(l.anchor_a));
+    f.pb = tb.apply(vec3(l.anchor_b));
+    f.xa = ta.rotation * vec3(l.axis_a);
+    f.xb = tb.rotation * vec3(l.axis_b);
+    const Vector3& a = f.xa;
+    const Scalar zero = Algebra::zero(), one = Algebra::one();
+    const Scalar tiny = Algebra::from_double(1e-30);
+    const Scalar big = where_gt(a[2] * a[2], Algebra::from_double(0.5), one,
+                                zero);
+    const Scalar k1 = one / Algebra::sqrt(a[1] * a[1] + a[2] * a[2] + tiny);
+    const Scalar k2 = one / Algebra::sqrt(a[0] * a[0] + a[1] * a[1] + tiny);
+    const Vector3 u1a(zero, -a[2] * k1, a[1] * k1);
+    const Vector3 u1b(-a[1] * k2, a[0] * k2, zero);
+    f.u1 = u1a * big + u1b * (one - big);
+    f.u2 = Algebra::cross(a, f.u1);
+    return f;
+  }
+
+  // Row k of a loop, as Metamorphysics' loopRow: k < 3 holds the anchors
+  // together along u1, u2 and A's axis, a hinge's rows 3 and 4 keep the axes
+  // aligned (angular about u1, u2). Its direction, whether it is angular,
+  // and its position error C (dC/dt = J qd for J = J_A - J_B).
+  static void loop_row(const LoopFrame& f, int k, Vector3& direction,
+                       bool& twist, Scalar& error) {
+    if (k < 3) {
+      direction = k == 0 ? f.u1 : k == 1 ? f.u2 : f.xa;
+      twist = false;
+      error = Algebra::dot(f.pa - f.pb, direction);
+    } else {
+      direction = k == 3 ? f.u1 : f.u2;
+      twist = true;
+      error = Algebra::dot(Algebra::cross(f.xb, f.xa), direction);
+    }
+  }
+
+  // MMP's perp: a unit vector perpendicular to the unit vector a
+  static Vector3 perp(const Vector3& a) {
+    const Scalar zero = Algebra::zero(), one = Algebra::one();
+    const Scalar big = where_gt(a[0] * a[0], Algebra::from_double(0.25), one,
+                                zero);
+    const Vector3 p = Vector3(a[1], -a[0], zero) * big +
+                      Vector3(zero, a[2], -a[1]) * (one - big);
+    return p * (one / Algebra::sqrt(Algebra::dot(p, p) +
+                                    Algebra::from_double(1e-30)));
+  }
+
+  // The rows of the loops in use (left out: a row whose Jacobian is below
+  // Soft::loop_min_norm2 at the initial state, such as the rows across the
+  // plane of a planar linkage that a hinge's rows would hold). For the double
+  // model; the traced model copies them (copy_loop_rows).
+  void choose_loop_rows() {
+    const std::vector<double> state = default_state();
+    set_state(state.data());
+    for (auto& b : bodies) {
+      if (b.is_ground || b.loops.empty()) continue;
+      MultiBody& mb = *b.mb;
+      tds::forward_kinematics(mb, mb.q(), mb.qd());
+      std::vector<Vector3> aw, av;
+      dof_axes(b, aw, av);
+      b.loop_rows.clear();
+      b.dropped_loop_rows.clear();
+      for (int l = 0; l < static_cast<int>(b.loops.size()); ++l) {
+        const auto& loop = b.loops[l];
+        const LoopFrame f = loop_frame(b, loop);
+        for (int k = 0; k < loop.num_rows; ++k) {
+          Vector3 d;
+          bool twist;
+          Scalar error;
+          loop_row(f, k, d, twist, error);
+          std::vector<double> J(mb.dof_qd(), 0.);
+          for (int side = 0; side < 2; ++side) {
+            const int link = side ? loop.link_b : loop.link_a;
+            const Vector3 p = side ? f.pb : f.pa;
+            for (int i : link_dofs(b, link)) {
+              const double x = twist
+                  ? Algebra::dot(d, aw[i])
+                  : Algebra::dot(d, av[i] + Algebra::cross(aw[i], p));
+              J[i] += side ? -x : x;
+            }
+          }
+          double norm2 = 0;
+          for (double x : J) norm2 += x * x;
+          (norm2 >= spec.soft.loop_min_norm2 ? b.loop_rows : b.dropped_loop_rows)
+              .push_back({l, k});
+        }
+      }
+    }
+    assign_slot_offsets();
+  }
+
+  template <typename Other>
+  void copy_loop_rows(const WorldModel<Other>& other) {
+    for (size_t i = 0; i < bodies.size(); ++i) {
+      bodies[i].loop_rows = other.bodies[i].loop_rows;
+      bodies[i].dropped_loop_rows = other.bodies[i].dropped_loop_rows;
+    }
+    assign_slot_offsets();
+  }
+
+  // Contacts at which the step is traced: every slot's normal up, friction
+  // 1, its points not in use.
+  std::vector<double> trace_contacts() const {
+    std::vector<double> c(contacts_dim_, 0.);
+    for (const auto& b : bodies) {
+      for (const auto& slot : b.slots) {
+        double* x = c.data() + slot.contact_offset;
+        x[2] = 1;
+        x[3] = 1;
+        for (int k = 0; k < slot.points; ++k) x[4 + 5 * k + 3] = 1;
+      }
+    }
+    return c;
+  }
+
+  // A time step of the solver "slots": Metamorphysics' step of a robot with
+  // one sub-step (MMP_GpuPgsContactSolverCUDA's manifold model,
+  // MMP_ArticulationKernelsCUDA's robot rows and loops), with the contact
+  // manifolds of the slots:
+  //   1. the unconstrained velocities (implicit PD, forward dynamics),
+  //   2. the rows at the step's start: per slot a normal row per point (the
+  //      point moves with its link), two friction rows at the manifold's
+  //      weighted friction centre and a twist row about the normal; per body
+  //      its loops' rows, factored as one block (an exact projection),
+  //   3. warm start: the accumulated impulses applied,
+  //   4. push: the normal rows soft (or speculative, rigid with bias s / dt,
+  //      for points apart), no friction; the loops rigid with a Baumgarte
+  //      bias,
+  //   5. the positions integrated, and the loops' Gauss-Newton position step,
+  //   6. relax: the normal rows rigid at the separation now, then the twist
+  //      and the friction (clamped to the disc of friction times the normal
+  //      impulses), then the loops, rigid.
+  void step_slots(const Scalar* state, const Scalar* control,
+                  const Scalar* contacts, const Scalar* impulses,
+                  Scalar* next_state, Scalar* impulses_next, Scalar* links,
+                  Scalar* dof_axis) {
+    set_state(state);
+    dynamics(control);
+    for (auto& b : bodies) {
+      if (b.is_ground || b.mb->dof_qd() == 0) continue;
+      step_slots_body(b, contacts, impulses, impulses_next);
+    }
+    get_state(next_state);
+    write_links(links);
+    for (const auto& b : bodies) {
+      if (!b.is_ground && b.mb->dof_qd() > 0) write_dof_axes(b, dof_axis);
+    }
+  }
+
+ private:
+  using Row = std::vector<Scalar>;
+
+  void step_slots_body(Body& b, const Scalar* contacts, const Scalar* impulses,
+                       Scalar* impulses_next) {
+    MultiBody& mb = *b.mb;
+    const int n = mb.dof_qd();
+    const Scalar zero = Algebra::zero(), one = Algebra::one();
+    auto c = [](double x) { return Algebra::from_double(x); };
+    const auto& soft = spec.soft;
+    const double h = spec.dt;
+    const double hertz = std::min(soft.hertz, 0.125 / h);
+    // the surface (the ground) is static: twice as stiff, half as damped
+    const Softness st = make_soft(2 * hertz, 0.5 * soft.damping_ratio, h);
+    const double speculative = 4 * soft.linear_slop;
+    const Scalar inv_h = one / dt;
+    const Scalar tiny = c(1e-30);
+
+    // the mass matrix with the implicit PD's inertia, M = L^T D L
+    MatrixX mass(n, n);
+    mass_matrix(mb, &mass);
+    Row factor(b.factor_size);
+    factorize(b, mass, factor.data());
+    auto response = [&](const Row& J) {
+      Row w = J;
+      solve(b, factor.data(), w.data());
+      return w;
+    };
+    auto dotn = [&](const Row& a, const Row& x) {
+      Scalar sum = zero;
+      for (int k = 0; k < n; ++k) sum += a[k] * x[k];
+      return sum;
+    };
+    Row qd(n);
+    for (int k = 0; k < n; ++k) qd[k] = mb.qd(k);
+    auto apply = [&](const Row& w, const Scalar& impulse) {
+      for (int k = 0; k < n; ++k) qd[k] += w[k] * impulse;
+    };
+    auto inverse = [&](const Scalar& k) {
+      return where_gt(k, c(1e-12), one / (k + tiny), zero);
+    };
+    std::vector<Vector3> aw, av;
+    dof_axes(b, aw, av);  // at the step's start
+    auto point_row = [&](int link, const Vector3& p, const Vector3& d) {
+      Row J(n, zero);
+      for (int k : link_dofs(b, link)) {
+        J[k] = Algebra::dot(d, av[k] + Algebra::cross(aw[k], p));
+      }
+      return J;
+    };
+    auto angular_row = [&](int link, const Vector3& d) {
+      Row J(n, zero);
+      for (int k : link_dofs(b, link)) J[k] = Algebra::dot(d, aw[k]);
+      return J;
+    };
+
+    // the contact manifolds' rows
+    struct Manifold {
+      int link{0}, points{0};
+      Vector3 normal;
+      Scalar mu, any;
+      std::vector<Vector3> anchor, start;
+      Row s0, active, lever, mass_n, lambda;
+      std::vector<Row> Jn, Wn;
+      Row Jt1, Jt2, Wt1, Wt2, Jtw, Wtw;
+      Scalar K11, K12, K22, mass_tw, t1, t2, tw;
+    };
+    std::vector<Manifold> manifolds(b.slots.size());
+    for (size_t m = 0; m < b.slots.size(); ++m) {
+      const auto& slot = b.slots[m];
+      Manifold& f = manifolds[m];
+      const Scalar* x = contacts + slot.contact_offset;
+      const Scalar* acc = impulses + slot.impulse_offset;
+      f.link = slot.link;
+      f.points = slot.points;
+      f.normal = Vector3(x[0], x[1], x[2]);
+      f.mu = x[3];
+      const Transform& X = link_transform(b, slot.link);
+      Vector3 center = Algebra::zero3();
+      Scalar total_weight = zero, count = zero;
+      for (int k = 0; k < slot.points; ++k) {
+        const Scalar* p = x + 4 + 5 * k;
+        const Vector3 point(p[0], p[1], p[2]);
+        f.start.push_back(point);
+        f.anchor.push_back(X.apply_inverse(point));
+        f.s0.push_back(p[3]);
+        f.active.push_back(p[4]);
+        count += p[4];
+        // friction weight (MMP): clamp(2 - s / (4 slop), 1e-10, 1)
+        const Scalar weight =
+            p[4] * Algebra::min(Algebra::max(c(2) - p[3] / c(speculative),
+                                             c(1e-10)),
+                                one);
+        center += point * weight;
+        total_weight += weight;
+      }
+      f.any = where_gt(count, c(0.5), one, zero);
+      center = center * (one / (total_weight + tiny));
+      const Vector3 t1 = perp(f.normal);
+      const Vector3 t2 = Algebra::cross(t1, f.normal);
+      for (int k = 0; k < slot.points; ++k) {
+        // the lever arm of the twist friction, within the surface's plane
+        Vector3 d = f.start[k] - center;
+        d = d - f.normal * Algebra::dot(d, f.normal);
+        f.lever.push_back(f.active[k] * c(soft.twist_friction) *
+                          Algebra::sqrt(Algebra::dot(d, d) + tiny));
+        Row J = point_row(slot.link, f.start[k], f.normal);
+        for (auto& v : J) v = v * f.active[k];
+        Row W = response(J);
+        f.mass_n.push_back(inverse(dotn(J, W)));
+        f.Jn.push_back(J);
+        f.Wn.push_back(W);
+        f.lambda.push_back(f.active[k] * acc[k]);
+      }
+      f.Jt1 = point_row(slot.link, center, t1);
+      f.Jt2 = point_row(slot.link, center, t2);
+      f.Wt1 = response(f.Jt1);
+      f.Wt2 = response(f.Jt2);
+      const Scalar k11 = dotn(f.Jt1, f.Wt1), k22 = dotn(f.Jt2, f.Wt2);
+      const Scalar k12 = dotn(f.Jt1, f.Wt2);
+      const Scalar det = k11 * k22 - k12 * k12;
+      const Scalar inv_det = inverse(det);
+      f.K11 = inv_det * k22;
+      f.K12 = -inv_det * k12;
+      f.K22 = inv_det * k11;
+      f.Jtw = angular_row(slot.link, f.normal);
+      f.Wtw = response(f.Jtw);
+      f.mass_tw = inverse(dotn(f.Jtw, f.Wtw));
+      f.t1 = f.any * acc[slot.points];
+      f.t2 = f.any * acc[slot.points + 1];
+      f.tw = f.any * acc[slot.points + 2];
+    }
+
+    // the loops' rows and their block A = J M^-1 J^T, factored A = L L^T
+    // (Metamorphysics' loopRowsKernel: the diagonal scaled by 1 +
+    // regularization, a row whose pivot falls below loop_pivot times its
+    // diagonal, or whose Jacobian vanishes, left out)
+    const int R = static_cast<int>(b.loop_rows.size());
+    std::vector<Row> JL(R), WL(R);
+    Row keep(R), loop_x(R);
+    for (int i = 0; i < R; ++i) {
+      const auto [l, k] = b.loop_rows[i];
+      const auto& loop = b.loops[l];
+      const LoopFrame f = loop_frame(b, loop);
+      Vector3 d;
+      bool twist;
+      Scalar error;
+      loop_row(f, k, d, twist, error);
+      Row J = twist ? angular_row(loop.link_a, d)
+                    : point_row(loop.link_a, f.pa, d);
+      const Row Jb = twist ? angular_row(loop.link_b, d)
+                           : point_row(loop.link_b, f.pb, d);
+      for (int j = 0; j < n; ++j) J[j] -= Jb[j];
+      JL[i] = J;
+      WL[i] = response(J);
+      keep[i] = where_gt(dotn(J, J), c(soft.loop_min_norm2), one, zero) *
+                where_gt(dotn(J, WL[i]), zero, one, zero);
+    }
+    Row L(R * R, zero);
+    for (int i = 0; i < R; ++i) {
+      for (int j = 0; j <= i; ++j) {
+        Scalar a = keep[i] * keep[j] * dotn(JL[i], WL[j]);
+        if (i == j) a += one - keep[i];
+        L[i * R + j] = a;
+      }
+    }
+    for (int j = 0; j < R; ++j) {
+      const Scalar diag = L[j * R + j];
+      Scalar sum = diag * c(1 + soft.loop_regularization);
+      for (int k = 0; k < j; ++k) sum -= L[j * R + k] * L[j * R + k];
+      keep[j] = keep[j] * where_gt(sum, c(soft.loop_pivot) * diag, one, zero);
+      const Scalar d = where_gt(keep[j], c(0.5),
+                                Algebra::sqrt(Algebra::max(sum, tiny)), one);
+      for (int i = j + 1; i < R; ++i) {
+        Scalar v = L[i * R + j];
+        for (int k = 0; k < j; ++k) v -= L[i * R + k] * L[j * R + k];
+        L[i * R + j] = keep[j] * (v / d);
+      }
+      for (int k = 0; k < j; ++k) L[j * R + k] = keep[j] * L[j * R + k];
+      L[j * R + j] = d;
+    }
+    // x = A^-1 rhs for the rows kept
+    auto solve_block = [&](Row x) {
+      for (int i = 0; i < R; ++i) {
+        Scalar sum = x[i];
+        for (int k = 0; k < i; ++k) sum -= L[i * R + k] * x[k];
+        x[i] = sum / L[i * R + i];
+      }
+      for (int i = R - 1; i >= 0; --i) {
+        Scalar sum = x[i];
+        for (int k = i + 1; k < R; ++k) sum -= L[k * R + i] * x[k];
+        x[i] = keep[i] * (sum / L[i * R + i]);
+      }
+      return x;
+    };
+    auto loop_errors = [&]() {
+      Row C(R);
+      for (int i = 0; i < R; ++i) {
+        const auto [l, k] = b.loop_rows[i];
+        const LoopFrame f = loop_frame(b, b.loops[l]);
+        Vector3 d;
+        bool twist;
+        loop_row(f, k, d, twist, C[i]);
+      }
+      return C;
+    };
+    const Row C0 = loop_errors();
+    for (int i = 0; i < R; ++i) {
+      loop_x[i] = keep[i] * impulses[b.loop_impulse_offset + i];
+    }
+    auto solve_loops = [&](bool push) {
+      if (R == 0) return;
+      Row rhs(R);
+      for (int i = 0; i < R; ++i) {
+        Scalar v = dotn(JL[i], qd);
+        if (push) v += c(soft.loop_erp) * inv_h * C0[i];
+        rhs[i] = -keep[i] * v;
+      }
+      const Row x = solve_block(rhs);
+      for (int i = 0; i < R; ++i) {
+        apply(WL[i], x[i]);
+        loop_x[i] += x[i];
+      }
+    };
+
+    // warm start
+    for (auto& f : manifolds) {
+      for (int k = 0; k < f.points; ++k) apply(f.Wn[k], f.lambda[k]);
+      apply(f.Wt1, f.t1);
+      apply(f.Wt2, f.t2);
+      apply(f.Wtw, f.tw);
+    }
+    for (int i = 0; i < R; ++i) apply(WL[i], loop_x[i]);
+
+    // push: soft normals (speculative points rigid), the loops
+    for (auto& f : manifolds) {
+      for (int k = 0; k < f.points; ++k) {
+        const Scalar s = f.s0[k];
+        const Scalar vn = dotn(f.Jn[k], qd);
+        const Scalar spec_point = where_gt(s, zero, one, zero);
+        const Scalar soft_bias =
+            Algebra::max(c(st.mass_scale * st.bias_rate) * s,
+                         c(-soft.contact_speed));
+        const Scalar bias = spec_point * s * inv_h + (one - spec_point) *
+                            soft_bias;
+        const Scalar mass_scale = spec_point + (one - spec_point) *
+                                  c(st.mass_scale);
+        const Scalar impulse_scale = (one - spec_point) * c(st.impulse_scale);
+        const Scalar old = f.lambda[k];
+        const Scalar delta = -f.mass_n[k] * (mass_scale * vn + bias) -
+                             impulse_scale * old;
+        const Scalar impulse = Algebra::max(old + delta, zero);
+        f.lambda[k] = impulse;
+        apply(f.Wn[k], impulse - old);
+      }
+    }
+    solve_loops(true);
+
+    // the positions, then the loops' position step (the velocities stay)
+    for (int k = 0; k < n; ++k) mb.qd(k) = qd[k];
+    tds::integrate_euler(mb, dt);
+    tds::forward_kinematics(mb, mb.q(), mb.qd());
+    if (soft.post_stabilization && R > 0) {
+      const Row C = loop_errors();
+      Row rhs(R);
+      for (int i = 0; i < R; ++i) rhs[i] = -keep[i] * C[i];
+      const Row y = solve_block(rhs);
+      Row dq(n, zero);
+      for (int i = 0; i < R; ++i) {
+        for (int k = 0; k < n; ++k) dq[k] += WL[i][k] * y[i];
+      }
+      for (int k = 0; k < n; ++k) mb.qd(k) = dq[k];
+      tds::integrate_euler(mb, one);
+      for (int k = 0; k < n; ++k) mb.qd(k) = qd[k];
+      tds::forward_kinematics(mb, mb.q(), mb.qd());
+    }
+
+    // relax: rigid normals at the separation now, twist and friction, loops
+    for (auto& f : manifolds) {
+      const Transform& X = link_transform(b, f.link);
+      Scalar total = zero, twist_limit = zero;
+      for (int k = 0; k < f.points; ++k) {
+        const Scalar s = f.s0[k] + Algebra::dot(
+            f.normal, X.apply(f.anchor[k]) - f.start[k]);
+        const Scalar vn = dotn(f.Jn[k], qd);
+        const Scalar bias = where_gt(s, zero, one, zero) * s * inv_h;
+        const Scalar old = f.lambda[k];
+        const Scalar impulse =
+            Algebra::max(old - f.mass_n[k] * (vn + bias), zero);
+        f.lambda[k] = impulse;
+        apply(f.Wn[k], impulse - old);
+        total += impulse;
+        twist_limit += f.lever[k] * impulse;
+      }
+      {
+        const Scalar limit = f.mu * twist_limit;
+        const Scalar old = f.tw;
+        const Scalar impulse = Algebra::min(
+            Algebra::max(old - f.mass_tw * dotn(f.Jtw, qd), -limit), limit);
+        f.tw = impulse;
+        apply(f.Wtw, impulse - old);
+      }
+      {
+        const Scalar v1 = dotn(f.Jt1, qd), v2 = dotn(f.Jt2, qd);
+        Scalar n1 = f.t1 - (f.K11 * v1 + f.K12 * v2);
+        Scalar n2 = f.t2 - (f.K12 * v1 + f.K22 * v2);
+        const Scalar limit = f.mu * total;
+        const Scalar length2 = n1 * n1 + n2 * n2;
+        const Scalar scale = where_gt(length2, limit * limit,
+                                      limit / Algebra::sqrt(length2 + tiny),
+                                      one);
+        n1 = n1 * scale;
+        n2 = n2 * scale;
+        apply(f.Wt1, n1 - f.t1);
+        apply(f.Wt2, n2 - f.t2);
+        f.t1 = n1;
+        f.t2 = n2;
+      }
+    }
+    solve_loops(false);
+
+    for (int k = 0; k < n; ++k) mb.qd(k) = qd[k];
+    for (size_t m = 0; m < b.slots.size(); ++m) {
+      const auto& f = manifolds[m];
+      Scalar* out = impulses_next + b.slots[m].impulse_offset;
+      for (int k = 0; k < f.points; ++k) out[k] = f.lambda[k];
+      out[f.points] = f.t1;
+      out[f.points + 1] = f.t2;
+      out[f.points + 2] = f.tw;
+    }
+    for (int i = 0; i < R; ++i) {
+      impulses_next[b.loop_impulse_offset + i] = loop_x[i];
+    }
+  }
+
+ public:
   // friction coefficient of each contact
   const std::vector<double>& contact_friction() const {
     return contact_friction_;
@@ -628,6 +1228,8 @@ class WorldModel {
   int num_visuals_{0};
   int num_links_{0};
   std::vector<double> contact_friction_;
+  int contacts_dim_{0};
+  int impulses_dim_{0};
 
   const std::vector<int>& link_dofs(const Body& b, int link) const {
     return b.link_dofs[link + 1];
@@ -643,6 +1245,11 @@ class WorldModel {
     if (external_contacts()) {
       // any link can touch anything in the other engine
       for (auto& b : bodies) b.in_contact = !b.is_ground;
+    }
+    if (slots_mode()) {
+      for (auto& b : bodies) {
+        b.in_contact = !b.is_ground && (!b.slots.empty() || !b.loops.empty());
+      }
     }
     factor_dim_ = 0;
     for (auto& b : bodies) {
@@ -1012,8 +1619,64 @@ class WorldModel {
     body.collide_all = col.with_all;
     body.collide_with.insert(col.with.begin(), col.with.end());
     body.friction = s.friction;
+    body.clamp_implicit = s.control.clamp_implicit;
+    auto link_index = [&](const std::string& name, const char* what) {
+      if (name == body.base_link) return -1;
+      for (const auto& link : mb) {
+        if (link.link_name == name) return link.index;
+      }
+      throw std::runtime_error("Body \"" + s.name + "\" has no link \"" +
+                               name + "\" for " + what + ".");
+    };
+    for (const auto& l : s.loops) {
+      typename Body::LoopClosure c;
+      c.link_a = link_index(l.link_a, "a loop");
+      c.link_b = link_index(l.link_b, "a loop");
+      c.num_rows = l.kind == "hinge" ? 5 : l.kind == "ball" ? 3 : 2;
+      for (int k = 0; k < 3; ++k) {
+        c.anchor_a[k] = l.anchor_a[k];
+        c.anchor_b[k] = l.anchor_b[k];
+        c.axis_a[k] = l.axis_a[k];
+        c.axis_b[k] = l.axis_b[k];
+      }
+      body.loops.push_back(c);
+      for (int k = 0; k < c.num_rows; ++k) {
+        body.loop_rows.push_back({static_cast<int>(body.loops.size()) - 1, k});
+      }
+    }
+    if (!s.loops.empty() && !slots_mode()) {
+      throw std::runtime_error("Body \"" + s.name +
+                               "\": loop closures need the solver \"slots\".");
+    }
+    for (const auto& slot : s.contact_slots) {
+      if (!slots_mode()) {
+        throw std::runtime_error("Body \"" + s.name +
+                                 "\": contact slots need the solver \"slots\".");
+      }
+      body.slots.push_back({link_index(slot.link, "a contact slot"),
+                            slot.points, 0, 0});
+    }
     body.index = static_cast<int>(bodies.size());
     bodies.push_back(body);
+  }
+
+  // the offsets of the contact slots in contacts and of the slots' and
+  // loops' impulses in impulses
+  void assign_slot_offsets() {
+    contacts_dim_ = 0;
+    impulses_dim_ = 0;
+    for (auto& b : bodies) {
+      for (auto& slot : b.slots) {
+        slot.contact_offset = contacts_dim_;
+        contacts_dim_ += slot_floats(slot.points);
+        slot.impulse_offset = impulses_dim_;
+        impulses_dim_ += slot.points + 3;
+      }
+    }
+    for (auto& b : bodies) {
+      b.loop_impulse_offset = impulses_dim_;
+      impulses_dim_ += static_cast<int>(b.loop_rows.size());
+    }
   }
 
   void assign_offsets() {
@@ -1180,9 +1843,11 @@ class WorldModel {
           // a saturated joint has a constant torque, without the implicit
           // PD inertia
           const Scalar limit = Algebra::from_double(b.effort_limits[i]);
-          extra_armature = where_gt(force, limit, Algebra::zero(),
-                                    where_lt(force, -limit, Algebra::zero(),
-                                             extra_armature));
+          if (!b.clamp_implicit) {
+            extra_armature = where_gt(force, limit, Algebra::zero(),
+                                      where_lt(force, -limit, Algebra::zero(),
+                                               extra_armature));
+          }
           force = where_gt(force, limit, limit,
                            where_lt(force, -limit, -limit, force));
         }

@@ -151,6 +151,11 @@ class Batch:
     if state is None:
       state = self.baked.default_state()
     self.set("state", state, worlds)
+    if self.solver == "slots" and worlds is None:
+      for name in ("impulses", "impulses_next"):
+        if self._batch.dim(name) > 0:
+          self._batch.fill(name, [0.] * self._batch.dim(name))
+          self._batch.upload(name)
     if self.split and worlds is None:
       self._batch.fill("lambda", [0.] * self._batch.dim("lambda"))
       self._batch.upload("lambda")
@@ -168,6 +173,10 @@ class Batch:
         # without the other engine there are no contacts
         b.launch("predict")
         b.launch("advance")
+      elif self.solver == "slots":
+        # (the contacts array is the caller's, filled before each step)
+        b.launch("step")
+        b.copy("impulses", "impulses_next")
       elif self.split:
         b.launch("contact")
         if self.warm_start:

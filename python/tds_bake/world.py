@@ -42,7 +42,17 @@ A tds_bake world (JSON):
                                       the dynamics (predict, articulation,
                                       advance), and the ground, "contact" and
                                       the collision filters ("with") are not
-                                      used
+                                      used; "slots": the contacts are inputs
+                                      of the step kernel (contact_slots
+                                      below), solved with the soft step of
+                                      Box2D v3 as Metamorphysics solves a
+                                      robot's manifolds, with the loop
+                                      closures of the bodies
+  "soft": {"hertz": 30, "damping_ratio": 10, "contact_speed": 3,
+           "linear_slop": 0.005, "twist_friction": 1, "loop_erp": 0.2,
+           "loop_regularization": 1e-5, "loop_pivot": 1e-4,
+           "loop_min_norm2": 1e-8, "post_stabilization": true},
+                                      solver "slots" only
   "gravity": [0, 0, -9.81],           default: -9.81 along the up axis
   "contact": {
     "friction": 0.75,                 default friction coefficient
@@ -96,7 +106,12 @@ A tds_bake world (JSON):
                                       optional (default: the body's)
         "with": "all"                 "all" or names of bodies ("ground")
       },
-      "friction": null                friction of the body (default: world)
+      "friction": null,               friction of the body (default: world)
+      "loops": [{"link_a": "rod", "link_b": "shin",   loop closures (solver
+                 "anchor_a": [0, 0, 0.05], "anchor_b": [0, 0, 0],  "slots"),
+                 "axis_a": [0, 1, 0], "axis_b": [0, 1, 0],  in the links'
+                 "kind": "hinge"}],   frames: "hinge", "ball" or "planar"
+      "contact_slots": [{"link": "foot_l", "points": 4}]   solver "slots"
     },
     {
       "name": "ball",
@@ -129,7 +144,22 @@ _SHAPES = ("sphere", "box", "capsule")
 UP_AXES = {"y": 1, "z": 2}
 
 # who solves the contacts, see SCHEMA_DOC
-SOLVERS = ("tds", "external")
+SOLVERS = ("tds", "external", "slots")
+
+# the soft step of the solver "slots" (src/bake/world_spec.hpp, WorldSpec::Soft)
+_DEFAULT_SOFT = {
+    "hertz": 30.0,
+    "damping_ratio": 10.0,
+    "contact_speed": 3.0,
+    "linear_slop": 0.005,
+    "twist_friction": 1.0,
+    "loop_erp": 0.2,
+    "loop_regularization": 1e-5,
+    "loop_pivot": 1e-4,
+    "loop_min_norm2": 1e-8,
+    "post_stabilization": True,
+}
+LOOP_KINDS = ("hinge", "ball", "planar")
 
 
 def _vector(value, size, what):
@@ -199,7 +229,8 @@ class World:
                split_solver=True,
                ground=True,
                up_axis="z",
-               solver="tds"):
+               solver="tds",
+               soft=None):
     if up_axis not in UP_AXES:
       raise ValueError('up_axis must be "z" or "y", not %r' % (up_axis,))
     if solver not in SOLVERS:
@@ -221,6 +252,11 @@ class World:
                         cfm=float(cfm),
                         split=bool(split_solver))
     self.ground = {"height": 0.0, "friction": None} if ground else None
+    self.soft = dict(_DEFAULT_SOFT)
+    unknown = set(soft or {}) - set(_DEFAULT_SOFT)
+    if unknown:
+      raise ValueError("unknown keys in soft: %s" % ", ".join(sorted(unknown)))
+    self.soft.update(soft or {})
     self.bodies = []
     # the directory of the JSON file of the world (World.load), where relative
     # URDF paths are also searched, and in its data subdirectory
@@ -265,7 +301,10 @@ class World:
                collision_links="all",
                collision_spheres=None,
                collide_with="all",
-               friction=None):
+               friction=None,
+               loops=None,
+               contact_slots=None,
+               clamp_implicit=False):
     """Adds a robot from a URDF file.
 
     control: "pd" (inputs: joint targets, kp and kd of each movable joint),
@@ -285,6 +324,12 @@ class World:
       "position": (x, y, z)} contact spheres added to links, optionally with
       "with": [body names] that they collide with instead of collide_with.
     collide_with: "all" or a list of body names ("ground" for the ground).
+    loops: (solver "slots") loop closures, a list of {"link_a", "link_b",
+      "anchor_a", "anchor_b", "axis_a", "axis_b", "kind"} in the links' frames.
+    contact_slots: (solver "slots") [{"link": name, "points": P}], contact
+      manifolds of links that are inputs of the step.
+    clamp_implicit: a PD clamped at its effort limit keeps the implicit PD's
+      inertia.
     """
     self._check_name(name)
     body = {
@@ -313,6 +358,12 @@ class World:
     }
     if feedforward:
       body["control"]["feedforward"] = True
+    if clamp_implicit:
+      body["control"]["clamp_implicit"] = True
+    if loops:
+      body["loops"] = [dict(l) for l in loops]
+    if contact_slots:
+      body["contact_slots"] = [dict(c) for c in contact_slots]
     if joint_limits is not None:
       body["control"]["joint_limits"] = copy.deepcopy(joint_limits)
     self.bodies.append(body)
@@ -399,7 +450,7 @@ class World:
   # serialization
 
   def to_dict(self):
-    return {
+    d = {
         "format": FORMAT,
         "version": VERSION,
         "name": self.name,
@@ -412,6 +463,9 @@ class World:
         "ground": copy.deepcopy(self.ground),
         "bodies": copy.deepcopy(self.bodies),
     }
+    if self.solver == "slots":
+      d["soft"] = dict(self.soft)
+    return d
 
   def to_json(self, indent=2):
     return json.dumps(self.to_dict(), indent=indent)
@@ -433,7 +487,7 @@ class World:
                        (d.get("version"), VERSION))
     unknown = set(d) - {
         "format", "version", "name", "dt", "substeps", "up_axis", "solver",
-        "gravity", "contact", "ground", "bodies", "description"
+        "gravity", "contact", "ground", "bodies", "description", "soft"
     }
     if unknown:
       raise ValueError("unknown keys in the world: %s" %
@@ -456,7 +510,8 @@ class World:
                 split_solver=contact["split"],
                 ground="ground" not in d or d["ground"] is not None,
                 up_axis=d.get("up_axis", "z"),
-                solver=d.get("solver", "tds"))
+                solver=d.get("solver", "tds"),
+                soft=d.get("soft"))
     if d.get("ground") is not None:
       g = d["ground"]
       if g is True:
@@ -510,7 +565,8 @@ class World:
       names.add(name)
       allowed = {
           "name", "urdf", "shape", "mass", "color", "floating", "position",
-          "orientation", "joint_positions", "control", "collision", "friction"
+          "orientation", "joint_positions", "control", "collision", "friction",
+          "loops", "contact_slots"
       }
       unknown = set(b) - allowed
       if unknown:
@@ -575,6 +631,20 @@ class World:
       if not (with_ == "all" or isinstance(with_, list)):
         raise ValueError('%s.collision.with must be "all" or a list of body '
                          'names' % where)
+      if (b.get("loops") or b.get("contact_slots")) and self.solver != "slots":
+        raise ValueError('%s: loops and contact_slots need the solver "slots"'
+                         % where)
+      for l in b.get("loops", []) or []:
+        for key in ("link_a", "link_b"):
+          if key not in l:
+            raise ValueError("%s.loops need %r" % (where, key))
+        if l.get("kind", "hinge") not in LOOP_KINDS:
+          raise ValueError("%s.loops kind must be one of %s" %
+                           (where, ", ".join(LOOP_KINDS)))
+      for c in b.get("contact_slots", []) or []:
+        if "link" not in c or not 1 <= int(c.get("points", 4)) <= 8:
+          raise ValueError("%s.contact_slots need a link and 1 to 8 points" %
+                           where)
     for b in self.bodies if references else []:
       collision = b.get("collision", {})
       lists = [collision.get("with", "all")]
@@ -611,6 +681,11 @@ class World:
       # the other engine has the ground and the contacts (only written when
       # not the default, so that the hash of other worlds stays the same)
       spec["solver"] = "external"
+      spec["ground"] = None
+    if self.solver == "slots":
+      # the contacts are inputs of the step
+      spec["solver"] = "slots"
+      spec["soft"] = dict(self.soft)
       spec["ground"] = None
     if spec["ground"] is not None and spec["ground"].get("friction") is None:
       spec["ground"].pop("friction", None)
@@ -675,6 +750,9 @@ class World:
       collision.setdefault("links", "all")
       collision.setdefault("with", "all")
       out["collision"] = collision
+      for key in ("loops", "contact_slots"):
+        if b.get(key):
+          out[key] = copy.deepcopy(b[key])
       urdf_files[b["name"]] = out["urdf"]
       spec["bodies"].append(out)
     return spec, urdf_files

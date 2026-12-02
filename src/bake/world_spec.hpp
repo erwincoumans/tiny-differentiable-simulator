@@ -37,8 +37,20 @@
 //                                "radius": 0.02, "position": [0, 0, 0],
 //                                "with": ["ball"]}],   optional
 //                   "with": "all"}   or a list of body names, "ground"
-//   }]
+//     "loops": [{"link_a": "l_rod", "link_b": "l_shin",   loop closures
+//                "anchor_a": [0, 0, 0.05], "anchor_b": [0, 0, 0],
+//                "axis_a": [0, 1, 0], "axis_b": [0, 1, 0],   in the links'
+//                "kind": "hinge"}],    frames; "hinge", "ball" or "planar"
+//     "contact_slots": [{"link": "foot_l", "points": 4}]   solver "slots"
+//   }],
+//   "soft": {"hertz": 30, "damping_ratio": 10, ...}  solver "slots", see Soft
 // }
+//
+// With the solver "slots" the contacts are inputs of the step kernel instead
+// of collision geometry: each contact slot is a manifold of up to "points"
+// points between a link and a static surface (the ground), found by another
+// engine or filled by the user, solved with the soft step of Box2D/Box3D
+// (and Metamorphysics' robot manifolds), see WorldModel::step_slots.
 
 #include <array>
 #include <map>
@@ -87,6 +99,27 @@ struct WorldSpec {
     // stiffness and damping of the implicit one-sided spring that keeps the
     // joint within them (see WorldModel::apply_control)
     std::map<std::string, std::array<double, 4>> limits;
+    // a joint whose PD torque is clamped at its effort limit keeps the
+    // implicit PD's inertia (dt kd + dt^2 kp) instead of losing it
+    bool clamp_implicit{false};
+  };
+
+  // a loop closure between two links of a body (the base: its base link's
+  // name): anchors and axes in the links' frames. "hinge": the anchors held
+  // together and the axes aligned (5 rows), "ball": the anchors (3 rows),
+  // "planar": the anchors within the plane perpendicular to axis_a (2 rows),
+  // for a linkage whose joints cannot leave that plane.
+  struct Loop {
+    std::string link_a, link_b;
+    double anchor_a[3]{0, 0, 0}, anchor_b[3]{0, 0, 0};
+    double axis_a[3]{0, 0, 1}, axis_b[3]{0, 0, 1};
+    std::string kind{"hinge"};
+  };
+
+  // solver "slots": a contact manifold of a link with up to `points` points
+  struct ContactSlot {
+    std::string link;
+    int points{4};
   };
 
   struct CollisionSphere {
@@ -123,6 +156,30 @@ struct WorldSpec {
     // friction coefficient of the body, the contact friction is the square
     // root of the product of the two bodies, -1 uses the world friction
     double friction{-1};
+    std::vector<Loop> loops;
+    std::vector<ContactSlot> contact_slots;
+  };
+
+  // The soft step of the solver "slots" (Box2D v3's, as Metamorphysics'
+  // MMP_GpuPgsContactSolverCUDA): a contact is a spring of `hertz` (at most
+  // 1/8 of the step rate) and damping ratio, twice as stiff and half as damped
+  // against a static surface, pushing out at most contact_speed; points apart
+  // by less than 4 linear_slop are speculative. Loops: the Baumgarte fraction
+  // loop_erp of their error per step, the regularization and pivot of their
+  // block, rows whose Jacobian's squared norm is below loop_min_norm2 at the
+  // initial state are left out, and a Gauss-Newton position step after the
+  // integration (post_stabilization).
+  struct Soft {
+    double hertz{30};
+    double damping_ratio{10};
+    double contact_speed{3};
+    double linear_slop{0.005};
+    double twist_friction{1};
+    double loop_erp{0.2};
+    double loop_regularization{1e-5};
+    double loop_pivot{1e-4};
+    double loop_min_norm2{1e-8};
+    bool post_stabilization{true};
   };
 
   std::string name{"world"};
@@ -130,6 +187,7 @@ struct WorldSpec {
   // "external": another engine finds and solves all contacts, and the
   // kernels only compute the dynamics of the bodies
   std::string solver{"tds"};
+  Soft soft;
   double dt{1. / 360.};
   int substeps{1};
   // the normal of the ground plane: 1 (y) or 2 (z)
@@ -151,10 +209,27 @@ struct WorldSpec {
     spec.dt = j.value("dt", spec.dt);
     spec.substeps = j.value("substeps", spec.substeps);
     spec.solver = j.value("solver", spec.solver);
-    if (spec.solver != "tds" && spec.solver != "external") {
+    if (spec.solver != "tds" && spec.solver != "external" &&
+        spec.solver != "slots") {
       throw std::runtime_error(
-          "solver must be \"tds\" or \"external\", not \"" + spec.solver +
-          "\".");
+          "solver must be \"tds\", \"external\" or \"slots\", not \"" +
+          spec.solver + "\".");
+    }
+    if (j.contains("soft") && j.at("soft").is_object()) {
+      const auto& o = j.at("soft");
+      Soft& f = spec.soft;
+      f.hertz = o.value("hertz", f.hertz);
+      f.damping_ratio = o.value("damping_ratio", f.damping_ratio);
+      f.contact_speed = o.value("contact_speed", f.contact_speed);
+      f.linear_slop = o.value("linear_slop", f.linear_slop);
+      f.twist_friction = o.value("twist_friction", f.twist_friction);
+      f.loop_erp = o.value("loop_erp", f.loop_erp);
+      f.loop_regularization =
+          o.value("loop_regularization", f.loop_regularization);
+      f.loop_pivot = o.value("loop_pivot", f.loop_pivot);
+      f.loop_min_norm2 = o.value("loop_min_norm2", f.loop_min_norm2);
+      f.post_stabilization =
+          o.value("post_stabilization", f.post_stabilization);
     }
     const std::string up_axis = j.value("up_axis", std::string("z"));
     if (up_axis != "y" && up_axis != "z") {
@@ -220,6 +295,8 @@ struct WorldSpec {
           }
         }
         control.feedforward = c.value("feedforward", control.feedforward);
+        control.clamp_implicit =
+            c.value("clamp_implicit", control.clamp_implicit);
         if (c.contains("limits")) {
           for (const auto& [name, value] : c.at("limits").items()) {
             if (!value.is_array() || value.size() != 4) {
@@ -265,6 +342,37 @@ struct WorldSpec {
         }
         if (c.contains("with")) {
           read_with(c.at("with"), collision.with_all, collision.with);
+        }
+      }
+      if (b.contains("loops")) {
+        for (const auto& l : b.at("loops")) {
+          Loop loop;
+          loop.link_a = l.at("link_a").get<std::string>();
+          loop.link_b = l.at("link_b").get<std::string>();
+          read_array(l, "anchor_a", loop.anchor_a, 3);
+          read_array(l, "anchor_b", loop.anchor_b, 3);
+          read_array(l, "axis_a", loop.axis_a, 3);
+          read_array(l, "axis_b", loop.axis_b, 3);
+          loop.kind = l.value("kind", loop.kind);
+          if (loop.kind != "hinge" && loop.kind != "ball" &&
+              loop.kind != "planar") {
+            throw std::runtime_error("Body \"" + body.name +
+                                     "\": a loop's kind must be hinge, ball "
+                                     "or planar, not \"" + loop.kind + "\".");
+          }
+          body.loops.push_back(loop);
+        }
+      }
+      if (b.contains("contact_slots")) {
+        for (const auto& c : b.at("contact_slots")) {
+          ContactSlot slot;
+          slot.link = c.at("link").get<std::string>();
+          slot.points = c.value("points", slot.points);
+          if (slot.points < 1 || slot.points > 8) {
+            throw std::runtime_error("Body \"" + body.name +
+                                     "\": a contact slot has 1 to 8 points.");
+          }
+          body.contact_slots.push_back(slot);
         }
       }
       spec.bodies.push_back(body);

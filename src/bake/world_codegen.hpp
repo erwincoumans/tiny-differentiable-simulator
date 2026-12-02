@@ -54,6 +54,21 @@ nlohmann::json world_layout(const WorldModel<Algebra>& model) {
   layout["solver"] = model.spec.solver;
   layout["factor_dim"] = model.factor_dim();
   layout["dof_axis_dim"] = model.dof_axis_dim();
+  layout["contacts_dim"] = model.contacts_dim();
+  layout["impulses_dim"] = model.impulses_dim();
+  if (model.slots_mode()) {
+    const auto& f = model.spec.soft;
+    layout["soft"] = {{"hertz", f.hertz},
+                      {"damping_ratio", f.damping_ratio},
+                      {"contact_speed", f.contact_speed},
+                      {"linear_slop", f.linear_slop},
+                      {"twist_friction", f.twist_friction},
+                      {"loop_erp", f.loop_erp},
+                      {"loop_regularization", f.loop_regularization},
+                      {"loop_pivot", f.loop_pivot},
+                      {"loop_min_norm2", f.loop_min_norm2},
+                      {"post_stabilization", f.post_stabilization}};
+  }
   layout["iterations"] = model.spec.contact.iterations;
   layout["dt"] = model.spec.dt;
   layout["substeps"] = model.spec.substeps;
@@ -129,6 +144,27 @@ nlohmann::json world_layout(const WorldModel<Algebra>& model) {
       actuators.push_back(a);
     }
     body["actuators"] = actuators;
+    auto name_of = [&](int link) {
+      return link < 0 ? b.base_link : b.mb->links()[link].link_name;
+    };
+    json slots = json::array();
+    for (const auto& slot : b.slots) {
+      slots.push_back({{"link", name_of(slot.link)},
+                       {"points", slot.points},
+                       {"contact_offset", slot.contact_offset},
+                       {"impulse_offset", slot.impulse_offset}});
+    }
+    body["contact_slots"] = slots;
+    json loops = json::array();
+    for (const auto& l : b.loops) {
+      loops.push_back({{"link_a", name_of(l.link_a)},
+                       {"link_b", name_of(l.link_b)},
+                       {"rows", l.num_rows}});
+    }
+    body["loops"] = loops;
+    body["loop_rows"] = b.loop_rows;
+    body["dropped_loop_rows"] = b.dropped_loop_rows;
+    body["loop_impulse_offset"] = b.loop_impulse_offset;
     bodies.push_back(body);
   }
   layout["bodies"] = bodies;
@@ -189,7 +225,35 @@ inline nlohmann::json generate_world_kernels(
     return a;
   };
   const bool split = model.num_contacts > 0 && spec.contact.split;
-  if (model.external_contacts()) {
+  if (model.slots_mode()) {
+    // the loops' rows in use, from the initial state (choose_loop_rows)
+    double_model.choose_loop_rows();
+    model.copy_loop_rows(double_model);
+    for (const auto& b : double_model.bodies) {
+      for (const auto& [l, k] : b.dropped_loop_rows) {
+        std::cout << "Loop " << l << " of body " << b.name << ": row " << k
+                  << " left out (its Jacobian vanishes)" << std::endl;
+      }
+    }
+  }
+  if (model.slots_mode()) {
+    const int nk = model.contacts_dim();
+    const int ni = model.impulses_dim();
+    const int nl = model.links_dim();
+    const int na = model.dof_axis_dim();
+    const std::vector<double> contacts = double_model.trace_contacts();
+    const std::vector<double> impulses(ni, 0.);
+    codegen.add_function(
+        "step",
+        {{"state", ns}, {"control", nc}, {"contacts", nk}, {"impulses", ni}},
+        {{"next_state", ns}, {"impulses_next", ni}, {"links", nl},
+         {"dof_axis", na}},
+        concat(concat(concat(state, control), contacts), impulses),
+        [&](const X& x, X& y) {
+          model.step_slots(&x[0], &x[ns], &x[ns + nc], &x[ns + nc + nk], &y[0],
+                           &y[ns], &y[ns + ni], &y[ns + ni + nl]);
+        });
+  } else if (model.external_contacts()) {
     const int nf = model.factor_dim();
     const int na = model.dof_axis_dim();
     const int nl = model.links_dim();

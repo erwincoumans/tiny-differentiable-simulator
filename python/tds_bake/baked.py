@@ -67,6 +67,14 @@ class BodyLayout:
     self.link_dofs = layout.get("link_dofs")
     self.visual_offset = layout["visual_offset"]
     self.num_visuals = layout["num_visuals"]
+    # solver "slots": the contact slots ({link, points, contact_offset,
+    # impulse_offset}), the loops, their rows in use and where their impulses
+    # are
+    self.contact_slots = layout.get("contact_slots", [])
+    self.loops = layout.get("loops", [])
+    self.loop_rows = layout.get("loop_rows", [])
+    self.dropped_loop_rows = layout.get("dropped_loop_rows", [])
+    self.loop_impulse_offset = layout.get("loop_impulse_offset", 0)
     # contact points of the body: (first, count, other body, link, other link)
     self.contacts = []
     for c in contacts:
@@ -132,6 +140,9 @@ class BakedWorld:
     self.solver = self.layout.get("solver", "tds")
     self.factor_dim = self.layout.get("factor_dim", 0)
     self.dof_axis_dim = self.layout.get("dof_axis_dim", 0)
+    # solver "slots": the contacts input and the impulses of the warm start
+    self.contacts_dim = self.layout.get("contacts_dim", 0)
+    self.impulses_dim = self.layout.get("impulses_dim", 0)
     self.state_dim = self.layout["state_dim"]
     self.control_dim = self.layout["control_dim"]
     self.num_contacts = self.layout["num_contacts"]
