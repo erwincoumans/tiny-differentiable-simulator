@@ -345,8 +345,11 @@ extensions.append(pytinyopengl3_ext)
 
 VERSION = '0.9.14'
 install_requires = ['numpy']
-if os.environ.get("PYTINYDIFFSIM_REQUIRE_CUBINS"):
-    install_requires.append('pytinydiffsim-cubins==' + VERSION)
+# The path tracer's cubins (see above): the release wheels require them ($PYTINYDIFFSIM_REQUIRE_CUBINS), and so do
+# builds from the sdist (which has a PKG-INFO), whose kernels are those of its version's cubins. Not on macOS, which
+# has no CUDA.
+if os.environ.get("PYTINYDIFFSIM_REQUIRE_CUBINS") or os.path.exists(os.path.join(setup_py_dir, "PKG-INFO")):
+    install_requires.append('pytinydiffsim-cubins==' + VERSION + '; platform_system != "Darwin"')
 
 setup(
     name='pytinydiffsim',

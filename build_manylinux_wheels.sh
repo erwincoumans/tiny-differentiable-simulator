@@ -158,7 +158,7 @@ requirement = f"Requires-Dist: pytinydiffsim-cubins=={version}"
 for whl in sorted(glob.glob("/work/wheelhouse/pytinydiffsim-*.whl")):
     z = zipfile.ZipFile(whl)
     metadata = z.read(next(n for n in z.namelist() if n.endswith(".dist-info/METADATA"))).decode()
-    if requirement not in metadata.splitlines():
+    if not any(line == requirement or line.startswith(requirement + ";") for line in metadata.splitlines()):
         sys.exit(f"{os.path.basename(whl)} does not require pytinydiffsim-cubins=={version}")
     print(f"{os.path.basename(whl)}: {os.path.getsize(whl) / 1e6:.1f} MB, requires pytinydiffsim-cubins=={version}")
 EOF
