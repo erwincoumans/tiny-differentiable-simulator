@@ -54,17 +54,10 @@ MODELS = {
         # as the archive's icon (Henrik Wann Jensen's render): from just outside the box, bright
         camera=dict(target=(0.0, 0.8, 0.0), distance=3.0, yaw=180.0, pitch=0.0, fov=39.0),
         lamp_from="light", sky=None, tonemap="clamp", exposure=2.5),
-    "cube": dict(
-        path="common/model/cube", zip="cube.zip", obj="cube.obj",
-        credit="Cube, (c) 2005 Morgan McGuire, CC0",
-        # as the archive's icon: the cube from the side, a little above; its right face in the light (about 0.76 of
-        # the texture's brightness), the top half as bright, the left face in the bluish sky's light only; the
-        # background a gradient from orange at the top left to grey at the bottom right
-        camera=dict(target=(0.12, 0.03, 0.10), distance=2.35, yaw=-122.0, pitch=-16.0, fov=40.0),
-        sun=dict(direction=(0.91, 0.41, 0.0), radiance=(0.70, 0.70, 0.70), angle=1.0),
-        sky=((0.17, 0.18, 0.20), (0.11, 0.12, 0.135), (0.06, 0.06, 0.065)),
-        background=((0.863, 0.413, 0.163), (0.331, 0.194, 0.107), (0.331, 0.194, 0.107), (0.063, 0.063, 0.063)),
-        tonemap="clamp", exposure=1.0),
+    "hotel": dict(
+        build="hotel", credit="Hotel lobby variation of the procedural atrium",
+        camera=dict(target=(6.983, 3.077, -12.095), distance=14, yaw=150, pitch=4.5, fov=58.7155),
+        sky=None, tonemap="aces", exposure=.93),
     "sponza": dict(
         path="common/model/crytek_sponza", zip="sponza.zip", obj="sponza.obj",
         credit="Crytek Sponza, (c) 2010 Frank Meinl, Crytek, CC BY 3.0",
@@ -117,10 +110,17 @@ MODELS = {
         build="atrium", credit="Procedural marble atrium, reconstructed from the reference image",
         camera=dict(target=(6.89365, 4.03107, -11.94016), distance=14, yaw=150, pitch=10, fov=58.7155),
         sky=None, tonemap="clamp", exposure=1.0),
-    "hotel": dict(
-        build="hotel", credit="Hotel lobby variation of the procedural atrium",
-        camera=dict(target=(6.983, 3.077, -12.095), distance=14, yaw=150, pitch=4.5, fov=58.7155),
-        sky=None, tonemap="aces", exposure=.93),
+    "cube": dict(
+        path="common/model/cube", zip="cube.zip", obj="cube.obj",
+        credit="Cube, (c) 2005 Morgan McGuire, CC0",
+        # as the archive's icon: the cube from the side, a little above; its right face in the light (about 0.76 of
+        # the texture's brightness), the top half as bright, the left face in the bluish sky's light only; the
+        # background a gradient from orange at the top left to grey at the bottom right
+        camera=dict(target=(0.12, 0.03, 0.10), distance=2.35, yaw=-122.0, pitch=-16.0, fov=40.0),
+        sun=dict(direction=(0.91, 0.41, 0.0), radiance=(0.70, 0.70, 0.70), angle=1.0),
+        sky=((0.17, 0.18, 0.20), (0.11, 0.12, 0.135), (0.06, 0.06, 0.065)),
+        background=((0.863, 0.413, 0.163), (0.331, 0.194, 0.107), (0.331, 0.194, 0.107), (0.063, 0.063, 0.063)),
+        tonemap="clamp", exposure=1.0),
 }
 
 
