@@ -355,6 +355,5 @@ setup(
                                              'whole_body_control/*.pt']},
     entry_points={'console_scripts': [
         'tinyopengl3-pathtracer = pytinydiffsim_examples.pathtracer_demo:main',
-        'tinyopengl3-pathtracer-hello = pytinydiffsim_examples.pathtracer_hello:main',
         'pytinydiffsim-examples = pytinydiffsim_examples.__main__:main',
     ]})

@@ -1666,7 +1666,17 @@ __device__ __forceinline__ void temporal_body(const PtScene& s, const PtFrame& f
     const float k = near_moving ? (f.history_clamp > 0.f ? fminf(f.history_clamp, 1.f) : 1.f) : f.history_clamp;
     const V3 dmean = dm1 / count, smean = sm1 / count;
     const V3 dvar = dm2 / count - mul(dmean, dmean), svar = sm2 / count - mul(smean, smean);
-    const V3 dsig = v3(sqrtf(fmaxf(dvar.x, 0.f)), sqrtf(fmaxf(dvar.y, 0.f)), sqrtf(fmaxf(dvar.z, 0.f))) * k;
+    V3 dsig = v3(sqrtf(fmaxf(dvar.x, 0.f)), sqrtf(fmaxf(dvar.y, 0.f)), sqrtf(fmaxf(dvar.z, 0.f))) * k;
+    // Light that is noisy over time at this pixel (a caustic: the few bounces that find a lamp through glass)
+    // differs from one frame's neighbourhood by its noise, not by a change: the clamp also allows the pixel's
+    // own spread over its history (its moments), so that such light is averaged rather than started over
+    // each frame (which made it flicker). A light that changes (a shadow that moved) still stands out against
+    // a steady history; near moving instances the clamp stays tight.
+    if (!near_moving) {
+      const float m1 = b.prev_hist_mom[2 * j], m2 = b.prev_hist_mom[2 * j + 1];
+      const float tsig = sqrtf(fmaxf(m2 - m1 * m1, 0.f)) * k;
+      dsig = v3(fmaxf(dsig.x, tsig), fmaxf(dsig.y, tsig), fmaxf(dsig.z, tsig));
+    }
     const V3 ssig = v3(sqrtf(fmaxf(svar.x, 0.f)), sqrtf(fmaxf(svar.y, 0.f)), sqrtf(fmaxf(svar.z, 0.f))) * k;
     const V3 hd_c = v3(fminf(fmaxf(hd.x, dmean.x - dsig.x), dmean.x + dsig.x),
                        fminf(fmaxf(hd.y, dmean.y - dsig.y), dmean.y + dsig.y),

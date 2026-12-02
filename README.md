@@ -134,7 +134,6 @@ To try it on Linux with an NVIDIA GPU, from a wheel that `./build_manylinux_whee
 
 ```sh
 pip install "pytinydiffsim-<version>-cp313-...whl[cuda,examples]"   # cuda: NVRTC, if no CUDA toolkit
-tinyopengl3-pathtracer-hello        # a few shapes; T toggles the rasterizer
 tinyopengl3-pathtracer              # casual-effects.com models (downloaded on first use) and a menu
 pytinydiffsim-examples              # all of python/examples: python -m pytinydiffsim_examples.<name>
 ```
@@ -188,8 +187,6 @@ instances it shows (`visual_instances`; none listed: all of them). All tiles
 share one BVH: a tile's rays skip the instances it does not show, so
 environments that overlap in space each see only their own. Tiles that show
 everything share the radiance cache; the others keep cells of their own.
-`python/examples/pathtracer_tiled.py` shows the Bistro in a grid of tiles,
-each with a camera of its own (the tile under the mouse flies).
 
 ### MeshCat Visualization
 

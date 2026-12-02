@@ -1,7 +1,7 @@
 """tiny-differentiable-simulator's Python examples (python/examples), which pip installs as pytinydiffsim_examples.
 
     python -m pytinydiffsim_examples                       # the examples, and what each needs
-    python -m pytinydiffsim_examples.pathtracer_hello      # one of them
+    python -m pytinydiffsim_examples.pathtracer_demo       # one of them
     tinyopengl3-pathtracer                                 # the path tracer's viewer (casual-effects.com models)
 
 They also run as scripts from a checkout (cd python/examples; python render_gl.py). Data files come from the
