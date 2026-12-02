@@ -29,10 +29,8 @@ credit them where renders are shown. --list prints each model's credit.
 """
 
 import argparse
-import functools
 import math
 import os
-import re
 import shutil
 import struct
 import sys
@@ -894,48 +892,6 @@ class FlyCamera:
 
 
 
-@functools.lru_cache(maxsize=4)
-def atrium_hud_runs(height):
-    """Pixel-font runs in framebuffer coordinates, anchored to the lower left."""
-
-    glyphs = {
-        "H": (17, 17, 17, 31, 17, 17, 17), "E": (31, 16, 16, 30, 16, 16, 31),
-        "A": (14, 17, 17, 17, 31, 17, 17), "L": (16, 16, 16, 16, 16, 16, 31),
-        "T": (31, 4, 4, 4, 4, 4, 4), "1": (4, 12, 4, 4, 4, 4, 31),
-        "0": (14, 17, 19, 21, 25, 17, 14),
-    }
-    scale = height / 720
-    batches = []
-    for label, x, y, pixel, color in [
-            ("HEALTH", 23, 630, 2, (.72, .71, .68, 1)), ("100", 22, 660, 4, (.45, .90, .43, 1))]:
-        for offset, ink in [(pixel, (.05, .05, .045, 1)), (0, color)]:
-            rects = []
-            for i, ch in enumerate(label):
-                for row, bits in enumerate(glyphs[ch]):
-                    left = x + pixel * 7 * i + offset
-                    top = round((y + row * pixel + offset) * scale)
-                    bottom = round((y + (row + 1) * pixel + offset) * scale)
-                    for run in re.finditer("1+", f"{bits:05b}"):
-                        x0 = round((left + run.start() * pixel) * scale)
-                        x1 = round((left + run.end() * pixel) * scale)
-                        rects.append((x0, height - bottom, x1 - x0, bottom - top))
-            batches.append((ink, rects))
-    return batches
-
-
-def draw_atrium_hud(height):
-    from OpenGL import GL
-
-    GL.glEnable(GL.GL_SCISSOR_TEST)
-    try:
-        for ink, rects in atrium_hud_runs(height):
-            for rect in rects:
-                GL.glScissor(*rect)
-                GL.glClearBufferfv(GL.GL_COLOR, 0, ink)
-    finally:
-        GL.glDisable(GL.GL_SCISSOR_TEST)
-
-
 # the panel's help page (H): "## title" heads a section, "key\twhat it does" goes in two columns
 HELP = """## Scenes
 N / B\tthe next or the previous scene
@@ -1065,30 +1021,26 @@ def main():
 
     def save(path):
         from PIL import Image
-        if args.raster or viewer.name == "atrium":
+        if args.raster:
             import numpy as np
-            from OpenGL import GL
-            w, h = app.window.get_width(), app.window.get_height()
-            px = np.frombuffer(GL.glReadPixels(0, 0, w, h, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE), np.uint8)
-            Image.fromarray(px.reshape(h, w, 4)[::-1, :, :3]).save(path)
+            px = np.asarray(p.ReadPixelBuffer(app).rgba, np.uint8)    # the framebuffer, bottom row first
+            h = app.window.get_height()
+            Image.fromarray(px.reshape(h, -1, 4)[::-1, :, :3]).save(path)
         else:
             Image.fromarray(tracer.read_pixels()[..., :3]).save(path)
         print(f"saved {path}")
 
     if args.headless:
-        from OpenGL import GL
         t0, n0 = None, 0
         for i in range(args.headless):
             if i == min(16, args.headless - 1):
-                GL.glFinish()
+                p.gl_finish()
                 t0, n0 = time.perf_counter(), i
             frame()
             if i == args.headless - 1 and args.save:
-                if viewer.name == "atrium":
-                    draw_atrium_hud(app.window.get_height())
                 save(args.save)
             app.swap_buffer()
-        GL.glFinish()
+        p.gl_finish()
         if t0 is not None and args.headless > n0 and not args.raster:
             print(f"{(time.perf_counter() - t0) / (args.headless - n0) * 1000:.2f} ms/frame at "
                   f"{tracer.width}x{tracer.height}")
@@ -1194,8 +1146,6 @@ def main():
                 fly.reset(viewer.camera)
             fly.update()
             frame()
-            if viewer.name == "atrium":
-                draw_atrium_hud(window.get_height())
             if state["save"]:
                 state["save"] = False
                 save(os.path.abspath(f"{viewer.name}_{int(time.time())}.png"))

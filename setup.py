@@ -388,7 +388,7 @@ setup(
     # cuda: NVRTC for pytinyopengl3's path tracer where no CUDA toolkit is installed (it also needs an NVIDIA
     # driver); the build itself needs no CUDA
     extras_require={'imgui': ['imgui>=2.0,<3', 'PyOpenGL>=3.1'], 'cuda': ['nvidia-cuda-nvrtc-cu12'],
-                    'examples': ['pillow', 'PyOpenGL>=3.1']},
+                    'examples': ['pillow']},
     packages=[x for x in find_packages('python', exclude=['examples', 'examples.*'])] +
              ['pytinydiffsim_data', 'pytinydiffsim_examples'],
     package_data={'pytinydiffsim_data': need_files,

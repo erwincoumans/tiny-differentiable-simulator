@@ -361,6 +361,10 @@ if not _os.environ.get("TDS_NVRTC_LIBRARY"):
   } catch (...) {
   }
 
+  m.def("gl_finish", []() { glFinish(); },
+        "waits until OpenGL has done the work given to it so far, in the current context (such as before timing "
+        "frames)");
+
   m.def("nvrtc_error", []() -> std::string {
           try {
             tds::Nvrtc::get();

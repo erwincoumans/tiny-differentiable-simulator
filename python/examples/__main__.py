@@ -4,7 +4,7 @@ import ast
 import os
 import sys
 
-# beyond pytinydiffsim, pytinyopengl3 and numpy (pip install "pytinydiffsim[examples]" adds Pillow and PyOpenGL)
+# beyond pytinydiffsim, pytinyopengl3 and numpy (pip install "pytinydiffsim[examples]" adds Pillow)
 NEEDS = {"meshcat": "meshcat", "pybullet": "pybullet", "pybullet_data": "pybullet", "pybullet_utils": "pybullet",
          "torch": "torch", "warp": "warp-lang", "imgui": "imgui", "PIL": "pillow", "OpenGL": "PyOpenGL"}
 
