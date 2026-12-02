@@ -596,7 +596,8 @@ __device__ V3 eval_lamp_unoccluded(const PtLights& L, V3 pos, V3 normal, float l
 // edges, the radiance, the area and the power (luminance times area; 0 for a
 // hidden instance's), and tri_light_cdf, the running sum of the powers.
 __device__ __forceinline__ bool tri_lights_sampled(const PtScene& s, const PtLights& L) {
-  return s.tri_light_count > 0 && L.lamp_on == 0;
+  // (with tiles of their own scenes, a tile's emitters: there may be none)
+  return s.tri_light_count > 0 && L.lamp_on == 0 && s.tri_light_cdf[s.tri_light_count - 1] > 0.f;
 }
 
 // A point on the emissive triangles, a triangle by its power then uniformly
@@ -738,17 +739,17 @@ __device__ bool reproject(const PtScene& s, const PtFrame& f, const PtBuffers& b
   const V3 rel = p_prev - ld3(f.prev.eye);
   const float z = dot(rel, ld3(f.prev.w));
   if (z <= 0.f) return false;
-  // (in the tile's rectangle: the whole image without tiles)
-  const float uf = dot(rel, ld3(f.prev.u)) * (f.prev.d / z) + f.vp_x0 + f.vp_w * 0.5f;
-  const float vf = f.vp_y0 + f.vp_h * 0.5f - dot(rel, ld3(f.prev.v)) * (f.prev.d / z);
-  if (!(uf >= f.vp_cx0 && vf >= f.vp_cy0 && uf < (float)f.vp_cx1 && vf < (float)f.vp_cy1)) return false;
+  // (in the tile's rectangle last frame: the whole image without tiles)
+  const float uf = dot(rel, ld3(f.prev.u)) * (f.prev.d / z) + f.pv_x0 + f.pv_w * 0.5f;
+  const float vf = f.pv_y0 + f.pv_h * 0.5f - dot(rel, ld3(f.prev.v)) * (f.prev.d / z);
+  if (!(uf >= f.pv_cx0 && vf >= f.pv_cy0 && uf < (float)f.pv_cx1 && vf < (float)f.pv_cy1)) return false;
   const int cx = (int)floorf(uf), cy = (int)floorf(vf);
   // that pixel, or else one of its four neighbours: with the frames' jitter,
   // a thin leaf or an edge is often a pixel off
   const int dx[5] = {0, 1, -1, 0, 0}, dy[5] = {0, 0, 0, 1, -1};
   for (int k = 0; k < 5; ++k) {
     const int x = cx + dx[k], y = cy + dy[k];
-    if (x < f.vp_cx0 || x >= f.vp_cx1 || y < f.vp_cy0 || y >= f.vp_cy1) continue;
+    if (x < f.pv_cx0 || x >= f.pv_cx1 || y < f.pv_cy0 || y >= f.pv_cy1) continue;
     const int j = y * f.width + x;
     if (b.prev_g_inst[j] != inst) continue;
     if (dot(n_prev, ld4(b.prev_g_norm, j)) < 0.90f) continue;
@@ -880,10 +881,12 @@ __device__ __forceinline__ V3 camera_ray(const PtCamera& c, float x, float y) {
 
 // Tiled rendering: f and s as tile t (-1: none, whose rays hit nothing) sees
 // them: its camera, last frame's, its rectangle, its projection, the instances
-// it sees and its radiance cache cells. Kernels over pixels call their body
-// with these copies (PT_TILED), so that it reads the tile's camera where it
-// would read the frame's.
-__device__ __forceinline__ void tile_view(const PtBuffers& b, int t, PtFrame& f, PtScene& s) {
+// it sees and its radiance cache cells; with light sets (a scene of its own),
+// its exposure and tonemapping, its lights (into L, if given) and the emitters
+// it samples (only those it sees). Kernels over pixels call their body with
+// these copies (PT_TILED, PT_TILED_LIT), so that it reads the tile's camera
+// where it would read the frame's.
+__device__ __forceinline__ void tile_view(const PtBuffers& b, int t, PtFrame& f, PtScene& s, PtLights* L) {
   f.vp_tile = t;
   if (t < 0) {
     s.tlas_leaves = 0;
@@ -891,24 +894,57 @@ __device__ __forceinline__ void tile_view(const PtBuffers& b, int t, PtFrame& f,
     f.vp_hist = 0;
     return;
   }
-  const int* in = b.tile_info + 12 * t;
+  const int* in = b.tile_info + 24 * t;
   f.cam = b.tile_cam[t];
   f.prev = b.tile_prev[t];
   f.vp_x0 = in[0]; f.vp_y0 = in[1]; f.vp_w = in[2]; f.vp_h = in[3];
   f.vp_cx0 = in[4]; f.vp_cy0 = in[5]; f.vp_cx1 = in[6]; f.vp_cy1 = in[7];
   const bool all = in[8] != 0;
   f.vp_hist = in[9];
-  f.vp_cache = all ? -1 : t;
+  f.vp_cache = all ? -1 : in[10];  // (by the tile's id: its cells stay its own when tiles come and go)
+  f.pv_x0 = in[12]; f.pv_y0 = in[13]; f.pv_w = in[14]; f.pv_h = in[15];
+  f.pv_cx0 = in[16]; f.pv_cy0 = in[17]; f.pv_cx1 = in[18]; f.pv_cy1 = in[19];
+  f.cam_moved = in[11];  // (this tile's camera: another tile's turning leaves its history as it is)
   f.proj_m10 = b.tile_proj[2 * t];
   f.proj_m14 = b.tile_proj[2 * t + 1];
   s.tile_mask = all ? nullptr : b.tile_vis + (size_t)t * b.tile_words;
+  if (!all && b.tile_light_cdf) s.tri_light_cdf = b.tile_light_cdf + (size_t)t * s.tri_light_count;
+  const int set = in[21];
+  if (set >= 0 && b.tile_looks) {
+    const PtLook& look = b.tile_looks[set];
+    f.exposure = look.exposure;
+    f.tonemap = look.tonemap;
+    if (L) *L = look.lights;
+  }
+}
+// Whether pixel i is in a frozen tile (TinyViewportTile::frozen: the caller's
+// choice, honored while the tile is where it was, with the same camera): it
+// is not traced, and keeps showing its last image (the average, or TAA's).
+__device__ __forceinline__ bool pixel_frozen(const PtFrame& f, const PtBuffers& b, int i) {
+  if (f.vp_tiles <= 0) return false;
+  const int t = b.tile_of[i];
+  return t >= 0 && b.tile_info[24 * t + 22] != 0;
 }
 // body(s, ..., f, b, args) for pixel i: as its tile sees them, with tiles
+// (nothing in a frozen one); PT_TILED_LIT also with its lights (Lt in
+// call_tiled for the frame's L)
 #define PT_TILED(i, call_tiled, call)              \
   if (f.vp_tiles > 0) {                            \
+    if (pixel_frozen(f, b, i)) return;             \
     PtFrame ft = f;                                \
     PtScene st = s;                                \
-    tile_view(b, b.tile_of[i], ft, st);            \
+    tile_view(b, b.tile_of[i], ft, st, nullptr);   \
+    call_tiled;                                    \
+  } else {                                         \
+    call;                                          \
+  }
+#define PT_TILED_LIT(i, call_tiled, call)          \
+  if (f.vp_tiles > 0) {                            \
+    if (pixel_frozen(f, b, i)) return;             \
+    PtFrame ft = f;                                \
+    PtScene st = s;                                \
+    PtLights Lt = L;                               \
+    tile_view(b, b.tile_of[i], ft, st, &Lt);       \
     call_tiled;                                    \
   } else {                                         \
     call;                                          \
@@ -991,7 +1027,7 @@ __device__ __forceinline__ void gbuffer_body(const PtScene& s, const PtLights& L
 extern "C" __global__ void pt_gbuffer(PtScene s, PtLights L, PtFrame f, PtBuffers b) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= f.width * f.height) return;
-  PT_TILED(i, gbuffer_body(st, L, ft, b), gbuffer_body(s, L, f, b))
+  PT_TILED_LIT(i, gbuffer_body(st, Lt, ft, b), gbuffer_body(s, L, f, b))
 }
 
 // A path of up to 4 diffuse vertices (metal and glass redirect it without
@@ -1080,7 +1116,7 @@ extern "C" __global__ void pt_sharc_update(PtScene s, PtLights L, PtFrame f, PtB
   const int py = (i / tw) * tile + (f.frame_idx / tile) % tile;
   if (px >= f.width || py >= f.height) return;
   const int pi = py * f.width + px;
-  PT_TILED(pi, if (ft.vp_tile >= 0) sharc_path(st, L, ft, b, rec, px, py), sharc_path(s, L, f, b, rec, px, py))
+  PT_TILED_LIT(pi, if (ft.vp_tile >= 0) sharc_path(st, Lt, ft, b, rec, px, py), sharc_path(s, L, f, b, rec, px, py))
 }
 
 // the cache paths' samples (count vertices, of all tiles) into the cache
@@ -1181,7 +1217,7 @@ __device__ __forceinline__ void restir_initial_body(const PtScene& s, const PtLi
 extern "C" __global__ void pt_restir_initial(PtScene s, PtLights L, PtFrame f, PtBuffers b) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= f.width * f.height) return;
-  PT_TILED(i, restir_initial_body(st, L, ft, b), restir_initial_body(s, L, f, b))
+  PT_TILED_LIT(i, restir_initial_body(st, Lt, ft, b), restir_initial_body(s, L, f, b))
 }
 
 // merge last frame's reservoir at the reprojected pixel (M capped at 20) and
@@ -1241,7 +1277,7 @@ __device__ __forceinline__ void restir_reuse_body(const PtScene& s, const PtLigh
 extern "C" __global__ void pt_restir_reuse(PtScene s, PtLights L, PtFrame f, PtBuffers b) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= f.width * f.height) return;
-  PT_TILED(i, restir_reuse_body(st, L, ft, b), restir_reuse_body(s, L, f, b))
+  PT_TILED_LIT(i, restir_reuse_body(st, Lt, ft, b), restir_reuse_body(s, L, f, b))
 }
 )TINYPT",
 
@@ -1558,7 +1594,7 @@ __device__ __forceinline__ void shade_body(const PtScene& s, const PtLights& L, 
 extern "C" __global__ void pt_shade(PtScene s, PtLights L, PtFrame f, PtBuffers b) {
   const int i = f.shade_y0 * f.width + blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= f.shade_y1 * f.width) return;
-  PT_TILED(i, shade_body(st, L, ft, b), shade_body(s, L, f, b))
+  PT_TILED_LIT(i, shade_body(st, Lt, ft, b), shade_body(s, L, f, b))
 }
 
 __device__ __forceinline__ void temporal_body(const PtScene& s, const PtFrame& f, const PtBuffers& b) {
@@ -1674,6 +1710,7 @@ extern "C" __global__ void pt_atrous(PtFrame f, PtBuffers b, int step, const flo
   int px, py;
   const int i = pixel_index(f, px, py);
   if (i < 0) return;
+  if (pixel_frozen(f, b, i)) return;
   if (b.g_mat[i] != MAT_LAMBERTIAN) {
     st4(out_diff, i, ld4(in_diff, i));
     out_var[i] = in_var[i];
@@ -1732,6 +1769,7 @@ extern "C" __global__ void pt_atrous_spec(PtScene s, PtFrame f, PtBuffers b, int
   int px, py;
   const int i = pixel_index(f, px, py);
   if (i < 0) return;
+  if (pixel_frozen(f, b, i)) return;
   const V3 c_p = ld4(in_spec, i);
   const int inst = b.g_inst[i];
   float fuzz = 0.f;
@@ -1773,6 +1811,7 @@ extern "C" __global__ void pt_color(PtFrame f, PtBuffers b, const float* final_d
   int px, py;
   const int i = pixel_index(f, px, py);
   if (i < 0) return;
+  if (pixel_frozen(f, b, i)) return;
   const int mt = b.g_mat[i];
   V3 lin = ld4(b.g_albedo, i);
   if (mt == MAT_LAMBERTIAN) {
@@ -1880,16 +1919,21 @@ __device__ __forceinline__ void taa_body(const PtScene& s, const PtFrame& f, con
   V3 hist = v3(0.f);
   float speed = 0.f;
   if (z > 0.f && f.vp_hist != 0) {
-    float uf = dot(rel, ld3(f.prev.u)) * (f.prev.d / z) + f.vp_x0 + f.vp_w * 0.5f;
-    float vf = f.vp_y0 + f.vp_h * 0.5f - dot(rel, ld3(f.prev.v)) * (f.prev.d / z);
+    // (last frame's pixels: the tile may have moved or changed size on the image since)
+    const float psx = (float)f.pv_w / (float)f.vp_w, psy = (float)f.pv_h / (float)f.vp_h;
+    float uf = dot(rel, ld3(f.prev.u)) * (f.prev.d / z) + f.pv_x0 + f.pv_w * 0.5f;
+    float vf = f.pv_y0 + f.pv_h * 0.5f - dot(rel, ld3(f.prev.v)) * (f.prev.d / z);
     if (inst >= 0) {  // the surface point is the jittered sample's: from it to the pixel's centre
-      uf += 0.5f - f.jitter_x;
-      vf += 0.5f - f.jitter_y;
+      uf += (0.5f - f.jitter_x) * psx;
+      vf += (0.5f - f.jitter_y) * psy;
     }
     const float x = uf - 0.5f, y = vf - 0.5f;  // pixel centres at +0.5
-    if (x >= f.vp_cx0 - 0.5f && y >= f.vp_cy0 - 0.5f && x <= f.vp_cx1 - 0.5f && y <= f.vp_cy1 - 0.5f) {
-      hist = history_catmull_rom(prev, f.width, f.vp_cx0, f.vp_cy0, f.vp_cx1 - 1, f.vp_cy1 - 1, x, y);
-      speed = sqrtf((x - px) * (x - px) + (y - py) * (y - py));
+    if (x >= f.pv_cx0 - 0.5f && y >= f.pv_cy0 - 0.5f && x <= f.pv_cx1 - 0.5f && y <= f.pv_cy1 - 0.5f) {
+      hist = history_catmull_rom(prev, f.width, f.pv_cx0, f.pv_cy0, f.pv_cx1 - 1, f.pv_cy1 - 1, x, y);
+      // how far the view moved, in this frame's pixels: within the tile, so a tile that only moved or
+      // changed size on the image is still
+      const float hx = f.vp_x0 + (uf - f.pv_x0) / psx - 0.5f, hy = f.vp_y0 + (vf - f.pv_y0) / psy - 0.5f;
+      speed = sqrtf((hx - px) * (hx - px) + (hy - py) * (hy - py));
       have = true;
     }
   }
@@ -1903,6 +1947,7 @@ extern "C" __global__ void pt_taa(PtScene s, PtFrame f, PtBuffers b, const float
                                   float* out) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= f.width * f.height) return;
+  if (pixel_frozen(f, b, i)) { st4(out, i, ld4(prev, i)); return; }  // (frozen: its last image, kept)
   PT_TILED(i, taa_body(st, ft, b, color, prev, out), taa_body(s, f, b, color, prev, out))
 }
 
@@ -2017,11 +2062,20 @@ extern "C" __global__ void pt_still(PtFrame f, PtBuffers b) {
 }
 
 // the mean of TAA's results (taa, at the output's resolution) since the
-// delay, in mean
+// delay, in mean. With tiles, each tile's pixels count from when that tile
+// was last still (its camera and its place on the image), so a tile that
+// turns or moves does not restart the others' averages; the gaps between
+// tiles are not averaged.
 extern "C" __global__ void pt_converge(PtFrame f, PtBuffers b, const float* taa, float* mean, int count) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= count) return;
-  const long long n = (long long)b.still[4] - (long long)b.still[5];
+  long long still = (long long)b.still[4];
+  if (f.vp_tiles > 0) {  // (tiles trace at the output's resolution: i is the traced pixel)
+    if (pixel_frozen(f, b, i)) return;  // (frozen: its average, kept)
+    const int t = b.tile_of[i];
+    still = t < 0 ? 0ll : min(still, (long long)b.tile_info[24 * t + 20]);
+  }
+  const long long n = still - (long long)b.still[5];
   const V3 c = ld4(taa, i);
   if (n <= 0) { st4(mean, i, c); return; }
   const float k = (float)min(n + 1, 1ll << 22);
@@ -2080,6 +2134,11 @@ extern "C" __global__ void pt_composite(PtFrame f, PtBuffers b, const float* col
     cam = b.tile_cam[t];
     m10 = b.tile_proj[2 * t];
     m14 = b.tile_proj[2 * t + 1];
+    const int set = b.tile_info[24 * t + 21];
+    if (set >= 0 && b.tile_looks) {  // (a scene of its own: its exposure and tonemapping)
+      f.exposure = b.tile_looks[set].exposure;
+      f.tonemap = b.tile_looks[set].tonemap;
+    }
   }
   V3 lin = ld4(color, io);
   bool tonemapped = true;  // the views of light are exposed and tonemapped as the image is
@@ -2308,6 +2367,39 @@ extern "C" __global__ void pt_tri_light_cdf(const float* lights, int count, floa
   for (int k = lo; k < hi; ++k) {
     run += lights[16 * k + 13];
     cdf[k] = run;
+  }
+}
+
+// Tiles that see only some instances (a scene of their own): for tile
+// blockIdx.x, the running sum of the powers of the emitters it sees (vis: its
+// words of bits), as pt_tri_light_cdf, so that it samples its own emitters
+// and not the other scenes'
+__device__ __forceinline__ float tile_light_power(const float* lights, const unsigned* vis, int k) {
+  const int slot = (int)lights[16 * k + 14];
+  return ((vis[slot >> 5] >> (slot & 31)) & 1u) ? lights[16 * k + 13] : 0.f;
+}
+extern "C" __global__ void pt_tile_light_cdf(const float* lights, int count, const unsigned* vis, int words,
+                                             float* cdf) {
+  __shared__ float part[PT_CDF_THREADS];
+  const unsigned* v = vis + (size_t)blockIdx.x * words;
+  float* out = cdf + (size_t)blockIdx.x * count;
+  const int t = threadIdx.x;
+  const int chunk = (count + PT_CDF_THREADS - 1) / PT_CDF_THREADS;
+  const int lo = min(t * chunk, count), hi = min(lo + chunk, count);
+  float sum = 0.f;
+  for (int k = lo; k < hi; ++k) sum += tile_light_power(lights, v, k);
+  part[t] = sum;
+  __syncthreads();
+  for (int off = 1; off < PT_CDF_THREADS; off <<= 1) {
+    const float add = t >= off ? part[t - off] : 0.f;
+    __syncthreads();
+    part[t] += add;
+    __syncthreads();
+  }
+  float run = t > 0 ? part[t - 1] : 0.f;
+  for (int k = lo; k < hi; ++k) {
+    run += tile_light_power(lights, v, k);
+    out[k] = run;
   }
 }
 

@@ -221,6 +221,13 @@ class TinyPathTracer {
   void set_background(const ::TINY::TinyVector3f& top_left, const ::TINY::TinyVector3f& top_right,
                       const ::TINY::TinyVector3f& bottom_left, const ::TINY::TinyVector3f& bottom_right);
   void disable_background();
+  // Tiles with scenes of their own (render_tiled, each tile showing some
+  // instances): keeps the lights as they are now (sky, sun, lamp, background),
+  // with the exposure and the tonemapping, as light set `index`, which a tile
+  // takes as its own (TinyViewportTile::lights). Such a tile samples only the
+  // emitters it sees.
+  void store_lights(int index);
+  int light_set_count() const;
 
   // drops the accumulated history (temporal accumulation, the radiance cache)
   void reset();

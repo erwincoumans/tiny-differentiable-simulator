@@ -228,6 +228,11 @@ struct TinyPathTracer::Impl {
   // the emissive triangles: (slot, triangle) pairs, their world-space data, the running power
   DeviceBuffer tri_light_ids, tri_lights, tri_light_cdf;
   int tri_light_count{0};
+  // tiles with scenes of their own: the light sets they take theirs from
+  // (store_lights), and each such tile's running power of the emitters it sees
+  std::vector<PtLook> light_sets;
+  DeviceBuffer tile_looks, tile_light_cdf;
+  bool have_tile_cdf{false}, tile_lamps{false};
   std::vector<int> slot_shape_host;
 
   // the instances' BVH, the sort
@@ -269,16 +274,27 @@ struct TinyPathTracer::Impl {
   // change the image, last frame's; the time between frames.
   DeviceBuffer still_buf, mean;
   // Tiled rendering (render_tiled): this frame's tiles, as the kernels take
-  // them (PtBuffers::tile_*), and what they were last frame; the pixels'
-  // tiles and what each sees are made again only when the layout changes.
+  // them (PtBuffers::tile_*), and what each tile (by its id) was last frame:
+  // its camera, its rectangles (x0, y0, w, h, cx0, cy0, cx1, cy1) and the
+  // frames it has been still; the pixels' tiles and what each sees are made
+  // again only when the layout changes. Each tile is still or moving on its
+  // own: one that turns or moves does not restart the others' averaging.
+  struct TileSeen {
+    PtCamera cam;
+    std::array<int, 8> rect;
+    int still;
+    int set;
+  };
   struct Tiles {
     bool active{false}, was_active{false};
     int count{0}, words{0};
-    std::vector<PtCamera> cams, prev, last_cams;
-    std::vector<int> info, last_rects;
+    std::vector<PtCamera> cams, prev;
+    std::vector<int> info;
     std::vector<float> proj;
+    std::map<int, TileSeen> seen;
     unsigned long long layout{0};
-    bool have_layout{false}, moved{false};
+    bool have_layout{false};
+    bool subsets{false};  // whether a tile sees only some instances
   } tiles;
   DeviceBuffer tile_of_buf, tile_cam_buf, tile_prev_buf, tile_info_buf, tile_proj_buf, tile_vis_buf;
   // the regions of this frame's moving instances (pt_moving), and how many
@@ -388,7 +404,7 @@ struct TinyPathTracer::Impl {
     const char* names[] = {"pt_gbuffer",         "pt_sharc_update",   "pt_sharc_resolve", "pt_restir_initial",
                            "pt_restir_reuse",    "pt_shade",          "pt_temporal",      "pt_atrous",
                            "pt_composite",       "pt_atrous_spec",    "pt_color",         "pt_taa",    "pt_triangle_boxes", "pt_blas_leaf_boxes",
-                           "pt_instance_boxes", "pt_tri_lights",      "pt_tri_light_cdf",
+                           "pt_instance_boxes", "pt_tri_lights",      "pt_tri_light_cdf", "pt_tile_light_cdf",
                            "pt_bounds_init",     "pt_centroid_bounds", "pt_morton",       "pt_rs_histogram",
                            "pt_rs_scan",         "pt_rs_scatter",     "pt_karras",        "pt_leaves",
                            "pt_refit",           "pt_sharc_insert",   "pt_hash_words",    "pt_unpack_shade",
@@ -1101,6 +1117,8 @@ struct TinyPathTracer::Impl {
       b.tile_proj = tile_proj_buf.as<float>();
       b.tile_vis = tile_vis_buf.as<unsigned>();
       b.tile_words = tiles.words;
+      b.tile_looks = light_sets.empty() ? nullptr : tile_looks.as<PtLook>();
+      b.tile_light_cdf = have_tile_cdf ? tile_light_cdf.as<float>() : nullptr;
     }
     return b;
   }
@@ -1164,7 +1182,7 @@ struct TinyPathTracer::Impl {
   void gbuffer_restir(PtScene& scene, const PtLights& L, const PtFrame& f, PtBuffers& b) {
     const long long pixels = (long long)w * h;
     launch("pt_gbuffer", pixels, {&scene, &L, &f, &b});
-    if (L.lamp_on || scene.tri_light_count > 0) {  // ReSTIR: the lamp, or the emissive triangles
+    if (L.lamp_on || tile_lamps || scene.tri_light_count > 0) {  // ReSTIR: a lamp, or the emissive triangles
       launch("pt_restir_initial", pixels, {&scene, &L, &f, &b});
       launch("pt_restir_reuse", pixels, {&scene, &L, &f, &b});
       std::swap(res_a.ptr, res_b.ptr);
@@ -1200,58 +1218,88 @@ struct TinyPathTracer::Impl {
   // viewport, at vp_x, vp_y): their cameras, rectangles (their viewport_dims,
   // OpenGL's: from the bottom; here from the top, and maybe partly off the
   // image) and the instances each sees (internal_visual_instances, the
-  // renderer's slots; none listed: all), to the GPU. A tile keeps last frame
-  // as its history while its rectangle stays where it was.
+  // renderer's slots; none listed: all), to the GPU. A tile (by its id: the
+  // caller's, else its index) keeps last frame as its history while its
+  // camera sees the same view, also when it moved or changed size on the
+  // image (zooming the tiles): the kernels read the history from where it
+  // was (PtFrame::pv_*).
   void set_tiles(const std::vector<TinyViewportTile>& vt, int width, int height, int vp_x, int vp_y) {
     Tiles& T = tiles;
     const int n = int(vt.size());
     T.cams.resize(n);
     T.prev.resize(n);
-    T.info.assign(size_t(n) * 12, 0);
+    T.info.assign(size_t(n) * 24, 0);
     T.proj.resize(size_t(n) * 2);
     unsigned long long layout = 1469598103934665603ull;
     auto mix = [&layout](long long v) { layout = (layout ^ (unsigned long long)v) * 1099511628211ull; };
     mix(width);
     mix(height);
     mix(num_instances);
-    std::vector<int> rects(size_t(n) * 4);
-    bool moved = !T.was_active || int(T.last_cams.size()) != n;
+    // (the pose: d and corner follow the tile's size)
+    auto same_pose = [](const PtCamera& a, const PtCamera& b) {
+      return std::memcmp(a.eye, b.eye, sizeof(a.eye)) == 0 && std::memcmp(a.u, b.u, sizeof(a.u)) == 0 &&
+             std::memcmp(a.v, b.v, sizeof(a.v)) == 0 && std::memcmp(a.w, b.w, sizeof(a.w)) == 0;
+    };
+    // (moved, as trace() has it without tiles: turns under a quarter degree a frame are not)
+    auto moved = [](const PtCamera& a, const PtCamera& b) {
+      float d2 = 0.f, e2 = 0.f, dir = 0.f;
+      for (int i = 0; i < 3; ++i) {
+        d2 += (a.eye[i] - b.eye[i]) * (a.eye[i] - b.eye[i]);
+        e2 += a.eye[i] * a.eye[i];
+        dir += a.w[i] * b.w[i];
+      }
+      return std::sqrt(d2) > 1e-6f * std::max(1.f, std::sqrt(e2)) || dir < 0.99999f;
+    };
+    T.subsets = false;
+    std::map<int, TileSeen> seen;
     for (int t = 0; t < n; ++t) {
       const TinyViewportTile& tile = vt[t];
+      const int id = tile.id >= 0 ? tile.id : t;
       const int tw = std::max(1, tile.viewport_dims[2]), th = std::max(1, tile.viewport_dims[3]);
       const int x0 = tile.viewport_dims[0] - vp_x, y0 = height - (tile.viewport_dims[1] - vp_y + th);
       const int cx0 = std::max(x0, 0), cy0 = std::max(y0, 0);
       const int cx1 = std::min(x0 + tw, width), cy1 = std::min(y0 + th, height);
+      const std::array<int, 8> rect = {x0, y0, tw, th, cx0, cy0, std::max(cx0, cx1), std::max(cy0, cy1)};
       const bool all = tile.visual_instances.empty();
-      const bool same_place = T.was_active && int(T.last_rects.size()) == 4 * n && T.last_rects[4 * t] == x0 &&
-                              T.last_rects[4 * t + 1] == y0 && T.last_rects[4 * t + 2] == tw &&
-                              T.last_rects[4 * t + 3] == th;
+      const auto last = T.seen.find(id);
+      const bool hist = T.was_active && frame_idx > 0 && last != T.seen.end() && !seen.count(id);
       T.cams[t] = camera(tile.view_matrix.data(), tile.projection_matrix.data(), tw, th);
-      T.prev[t] = same_place && frame_idx > 0 ? T.last_cams[t] : T.cams[t];
-      moved |= !same_place || std::memcmp(&T.cams[t], &T.prev[t], sizeof(PtCamera)) != 0;
-      int* in = &T.info[size_t(t) * 12];
-      in[0] = x0; in[1] = y0; in[2] = tw; in[3] = th;
-      in[4] = cx0; in[5] = cy0; in[6] = std::max(cx0, cx1); in[7] = std::max(cy0, cy1);
+      T.prev[t] = hist ? last->second.cam : T.cams[t];
+      // its light set (scenes of their own; -1: the frame's lights)
+      const int set = tile.lights >= 0 && tile.lights < int(light_sets.size()) ? tile.lights : -1;
+      // still: its camera, its place and its lights as last frame (any change restarts its averaging)
+      const bool still = hist && same_pose(T.cams[t], T.prev[t]) && last->second.rect == rect &&
+                         last->second.set == set;
+      const int still_frames = still ? std::min(last->second.still + 1, 1 << 30) : 0;
+      int* in = &T.info[size_t(t) * 24];
+      for (int a = 0; a < 8; ++a) in[a] = rect[a];
       in[8] = all ? 1 : 0;
-      in[9] = same_place ? 1 : 0;
+      in[9] = hist ? 1 : 0;
+      in[10] = id;
+      in[11] = hist && moved(T.cams[t], T.prev[t]) ? 1 : 0;
+      for (int a = 0; a < 8; ++a) in[12 + a] = hist ? last->second.rect[a] : rect[a];
+      in[20] = still_frames;
+      in[21] = set;
+      // frozen (the caller's choice: nothing in it changes): not traced, its last image kept; only where it was
+      // traced last frame, with the same camera and lights (else there is no image of it to keep)
+      in[22] = tile.frozen && still ? 1 : 0;
+      T.subsets |= !all;
       T.proj[2 * t] = tile.projection_matrix[10];
       T.proj[2 * t + 1] = tile.projection_matrix[14];
-      rects[4 * t] = x0; rects[4 * t + 1] = y0; rects[4 * t + 2] = tw; rects[4 * t + 3] = th;
-      for (int a = 0; a < 4; ++a) mix(rects[4 * t + a]);
+      seen[id] = TileSeen{T.cams[t], rect, still_frames, set};
+      for (int a = 0; a < 4; ++a) mix(rect[a]);
       mix(all ? -1 : (long long)tile.internal_visual_instances.size());
       if (!all) {
         for (int slot : tile.internal_visual_instances) mix(slot);
       }
     }
     T.count = n;
-    T.moved = moved;
-    T.last_rects = rects;
-    T.last_cams = T.cams;
+    T.seen.swap(seen);
     if (!T.have_layout || layout != T.layout) {
       // the pixels' tiles (a later tile over an earlier one) and the instances each sees
       std::vector<int> tile_of(size_t(width) * height, -1);
       for (int t = 0; t < n; ++t) {
-        const int* in = &T.info[size_t(t) * 12];
+        const int* in = &T.info[size_t(t) * 24];
         for (int y = in[5]; y < in[7]; ++y) std::fill(&tile_of[size_t(y) * width + in[4]], &tile_of[size_t(y) * width + in[6]], t);
       }
       upload(tile_of_buf, tile_of.data(), tile_of.size() * 4);
@@ -1315,6 +1363,8 @@ struct TinyPathTracer::Impl {
     f.vp_x0 = 0; f.vp_y0 = 0; f.vp_w = w; f.vp_h = h;
     f.vp_cx0 = 0; f.vp_cy0 = 0; f.vp_cx1 = w; f.vp_cy1 = h;
     f.vp_hist = 1;
+    f.pv_x0 = 0; f.pv_y0 = 0; f.pv_w = w; f.pv_h = h;
+    f.pv_cx0 = 0; f.pv_cy0 = 0; f.pv_cx1 = w; f.pv_cy1 = h;
     if (tiles.active != tiles.was_active) have_prev_cam = false;  // (from or to tiles: no history)
     if (tiles.active && tiles.count > 0) {
       f.cam = tiles.cams[0];
@@ -1330,7 +1380,7 @@ struct TinyPathTracer::Impl {
         dir += f.cam.w[i] * prev_cam.w[i];
       }
       f.cam_moved = (std::sqrt(moved) > 1e-6f * std::max(1.f, std::sqrt(eye)) || dir < 0.99999f) ? 1 : 0;
-      if (tiles.active) f.cam_moved = tiles.moved ? 1 : 0;
+      if (tiles.active) f.cam_moved = 0;  // (each tile's own: tile_view)
     } else {
       f.prev = f.cam;
       f.cam_moved = 0;
@@ -1354,9 +1404,11 @@ struct TinyPathTracer::Impl {
       last_knobs = k;
       have_knobs = true;
       // (any change of the camera: cam_moved overlooks turns under a quarter
-      // degree a frame, which averaging would smear)
-      const bool cam_changed = !have_prev_cam || std::memcmp(&f.cam, &prev_cam, sizeof(PtCamera)) != 0 ||
-                               (tiles.active && tiles.moved);
+      // degree a frame, which averaging would smear. With tiles, each tile
+      // restarts its own averaging when its camera or its place changes:
+      // pt_converge, by the tile's still frames)
+      const bool cam_changed =
+          !have_prev_cam || (!tiles.active && std::memcmp(&f.cam, &prev_cam, sizeof(PtCamera)) != 0);
       f.still_reset = (frame_idx == 0 || cam_changed || knobs_changed) ? 1 : 0;
       f.converge_delay = settings.converge
                              ? int(std::ceil(std::max(settings.converge_after, 0.f) / std::max(frame_period, 1e-4)))
@@ -1383,6 +1435,24 @@ struct TinyPathTracer::Impl {
     }
     L.bg_on = background_on ? 1 : 0;
     for (int k = 0; k < 12; ++k) L.bg[k] = background[k];
+    // tiles with scenes of their own: their light sets, scaled as the frame's
+    tile_lamps = false;
+    if (tiles.active && !light_sets.empty()) {
+      std::vector<PtLook> looks = light_sets;
+      for (PtLook& look : looks) {
+        PtLights& l = look.lights;
+        for (int a = 0; a < 3; ++a) {
+          l.sun_radiance[a] *= settings.sun_scale;
+          l.sun_disk[a] *= settings.sun_scale;
+          l.sky_zenith[a] *= settings.sky_scale;
+          l.sky_horizon[a] *= settings.sky_scale;
+          l.sky_ground[a] *= settings.sky_scale;
+          l.lamp_emit[a] *= settings.lamp_scale;
+        }
+        tile_lamps |= l.lamp_on != 0;
+      }
+      upload(tile_looks, looks.data(), looks.size() * sizeof(PtLook));
+    }
     PtBuffers b = buffers();
     PtBuffers wb{};
     if (wk) wb = wk->buffers();
@@ -1903,6 +1973,17 @@ struct TinyPathTracer::Impl {
       int count = tri_light_count;
       launch("pt_tri_lights", count, {&scene, &ids, &count, &lights_out});
       launch_blocks("pt_tri_light_cdf", 1, 1024, {&lights_out, &count, &cdf});
+      // tiles that see only some instances (scenes of their own) sample only the emitters they see
+      have_tile_cdf = tiles.active && tiles.subsets && tiles.count > 0;
+      if (have_tile_cdf) {
+        tile_light_cdf.reserve(*driver, size_t(tiles.count) * count * 4);
+        float* tile_cdf = tile_light_cdf.as<float>();
+        const unsigned* vis = tile_vis_buf.as<unsigned>();
+        int words = tiles.words;
+        launch_blocks("pt_tile_light_cdf", unsigned(tiles.count), 1024, {&lights_out, &count, &vis, &words, &tile_cdf});
+      }
+    } else {
+      have_tile_cdf = false;
     }
     scene.tlas_child = tlas_child.as<int>();
     scene.tlas_box = tlas_box.as<float>();
@@ -2124,6 +2205,22 @@ void TinyPathTracer::disable_background() {
   impl_->background_on = false;
   impl_->reset();
 }
+
+void TinyPathTracer::store_lights(int index) {
+  Impl& m = *impl_;
+  if (index < 0) return;
+  if (m.default_lights) m.update_lights(m.lights_axis >= 0 ? m.lights_axis : 1);  // (the default sun and sky, made)
+  PtLook look{};
+  look.lights = m.lights;
+  look.lights.bg_on = m.background_on ? 1 : 0;
+  for (int k = 0; k < 12; ++k) look.lights.bg[k] = m.background[k];
+  look.exposure = exposure;
+  look.tonemap = tonemap;
+  if (int(m.light_sets.size()) <= index) m.light_sets.resize(size_t(index) + 1, look);
+  m.light_sets[size_t(index)] = look;
+}
+
+int TinyPathTracer::light_set_count() const { return int(impl_->light_sets.size()); }
 
 void TinyPathTracer::reset() { impl_->reset(); }
 int TinyPathTracer::frame_index() const { return impl_->frame_idx; }

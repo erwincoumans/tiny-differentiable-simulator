@@ -20,6 +20,7 @@ are the demo's (pathtracer_demo.py), downloaded on first use.
 import argparse
 import math
 import os
+import random
 import sys
 import time
 
@@ -122,10 +123,9 @@ class TileCamera(demo.FlyCamera):
         self.view = cam.get_camera_view_matrix()
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("model", nargs="?", choices=list(demo.MODELS), default="bistro")
-    parser.add_argument("--tiles", default="4x4", help="columns x rows")
+def add_arguments(parser, tiles="4x4"):
+    """The tiled viewer's options."""
+    parser.add_argument("--tiles", default=tiles, help="columns x rows")
     parser.add_argument("--tile-aspect", type=float, default=16 / 9, help="a tile's width / height")
     parser.add_argument("--width", type=int, default=1600)
     parser.add_argument("--height", type=int, default=900)
@@ -134,17 +134,25 @@ def main():
     parser.add_argument("--egl-device", type=int, default=0, help="with --headless, the EGL device (GPU)")
     parser.add_argument("--cuda-device", type=int, default=0, help="the CUDA device: the window's GPU")
     parser.add_argument("--save", default="", help="with --headless, save the last frame to this PNG")
-    args = parser.parse_args()
-    cols, rows = (max(1, int(v)) for v in args.tiles.lower().split("x"))
-    n = cols * rows
+    parser.add_argument("--idle", type=float, default=3.0, metavar="SECONDS",
+                        help="a tile whose camera and place have not changed for this long is no longer traced (its "
+                             "image is kept: TinyViewportTile.frozen); with all of them so, the window waits for input "
+                             "without drawing (0: always trace)")
 
+
+def grid(args):
+    """The tiles' columns and rows (--tiles)."""
+    return tuple(max(1, int(v)) for v in args.tiles.lower().split("x"))
+
+
+def open_app(args, title):
+    """pytinyopengl3 and its app: a window (or EGL, --headless), path traced on --cuda-device."""
     import pytinyopengl3 as p
     try:
         import pytinyopengl3_nvrtc
         pytinyopengl3_nvrtc.ensure()
     except ImportError:
         pass
-    title = "Tiled path tracing"
     if args.headless:
         app = p.TinyOpenGL3App(title, args.width, args.height, True, 2, args.egl_device,
                                maxShapeCapacityInBytes=512 << 20)
@@ -153,25 +161,86 @@ def main():
         demo.splash(app, "Please wait a little while loading assets")
     app.set_background_color(0.11, 0.12, 0.14)     # (between the tiles' cards)
     app.renderer.enable_path_tracer(True, args.cuda_device)
-    viewer = demo.Viewer(p, app)
-    viewer.show(args.model)
-    home = dict(viewer.camera)
+    return p, app
 
-    # each tile's camera: the model's, turned a little more for each tile
-    def home_of(k):
-        spread = 9.0 * (k - (n - 1) / 2)
-        return dict(home, yaw=home["yaw"] + spread, pitch=home["pitch"] - 3.0 * ((k // cols) - (rows - 1) / 2))
 
+def forward(yaw, pitch):
+    """The fly camera's view direction for a yaw and a pitch (degrees)."""
+    y, q = math.radians(yaw), math.radians(pitch)
+    return [math.cos(q) * math.sin(y), math.sin(q), math.cos(q) * math.cos(y)]
+
+
+def turned_views(home, count, aspect, keep=None, keep_radius=0.0, seed=7):
+    """count cameras with home's eye, each looking a little to the side (up to 20 degrees of yaw and 8 of pitch,
+    the same for a seed), always with keep (a point, with keep_radius about it; home's target if None) in sight.
+    (Turning them about the target instead put some eyes outside the room.)"""
+    eye = [t - c * home["distance"] for t, c in zip(home["target"], forward(home["yaw"], home["pitch"]))]
+    keep = home["target"] if keep is None else keep
+    tan_v = math.tan(math.radians(home["fov"]) / 2)
+    tan_h = tan_v * aspect
+
+    def in_view(yaw, pitch, margin=0.8):
+        """Whether keep, with its radius, is within margin of the tile's half-width and half-height."""
+        f = forward(yaw, pitch)
+        r = [-f[2], 0.0, f[0]]
+        length = math.hypot(r[0], r[2]) or 1.0
+        r = [r[0] / length, 0.0, r[2] / length]
+        u = [r[1] * f[2] - r[2] * f[1], r[2] * f[0] - r[0] * f[2], r[0] * f[1] - r[1] * f[0]]
+        d = [a - b for a, b in zip(keep, eye)]
+        z = sum(a * b for a, b in zip(d, f))
+        if z <= keep_radius:
+            return False
+        x = abs(sum(a * b for a, b in zip(d, r))) / z
+        y = abs(sum(a * b for a, b in zip(d, u))) / z
+        return x + keep_radius / z <= margin * tan_h and y + keep_radius / z <= margin * tan_v
+
+    rng = random.Random(seed)
+    views = []
+    for _ in range(count):
+        yaw, pitch = home["yaw"], home["pitch"]
+        for _ in range(100):
+            dy, dp = rng.uniform(-20.0, 20.0), rng.uniform(-8.0, 8.0)
+            if in_view(home["yaw"] + dy, home["pitch"] + dp):
+                yaw, pitch = home["yaw"] + dy, home["pitch"] + dp
+                break
+        target = [e + c * home["distance"] for e, c in zip(eye, forward(yaw, pitch))]
+        views.append(dict(home, yaw=yaw, pitch=pitch, target=target))
+    return views
+
+
+def run(p, app, args, title, specs, about):
+    """The tiles' window (or --headless frames): one tile for each of specs, dicts with its camera (as the models
+    have theirs: target, distance, yaw, pitch, fov), and optionally the instances it shows (instances; none: all),
+    its light set (lights: TinyPathTracer.store_lights' index), whether what it shows moves (dynamic: a physics
+    engine's moving objects; it is then never frozen) and a label for the status line.
+
+    Idling (--idle): a tile is frozen (TinyViewportTile.frozen: not traced, its last image kept) once its camera and
+    its place on the window have not changed for --idle seconds; with every tile in view frozen and no input, the
+    loop handles the window's events and sleeps between them, drawing nothing, until something changes."""
+    cols, rows = grid(args)
+    n = min(len(specs), cols * rows)
     cams = []
     for k in range(n):
         c = TileCamera(p, app)
-        c.reset(home_of(k))
+        c.reset(specs[k]["camera"])
         cams.append(c)
     tiles = [p.TinyViewportTile() for _ in range(n)]
-    for t in tiles:
-        t.visual_instances = []     # all of the scene in every tile
+    for k, t in enumerate(tiles):
+        t.visual_instances = list(specs[k].get("instances", []))   # (none: all of the scene)
+        t.lights = specs[k].get("lights", -1)
+        t.id = k                    # (only the tiles in view are passed: the tracer knows each by its id, and keeps
+                                    # its history while the tiles zoom and pan)
     nav = TileNavigation(cols, rows, n, args.tile_aspect, (max(1, app.window.get_width()), max(1, app.window.get_height())))
     clock = dict(last=time.perf_counter())
+    # idling: each tile's camera, place and projection as last drawn, and since when (a change wakes it); whether
+    # every tile in view was frozen in the last frame drawn
+    seen = [None] * n
+    since = [0.0] * n
+    idle = dict(all=False, drawn=False, size=None, active=0)
+
+    def wake_all():
+        for k in range(n):
+            since[k] = time.perf_counter()
 
     def frame():
         """The tiles in view, traced (render_scene_tiled): their cards' rectangles (OpenGL's: from the bottom
@@ -181,7 +250,6 @@ def main():
         now = time.perf_counter()
         nav.move(min(now - clock["last"], 0.05))
         clock["last"] = now
-        near = home["distance"] * 0.01
         shown = []
         for k, (c, t) in enumerate(zip(cams, tiles)):
             x, y, tw, th = nav.rect(k)
@@ -191,10 +259,18 @@ def main():
             t.view_matrix = c.view
             x0, y0, x1, y1 = round(x), round(y), round(x + tw), round(y + th)
             t.viewport_dims = [x0, h - y1, max(1, x1 - x0), max(1, y1 - y0)]
-            t.projection_matrix = list(demo.perspective(home["fov"], tw / th, near, near * 1e4))
+            camera = specs[k]["camera"]
+            near = camera["distance"] * 0.01
+            t.projection_matrix = list(demo.perspective(camera["fov"], tw / th, near, near * 1e4))
+            key = (tuple(t.view_matrix), tuple(t.viewport_dims), tuple(t.projection_matrix))
+            if key != seen[k]:
+                seen[k], since[k] = key, now
+            t.frozen = (args.idle > 0 and not specs[k].get("dynamic", False) and now - since[k] >= args.idle)
             shown.append(t)
         if shown:
             app.renderer.render_scene_tiled(shown, p.DEFAULT_RENDERMODE)
+        idle["all"] = all(t.frozen for t in shown)
+        idle["active"] = sum(not t.frozen for t in shown)
         return w, h
 
     if args.headless:
@@ -221,7 +297,7 @@ def main():
     # The tile under the mouse gets the keys, a left-drag (turn: from CLICK_PX on, so that a click turns
     # nothing) and a right-drag (pan); a left click glides into it, a middle-drag pans the tiles, the wheel zooms
     # them. A drag stays with what it started on.
-    state = dict(mouse=(0.0, 0.0), gesture=None)
+    state = dict(mouse=(0.0, 0.0), gesture=None, input=False)
 
     def fraction(x, y):
         return x / max(1, nav.size[0]), y / max(1, nav.size[1])
@@ -240,6 +316,7 @@ def main():
                     move=window.get_mouse_move_callback(), wheel=window.get_wheel_callback())
 
     def on_key(key, down):
+        state["input"] = True
         k = focused()
         if 0 < key < 128 and k is not None:
             cams[k].key(chr(key).lower(), down)
@@ -250,11 +327,12 @@ def main():
         elif down and 0 < key < 128:
             ch = chr(key).lower()
             if ch == "r" and k is not None:
-                cams[k].reset(home_of(k))
+                cams[k].reset(specs[k]["camera"])
             elif ch == "t":
                 app.renderer.enable_path_tracer(not app.renderer.path_tracing, args.cuda_device)
 
     def on_button(button, down, x, y):
+        state["input"] = True
         state["mouse"] = (x, y)
         if down:
             k = tile_under(x, y)
@@ -281,6 +359,10 @@ def main():
 
     def on_move(x, y):
         last = state["mouse"]
+        # (moving the mouse draws a frame only when it changes something: a drag, the outlined tile, the panel)
+        if (state["gesture"] or tile_under(x, y) != tile_under(*last)
+                or (panel is not None and panel.want_capture_mouse)):
+            state["input"] = True
         state["mouse"] = (x, y)
         g = state["gesture"]
         if not g:
@@ -296,6 +378,7 @@ def main():
             nav.pan(x - last[0], y - last[1])
 
     def on_wheel(dx, dy):
+        state["input"] = True
         if dy:
             nav.zoom(dy, *fraction(*state["mouse"]))
 
@@ -310,8 +393,7 @@ def main():
                        "## The tile under the mouse\nW / S\tforward, back\nA / D\tleft, right\nQ / E\tdown, up\n"
                        "Shift\tfaster\nleft-drag\tturn\nright-drag\tpan\nR\tits camera back\n\n"
                        "## All\nT\tpath tracer or rasterizer\nH\tthis panel\nEsc\tquit\n\n"
-                       f"{n} tiles, each its own camera; the ones in view are path traced in one pass "
-                       "(render_scene_tiled).")
+                       + about)
 
     def outline(k, h):
         """A 2-pixel frame around tile k (the one the mouse flies)."""
@@ -325,24 +407,34 @@ def main():
             GL.glClearBufferfv(GL.GL_COLOR, 0, (1.0, 0.8, 0.3, 1.0))
         GL.glDisable(GL.GL_SCISSOR_TEST)
 
-    fps_t, fps_frames = time.perf_counter(), 0
+    shown_title = None
     try:
         while not window.requested_exit():
+            # idle: every tile in view frozen and drawn so, no input since, the same window: wait, drawing nothing
+            # (the events are handled here: input sets state["input"]); a sleep between, not a busy loop
+            size = (window.get_width(), window.get_height())
+            if idle["all"] and idle["drawn"] and not state["input"] and size == idle["size"]:
+                window.pump_messages()
+                time.sleep(1 / 60)
+                continue
+            if panel and state["input"] and (panel.want_capture_mouse or panel.want_capture_keyboard):
+                wake_all()      # (the panel's settings change what every tile shows)
+            state["input"] = False
             w, h = frame()
+            # the title: how many views are traced; the others are idle (frozen, or out of view: not traced)
+            text = f"{title}  |  {idle['active']}/{n} views active"
+            if text != shown_title:
+                window.set_window_title(text)
+                shown_title = text
+            idle["drawn"], idle["size"] = idle["all"], (w, h)
             k = focused()
             if k is not None:
                 outline(k, h)
             if panel:
-                panel.set_status(f"{args.model}: {n} tiles" + (f", the mouse's: {k + 1}" if k is not None else ""))
+                panel.set_status(f"{n} tiles" + (f", the mouse's: {k + 1}, {specs[k].get('label', '')}"
+                                                  if k is not None else ""))
                 panel.draw()
             app.swap_buffer()
-            fps_frames += 1
-            now = time.perf_counter()
-            if now - fps_t >= 1.0:
-                mode = "path traced" if app.renderer.path_tracing else "rasterized"
-                window.set_window_title(f"{title}  |  {fps_frames / (now - fps_t):.0f} FPS  |  {n} tiles, {mode}"
-                                        "  |  wheel: zoom, middle-drag: pan, click: into a tile  |  H: settings, help")
-                fps_t, fps_frames = now, 0
     finally:
         if panel:
             panel.close()
@@ -351,6 +443,26 @@ def main():
         window.set_mouse_move_callback(previous["move"])
         window.set_wheel_callback(previous["wheel"])
     return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("model", nargs="?", choices=list(demo.MODELS), default="bistro")
+    add_arguments(parser)
+    args = parser.parse_args()
+    cols, rows = grid(args)
+    title = "TinyPathTracer"
+    p, app = open_app(args, title)
+    viewer = demo.Viewer(p, app)
+    viewer.show(args.model)
+    home = dict(viewer.camera)
+    # each tile's camera: the model's eye, as the single view has it, looking a little to the side, with what the
+    # view is of in sight: the hotel's sphere, or else the model's camera target
+    keep, radius = (demo.HOTEL_SPHERE[0], demo.HOTEL_SPHERE[1] / 2) if args.model == "hotel" else (None, 0.0)
+    views = turned_views(home, cols * rows, args.tile_aspect, keep, radius)
+    specs = [dict(camera=v, label=args.model) for v in views]
+    return run(p, app, args, title, specs, f"{cols * rows} tiles, each its own camera; the ones in view are path "
+                                           "traced in one pass (render_scene_tiled).")
 
 
 if __name__ == "__main__":

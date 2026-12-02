@@ -92,6 +92,14 @@ struct PtLights {
   float bg[12];
 };
 
+struct PtLook {
+  PtLights lights;
+  float exposure;
+  int tonemap;
+  int pad0;
+  int pad1;
+};
+
 struct PtCamera {
   float eye[3];
   float u[3];
@@ -156,7 +164,19 @@ struct PtFrame {
   int vp_cy0;
   int vp_cx1;
   int vp_cy1;
-  int vp_hist;  // whether the tile's last frame is history (it did not move on the image)
+  int vp_hist;  // whether the tile's last frame is history (it was traced last frame)
+  // where the tile was last frame (rectangle and part in the image, as vp_*),
+  // which history is read from: a tile keeps its history while it moves or
+  // changes size on the image (zooming the tiles), since its camera sees the
+  // same view. Without tiles: the image.
+  int pv_x0;
+  int pv_y0;
+  int pv_w;
+  int pv_h;
+  int pv_cx0;
+  int pv_cy0;
+  int pv_cx1;
+  int pv_cy1;
 };
 
 struct PtReservoir {
@@ -215,9 +235,13 @@ struct PtBuffers {
   // frame's, and the frames since anything changed (pt_still)
   unsigned long long* still;
   // tiled rendering: each pixel's tile (-1: none); each tile's camera, last
-  // frame's, its rectangles (12 ints: x0, y0, w, h, cx0, cy0, cx1, cy1, whether
-  // it sees all instances, 3 unused), its projection's entries 10 and 14, and
-  // the instances it sees (tile_words words of bits a tile)
+  // frame's, its rectangles (24 ints: x0, y0, w, h, cx0, cy0, cx1, cy1, whether
+  // it sees all instances, whether it has history, its id, whether its camera
+  // moved, last frame's x0 .. cy1, the frames it has been still: its camera and
+  // its place, its light set (-1: the frame's), whether it is frozen (not
+  // traced: its last image kept), 1 unused), its projection's
+  // entries 10 and 14, and the instances it sees (tile_words words of bits a
+  // tile)
   const int* tile_of;
   const PtCamera* tile_cam;
   const PtCamera* tile_prev;
@@ -230,6 +254,13 @@ struct PtBuffers {
   // each, a box and the instance's slot), and how many
   const float* moving_boxes;
   const int* moving_count;
+  // tiled rendering, scenes of their own: the light sets (TinyPathTracer::
+  // store_lights: lights, exposure and tonemapping) the tiles take theirs from,
+  // or null; and for each tile that sees only some instances, the running sum
+  // of the powers of the emitters it sees (tri_light_count floats a tile), or
+  // null
+  const PtLook* tile_looks;
+  const float* tile_light_cdf;
 };
 
 )

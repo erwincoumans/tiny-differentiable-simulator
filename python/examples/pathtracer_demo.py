@@ -14,7 +14,7 @@ The built-in atrium and hotel generate their geometry, material textures and lig
 Controls: H shows the panel (ImGui): the settings (the averaging, denoiser, anti-aliasing, lights, the buffers
 to view, ...), the scenes (click one) and these keys. N / B: next / previous model, 1 - 9 / 0: a model.
 Free flight: W / S forward and back, A / D left and right, Q / E down and up (Shift: faster); left-drag looks
-around, right-drag pans, the wheel moves forward and back. V: denoiser on/off; T: trace at 1, 0.75 or 0.5 of the
+around, right-drag pans (the wheel does nothing). V: denoiser on/off; T: trace at 1, 0.75 or 0.5 of the
 window's resolution; G: one GPU or two; - / =: exposure; R: reset the camera; P: save a PNG.
 
 With the camera and the scene still, the frames are averaged after half a second: the image settles and stops
@@ -364,7 +364,7 @@ class AtriumMesh:
             self.face("orb", [point(rings[-1], b), point(rings[-1], a), (x, y + r, z)])
         self.face("orb", [point(rings[0], math.tau * k / 32) for k in range(32)])
 
-    def upload(self, p, renderer, hotel):
+    def upload(self, p, renderer, hotel, offset=(0.0, 0.0, 0.0)):
         textures = {name: renderer.register_texture(tex.ravel(), tex.shape[1], tex.shape[0], True)
                     for name, tex in atrium_textures(hotel).items()}
         finishes = {"orb": ("calcite", (1, 1, 1)), "burgundy": ("stone", (.69, .46, .52)),
@@ -397,10 +397,13 @@ class AtriumMesh:
             elif mat in emit:
                 renderer.set_shape_material(shape, p.MATERIAL_EMISSIVE, 0., emit[mat])
                 color = tuple(min(1., v) for v in emit[mat])
-            instance = renderer.register_graphics_instance(shape, V(0, 0, 0), p.TinyQuaternionf(0, 0, 0, 1),
+            instance = renderer.register_graphics_instance(shape, V(*offset), p.TinyQuaternionf(0, 0, 0, 1),
                                                            V(*color), V(1, 1, 1), 1., True)
             out.append((None, instance, color))
         return out
+
+
+HOTEL_SPHERE = ((7.84, 3.60, -11.56), 3.88)   # the hotel lobby's crystal sphere: centre, diameter (m)
 
 
 def cornell_glass_sphere(p, app, center, diameter):
@@ -513,7 +516,7 @@ def furnish_hotel(m):
                 m.face("foliage", corners)
 
 
-def build_atrium(p, app, hotel=False):
+def build_atrium(p, app, hotel=False, offset=(0.0, 0.0, 0.0)):
     """Reconstruct the reference atrium in meters, with Y up and the rear portal at negative Z."""
     m = AtriumMesh()
     box = m.box
@@ -627,9 +630,10 @@ def build_atrium(p, app, hotel=False):
             m.face("diffuser_bright" if j in (1, 2) else "diffuser", [(x, 11.05, za), (x + 3.2, 11.05, za), (x + 3.2, 11.05, zb), (x, 11.05, zb)])
             box("stone", x + 1.565, x + 1.635, 11.02, 11.045, za, zb)
             box("stone", x, x + 3.2, 11.02, 11.045, za + 1.565, za + 1.635)
-    built = m.upload(p, app.renderer, hotel)
+    built = m.upload(p, app.renderer, hotel, offset)
     if hotel:
-        built.append(cornell_glass_sphere(p, app, (7.84, 3.60, -11.56), 3.88))
+        center, diameter = HOTEL_SPHERE
+        built.append(cornell_glass_sphere(p, app, [c + o for c, o in zip(center, offset)], diameter))
     return built
 
 
@@ -641,14 +645,18 @@ class Viewer:
     def __init__(self, p, app, variant=None):
         self.p, self.app, self.r, self.variant = p, app, app.renderer, variant
         self.loaded = {}    # model -> (its shapes, [(instance, color)])
+        self.offsets = {}   # model -> where it is placed (added to its positions, lamp and camera; default: 0)
         self.name = None
         self.camera = None
 
+    def offset(self, name):
+        return tuple(self.offsets.get(name, (0.0, 0.0, 0.0)))
+
     def build_atrium(self):
-        return build_atrium(self.p, self.app)
+        return build_atrium(self.p, self.app, offset=self.offset("atrium"))
 
     def build_hotel(self):
-        return build_atrium(self.p, self.app, hotel=True)
+        return build_atrium(self.p, self.app, hotel=True, offset=self.offset("hotel"))
 
     def build_cornell_vehicles(self):
         """The Cornell box (meters, y up), a glass sphere and three vehicles, as opengl_pathtracer_cornell.cpp
@@ -656,11 +664,12 @@ class Viewer:
         p, r = self.p, self.r
         V, Q = p.TinyVector3f, p.TinyQuaternionf
         directory = fetch("cornell_vehicles")
+        o = self.offset("cornell_vehicles")
         out = []
         for s in p.load_obj(self.app, os.path.join(directory, "cornell_box.obj")):
-            out.append((s, r.register_graphics_instance(s.shape, V(0, 0, 0), Q(0, 0, 0, 1), V(*s.color),
+            out.append((s, r.register_graphics_instance(s.shape, V(*o), Q(0, 0, 0, 1), V(*s.color),
                                                         V(1, 1, 1), 1.0, True), s.color))
-        out.append(cornell_glass_sphere(p, self.app, (1.9, .9, 1.9), 1.8))
+        out.append(cornell_glass_sphere(p, self.app, (1.9 + o[0], .9 + o[1], 1.9 + o[2]), 1.8))
         car = 220.0 / 489.44
         for obj, scale, yaw_deg, centre, at in [
                 ("Lamborghini_Aventador.obj", car, 215.0, (-19.54, 58.82, -27.05), (430.0, 117.55 * car / 2, 128.0)),
@@ -673,7 +682,8 @@ class Viewer:
                    at[2] * 0.01 + cx * math.sin(yaw) - cz * math.cos(yaw))
             q = Q(0, math.sin(yaw / 2), 0, math.cos(yaw / 2))
             for s in p.load_obj(self.app, os.path.join(directory, obj)):
-                out.append((s, r.register_graphics_instance(s.shape, V(*pos), q, V(*s.color), V(k, k, k), 1.0,
+                out.append((s, r.register_graphics_instance(s.shape, V(*[a + b for a, b in zip(pos, o)]), q,
+                                                            V(*s.color), V(k, k, k), 1.0,
                                                             True), s.color))
         return out
 
@@ -704,7 +714,8 @@ class Viewer:
                     kind, albedo, param = override
                     r.set_shape_material(s.shape, kinds[kind], param)
                     color = srgb(albedo)
-                instances.append((r.register_graphics_instance(s.shape, V(0, 0, 0), Q(0, 0, 0, 1), V(*color),
+                instances.append((r.register_graphics_instance(s.shape, V(*self.offset(name)), Q(0, 0, 0, 1),
+                                                               V(*color),
                                                                V(1, 1, 1), 1.0, True), color))
             self.loaded[name] = (shapes, instances)
         for other, (_, instances) in self.loaded.items():
@@ -728,14 +739,16 @@ class Viewer:
         if "lamp_from" in model:
             # that material's emissive quad, sampled as the lamp: its box's two longest sides, emitting down
             lamps = [s for s in shapes if s.material_name == model["lamp_from"]]
-            lo = [min(s.bounds_min[a] for s in lamps) for a in range(3)]
-            hi = [max(s.bounds_max[a] for s in lamps) for a in range(3)]
+            o = self.offset(name)
+            lo = [min(s.bounds_min[a] for s in lamps) + o[a] for a in range(3)]
+            hi = [max(s.bounds_max[a] for s in lamps) + o[a] for a in range(3)]
             emit = [e * model.get("lamp_scale", 1.0) for e in lamps[0].emission]
             for s in lamps:
                 r.set_shape_material(s.shape, p.MATERIAL_EMISSIVE, 0.0, emit)
             tracer.set_lamp((lo[0], lo[1], lo[2]), (hi[0] - lo[0], 0, 0), (0, 0, hi[2] - lo[2]), emit)
         elif "lamp" in model:
-            tracer.set_lamp(*model["lamp"])
+            corner, edge_u, edge_v, radiance = model["lamp"]
+            tracer.set_lamp([c + o for c, o in zip(corner, self.offset(name))], edge_u, edge_v, radiance)
         elif "sun_and_sky" not in model:
             tracer.disable_lamp()
         if "background" in model:
@@ -743,7 +756,9 @@ class Viewer:
         else:
             tracer.disable_background()
         tracer.reset()
-        self.name, self.camera = name, model["camera"]
+        camera = model["camera"]
+        self.name = name
+        self.camera = dict(camera, target=[t + o for t, o in zip(camera["target"], self.offset(name))])
         self.reset_camera()
 
     def reset_camera(self):
@@ -933,7 +948,6 @@ Q / E\tdown, up
 Shift\tfaster
 left-drag\tlook around
 right-drag\tpan
-wheel\tforward, back
 R\treset the camera
 
 ## Path tracer
@@ -994,6 +1008,9 @@ def main():
     vsync = parser.add_mutually_exclusive_group()
     vsync.add_argument("--vsync", dest="vsync", action="store_true", default=None, help="synchronize to the display")
     vsync.add_argument("--no-vsync", dest="vsync", action="store_false", help="draw as fast as possible")
+    parser.add_argument("--idle", type=float, default=3.0, metavar="SECONDS",
+                        help="in a window: once the view (camera, scene, window, settings) has not changed for this "
+                             "long, stop tracing and wait for input, keeping the image (0: always trace)")
     parser.add_argument("--list", action="store_true", help="list the models and their credits")
     args = parser.parse_args()
     if args.width is None:
@@ -1017,7 +1034,7 @@ def main():
             pytinyopengl3_nvrtc = None
         if pytinyopengl3_nvrtc and not pytinyopengl3_nvrtc.ensure():
             raise SystemExit("The path tracer needs NVRTC to compile its kernels (--raster rasterizes instead).")
-    title = "Newton-TinyDifferentiableSimulator-Pathtracer"
+    title = "TinyPathTracer"
     if args.headless:
         app = p.TinyOpenGL3App(title, args.width, args.height, True, 2, args.egl_device,
                                maxShapeCapacityInBytes=args.vertex_mb << 20)
@@ -1079,12 +1096,13 @@ def main():
     names = list(MODELS)
     fly = FlyCamera(p, app)
     fly.reset(viewer.camera)
-    state = dict(save=False, switch=None)
+    state = dict(save=False, switch=None, input=False, changed=False)
     window = app.window
     previous = dict(key=window.get_keyboard_callback(), button=window.get_mouse_button_callback(),
                     move=window.get_mouse_move_callback(), wheel=window.get_wheel_callback())
 
     def on_key(key, down):
+        state["input"] = state["changed"] = True     # (keys fly, switch scenes, change settings)
         if 0 < key < 128:
             fly.key(chr(key).lower(), down)
         if key == 27 and down:
@@ -1116,20 +1134,53 @@ def main():
             elif ch == "p":
                 state["save"] = True
 
+    def noted(callback):
+        """callback, noting that there was input (it wakes the idle loop, below)."""
+        def call(*args):
+            state["input"] = True
+            return callback(*args)
+        return call
+
+    def on_move(x, y):
+        # (moving the mouse draws a frame only when it changes something: a drag turns or pans, or the panel)
+        if fly.drag is not None or (panel is not None and panel.want_capture_mouse):
+            state["input"] = True
+        fly.mouse_move(x, y)
+
+    panel = None
     window.set_keyboard_callback(on_key)
-    window.set_mouse_button_callback(fly.button)
-    window.set_mouse_move_callback(fly.mouse_move)
-    window.set_wheel_callback(fly.wheel)
+    window.set_mouse_button_callback(noted(fly.button))
+    window.set_mouse_move_callback(on_move)
+    window.set_wheel_callback(lambda dx, dy: None)    # (the wheel does nothing here)
     # the panel (H): settings, scenes, help; in front of the callbacks above (the mouse over it is not the camera's)
     panel = p.TinyPathTracerPanel(app) if hasattr(p, "TinyPathTracerPanel") else None
-    hint = "  |  H: settings, help" if panel else ""
     if panel:
         panel.set_help(HELP)
-    window.set_window_title(title + hint)
+    window.set_window_title(title)
     print(__doc__.split("Controls: ")[1].split("\n\n")[0])
     fps_t, fps_frames = time.perf_counter(), 0
+    # Idling (--idle): once the view (the camera, the scene, the window's size; a key or the settings panel) has not
+    # changed for --idle seconds, nothing is traced: the loop handles the window's events and sleeps between them,
+    # keeping the last image, until there is input (which draws a frame: the camera may move).
+    idle = dict(view=None, since=time.perf_counter(), drawn=False)
     try:
         while not app.window.requested_exit():
+            now = time.perf_counter()
+            view = (tuple(fly.eye), fly.yaw, fly.pitch, viewer.name, window.get_width(), window.get_height())
+            if panel and state["input"] and (panel.want_capture_mouse or panel.want_capture_keyboard):
+                state["changed"] = True     # (the panel's settings)
+            if view != idle["view"] or state["changed"]:
+                idle["view"], idle["since"], state["changed"] = view, now, False
+            resting = args.idle > 0 and now - idle["since"] >= args.idle
+            if resting and idle["drawn"] and not state["input"]:
+                window.pump_messages()
+                time.sleep(1 / 60)
+                fps_t, fps_frames = time.perf_counter(), 0     # (the frame rate counts from when it draws again)
+                continue
+            state["input"] = False
+            if resting and not idle["drawn"]:
+                window.set_window_title(f"{title}  |  idle")
+            idle["drawn"] = resting
             if panel:
                 k = panel.take_choice()
                 if k >= 0:
@@ -1156,10 +1207,10 @@ def main():
             app.swap_buffer()
             fps_frames += 1
             now = time.perf_counter()
-            if now - fps_t >= 1.0:
+            if now - fps_t >= 1.0 and not idle["drawn"]:
                 fps = fps_frames / (now - fps_t)
                 gpus = "  |  2 GPUs" if tracer.gpu_count > 1 else ""
-                window.set_window_title(f"{title}  |  {fps:.0f} FPS{gpus}{hint}")
+                window.set_window_title(f"{title}  |  {fps:.0f} FPS{gpus}")
                 fps_t, fps_frames = now, 0
     finally:
         if panel:

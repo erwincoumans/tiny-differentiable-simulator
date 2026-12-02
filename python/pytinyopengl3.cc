@@ -506,6 +506,16 @@ if not _os.environ.get("TDS_NVRTC_LIBRARY"):
                      &TinyViewportTile::view_matrix)
            .def_readwrite("viewport_dims",
                      &TinyViewportTile::viewport_dims)
+           .def_readwrite("id", &TinyViewportTile::id,
+                          "which tile this is from frame to frame (-1: its index in the list); the path tracer "
+                          "keeps a tile's history while it moves or changes size on the window")
+           .def_readwrite("frozen", &TinyViewportTile::frozen,
+                          "the path tracer keeps showing the tile's last image instead of tracing it (the caller "
+                          "decides when, e.g. nothing in it moved for a while); honored while the tile is where it "
+                          "was last frame, with the same camera")
+           .def_readwrite("lights", &TinyViewportTile::lights,
+                          "the path tracer's light set (store_lights) this tile takes its lights, exposure and "
+                          "tonemapping from (-1: the tracer's own), for tiles that each show a scene of their own")
 
            ;
 
@@ -729,6 +739,9 @@ if not _os.environ.get("TDS_NVRTC_LIBRARY"):
   .def("is_fullscreen", &TinyWindowInterface::is_fullscreen,
        "Whether the window manager shows the window full screen.")
   .def("requested_exit", &TinyWindowInterface::requested_exit)
+  .def("pump_messages", &TinyWindowInterface::pump_messages,
+       "handle the window's pending events (input callbacks, resizing) without drawing: for a loop that waits "
+       "(sleeping between calls) while there is nothing to draw")
   .def("set_request_exit", &TinyWindowInterface::set_request_exit2)
 
   .def("set_window_title", &TinyWindowInterface::set_window_title)
@@ -895,6 +908,10 @@ if not _os.environ.get("TDS_NVRTC_LIBRARY"):
            py::arg("top_left"), py::arg("top_right"), py::arg("bottom_left"), py::arg("bottom_right"),
            "what camera rays that miss show instead of the sky (linear RGB, interpolated between the corners)")
       .def("disable_background", &TinyPathTracer::disable_background)
+      .def("store_lights", &TinyPathTracer::store_lights, py::arg("index"),
+           "keep the lights as they are now (sky, sun, lamp, background), with the exposure and the tonemapping, as "
+           "light set `index`, for tiles with scenes of their own (TinyViewportTile.lights)")
+      .def("light_set_count", &TinyPathTracer::light_set_count)
       .def("reset", &TinyPathTracer::reset, "drop the accumulated history")
       .def_property_readonly("frame_index", &TinyPathTracer::frame_index)
       .def_property_readonly("width", &TinyPathTracer::width)
