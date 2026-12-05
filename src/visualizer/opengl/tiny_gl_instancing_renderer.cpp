@@ -1099,6 +1099,35 @@ int TinyGLInstancingRenderer::register_texture(const unsigned char* texels,
   return textureIndex;
 }
 
+int TinyGLInstancingRenderer::register_texture_storage(int width, int height) {
+  const int index = register_texture(nullptr, width, height, false);
+  InternalTextureHandle& h = m_data->m_textureHandles[index];
+  h.m_channels = 4;
+  glActiveTexture(GL_TEXTURE0);
+  glBindTexture(GL_TEXTURE_2D, h.m_glTexture);
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+  h.m_version = ++s_textureVersions;
+  assert(glGetError() == GL_NO_ERROR);
+  return index;
+}
+
+unsigned int TinyGLInstancingRenderer::get_texture_gl_handle(int textureIndex) const {
+  if (textureIndex < 0 || textureIndex >= int(m_data->m_textureHandles.size())) return 0;
+  return m_data->m_textureHandles[textureIndex].m_glTexture;
+}
+
+void TinyGLInstancingRenderer::texture_updated(int textureIndex) {
+  if (textureIndex < 0 || textureIndex >= int(m_data->m_textureHandles.size())) return;
+  InternalTextureHandle& h = m_data->m_textureHandles[textureIndex];
+  h.m_version = ++s_textureVersions;
+  if (h.m_enableFiltering) {
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, h.m_glTexture);
+    glGenerateMipmap(GL_TEXTURE_2D);
+  }
+  assert(glGetError() == GL_NO_ERROR);
+}
+
 void TinyGLInstancingRenderer::replace_texture(int shapeIndex, int textureId) {
   if ((shapeIndex >= 0) && (shapeIndex < m_graphicsInstances.size())) {
     b3GraphicsInstance* gfxObj = m_graphicsInstances[shapeIndex];

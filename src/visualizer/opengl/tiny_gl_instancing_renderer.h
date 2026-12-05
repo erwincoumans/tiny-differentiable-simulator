@@ -149,6 +149,14 @@ class TinyGLInstancingRenderer {
                             bool alphaHoles = true);
   virtual void update_texture(int textureIndex, const unsigned char* texels,
                               bool flipPixelsY = true);
+  // A texture of width x height RGBA8 texels left undefined, for CUDA to write
+  // through CUDA-OpenGL interop (cuGraphicsGLRegisterImage of
+  // get_texture_gl_handle()); texture_updated() after each write.
+  int register_texture_storage(int width, int height);
+  unsigned int get_texture_gl_handle(int textureIndex) const;
+  // after a texture's texels were written other than by update_texture (CUDA):
+  // a new version, so that TinyPathTracer reads it again, and its mipmaps
+  void texture_updated(int textureIndex);
   virtual void activate_texture(int textureIndex);
   virtual void replace_texture(int shapeIndex, int textureId);
   virtual int get_shape_index_from_instance(int srcIndex);

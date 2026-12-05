@@ -596,6 +596,17 @@ if not _os.environ.get("TDS_NVRTC_LIBRARY"):
             self.set_projection_matrix(projectionMatrix.data());
         })
     
+    // the same from numpy arrays (float32 vertices [n, 9] or [n * 9], int32 indices), read in place: no Python
+    // object per number (registered first; noconvert: lists go to the overload below)
+    .def("register_shape",
+         [](TinyGLInstancingRenderer& renderer, py::array_t<float, py::array::c_style> vertices,
+            py::array_t<int, py::array::c_style> indices, int textureIndex, bool double_sided) {
+           if (vertices.size() % 9) throw std::invalid_argument("register_shape: vertices are rows of 9 floats");
+           return renderer.register_shape(vertices.data(), int(vertices.size() / 9), indices.data(),
+                                          int(indices.size()), B3_GL_TRIANGLES, textureIndex, double_sided);
+         },
+         py::arg("vertices").noconvert(), py::arg("indices").noconvert(), py::arg("textureIndex") = -1,
+         py::arg("double_sided") = true)
     .def("register_shape", &TinyGLInstancingRenderer::register_shape1,
       py::arg("vertices"), py::arg("indices"), py::arg("textureIndex")=-1, py::arg("double_sided")=true)
 
@@ -622,7 +633,25 @@ if not _os.environ.get("TDS_NVRTC_LIBRARY"):
          "the path tracer's material of a shape: MATERIAL_LAMBERTIAN, _METAL (param: fuzz), _GLASS (param: index "
          "of refraction) or _EMISSIVE (emission: radiance)")
     .def("set_shape_sphere", &TinyGLInstancingRenderer::set_shape_sphere)
+    // the same from a numpy array (uint8 RGB, [height, width, 3] or flat), read in place: no Python object per
+    // texel (registered first; noconvert: lists go to the overload below)
+    .def("register_texture",
+         [](TinyGLInstancingRenderer& renderer, py::array_t<unsigned char, py::array::c_style> texels, int width,
+            int height, bool flipPixelsY) {
+           if (texels.size() < py::ssize_t(width) * height * 3)
+             throw std::invalid_argument("register_texture: texels needs width * height * 3 bytes");
+           return renderer.register_texture(texels.data(), width, height, flipPixelsY);
+         },
+         py::arg("texels").noconvert(), py::arg("width"), py::arg("height"), py::arg("flipPixelsY") = true)
     .def("register_texture", &TinyGLInstancingRenderer::register_texture1)
+    .def("register_texture_storage", &TinyGLInstancingRenderer::register_texture_storage,
+         "A texture of width x height RGBA8 texels left undefined, for CUDA to write through CUDA-OpenGL interop "
+         "(the OpenGL texture: get_texture_gl_handle); call texture_updated after each write.",
+         py::arg("width"), py::arg("height"))
+    .def("get_texture_gl_handle", &TinyGLInstancingRenderer::get_texture_gl_handle, py::arg("textureIndex"))
+    .def("texture_updated", &TinyGLInstancingRenderer::texture_updated,
+         "After a texture's texels were written by CUDA: a new version (TinyPathTracer reads it again) and its mipmaps.",
+         py::arg("textureIndex"))
     //.def("update_texture", &TinyGLInstancingRenderer::update_texture)
     .def("remove_texture", &TinyGLInstancingRenderer::remove_texture)
 
