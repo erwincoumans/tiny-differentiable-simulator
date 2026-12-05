@@ -2,7 +2,8 @@
 
 pytinyopengl3 loads the archive models (OBJ, MTL and textures) and renders them with TinyPathTracer.
 Archive downloads are cached in $TINY_CASUAL_EFFECTS_DIR or ~/.cache/tinyopengl3/casual-effects.
-The built-in atrium and hotel generate their geometry, material textures and lights locally.
+The built-in atrium and hotel generate their geometry, material textures and lights locally; their textures are
+kept in $TINY_SCENE_CACHE or ~/.cache/tinyopengl3/scenes (made again when atrium_textures changes).
 
     python pathtracer_demo.py                   # a window: the Cornell box, then the others from its panel (H)
     python pathtracer_demo.py atrium            # the built-in marble atrium, framed at 16:9
@@ -140,6 +141,11 @@ def data_dir():
 def cache_dir():
     return os.environ.get("TINY_CASUAL_EFFECTS_DIR") or os.path.join(os.path.expanduser("~"), ".cache",
                                                                      "tinyopengl3", "casual-effects")
+
+
+def scene_cache_dir():
+    return os.environ.get("TINY_SCENE_CACHE") or os.path.join(os.path.expanduser("~"), ".cache", "tinyopengl3",
+                                                              "scenes")
 
 
 def downloaded(name):
@@ -305,6 +311,30 @@ def atrium_textures(hotel):
     return textures
 
 
+def cached_atrium_textures(hotel):
+    """atrium_textures(hotel), kept in scene_cache_dir() (making them takes about half a second): the file's name
+    has a hash of atrium_textures' source, so that a change to it makes them again."""
+    import hashlib
+    import inspect
+    import numpy as np
+    key = hashlib.sha1(inspect.getsource(atrium_textures).encode()).hexdigest()[:12]
+    path = os.path.join(scene_cache_dir(), f"{'hotel' if hotel else 'atrium'}-textures-{key}.npz")
+    try:
+        with np.load(path) as f:
+            return {name: f[name] for name in f.files}
+    except (OSError, ValueError, zipfile.BadZipFile):
+        pass
+    textures = atrium_textures(hotel)
+    try:
+        os.makedirs(scene_cache_dir(), exist_ok=True)
+        with open(path + ".tmp", "wb") as f:
+            np.savez(f, **textures)
+        os.replace(path + ".tmp", path)
+    except OSError as e:
+        print(f"(the textures are not kept: {e})")
+    return textures
+
+
 class AtriumMesh:
     """Collect triangles by finish, so repeated coffers share one draw call per material."""
 
@@ -364,7 +394,7 @@ class AtriumMesh:
 
     def upload(self, p, renderer, hotel, offset=(0.0, 0.0, 0.0)):
         textures = {name: renderer.register_texture(tex.ravel(), tex.shape[1], tex.shape[0], True)
-                    for name, tex in atrium_textures(hotel).items()}
+                    for name, tex in cached_atrium_textures(hotel).items()}
         finishes = {"orb": ("calcite", (1, 1, 1)), "burgundy": ("stone", (.69, .46, .52)),
                     "amber": ("stone", (.87, .64, .38)), "green": ("stone", (.23, .53, .32)),
                     "reveal": ("oak", (.33, .35, .39)), "frame": ("oak", (.65, .60, .53))}
