@@ -75,6 +75,10 @@ class BodyLayout:
     self.loop_rows = layout.get("loop_rows", [])
     self.dropped_loop_rows = layout.get("dropped_loop_rows", [])
     self.loop_impulse_offset = layout.get("loop_impulse_offset", 0)
+    self.gravity_scale = layout.get("gravity_scale", 1.)
+    # with inertia_input: where its mass, Ixx, Iyy, Izz are in "params"
+    self.param_offset = layout.get("param_offset") if layout.get(
+        "inertia_input") else None
     # contact points of the body: (first, count, other body, link, other link)
     self.contacts = []
     for c in contacts:
@@ -143,6 +147,11 @@ class BakedWorld:
     # solver "slots": the contacts input and the impulses of the warm start
     self.contacts_dim = self.layout.get("contacts_dim", 0)
     self.impulses_dim = self.layout.get("impulses_dim", 0)
+    # solver "slots" with local anchors: Metamorphysics' manifold model over
+    # the world (WorldModel::step_manifolds), and the bodies' mass properties
+    # that are inputs ("params": mass, Ixx, Iyy, Izz per such body)
+    self.local_anchors = bool(self.layout.get("local_anchors", False))
+    self.params_dim = self.layout.get("params_dim", 0)
     self.state_dim = self.layout["state_dim"]
     self.control_dim = self.layout["control_dim"]
     self.num_contacts = self.layout["num_contacts"]
@@ -189,6 +198,9 @@ class BakedWorld:
 
   def default_control(self):
     return np.array(self.layout["default_control"])
+
+  def default_params(self):
+    return np.array(self.layout.get("default_params", []))
 
   def describe(self):
     """A text description of the world: bodies, joints, actuators, contacts

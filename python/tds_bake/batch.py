@@ -63,6 +63,8 @@ class Batch:
     self.substeps = baked.substeps
     self.dt = baked.dt
     self.set("control", baked.default_control())
+    if getattr(baked, "params_dim", 0) > 0:
+      self.set("params", baked.default_params())
     self.reset()
 
   def __repr__(self):

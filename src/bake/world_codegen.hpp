@@ -56,6 +56,9 @@ nlohmann::json world_layout(const WorldModel<Algebra>& model) {
   layout["dof_axis_dim"] = model.dof_axis_dim();
   layout["contacts_dim"] = model.contacts_dim();
   layout["impulses_dim"] = model.impulses_dim();
+  layout["params_dim"] = model.params_dim();
+  layout["default_params"] = model.default_params();
+  layout["local_anchors"] = model.local_anchors();
   if (model.slots_mode()) {
     const auto& f = model.spec.soft;
     layout["soft"] = {{"hertz", f.hertz},
@@ -149,12 +152,25 @@ nlohmann::json world_layout(const WorldModel<Algebra>& model) {
     };
     json slots = json::array();
     for (const auto& slot : b.slots) {
-      slots.push_back({{"link", name_of(slot.link)},
-                       {"points", slot.points},
-                       {"contact_offset", slot.contact_offset},
-                       {"impulse_offset", slot.impulse_offset}});
+      json js = {{"link", name_of(slot.link)},
+                 {"points", slot.points},
+                 {"contact_offset", slot.contact_offset},
+                 {"impulse_offset", slot.impulse_offset}};
+      if (slot.other >= 0) {
+        const auto& o = model.bodies[slot.other];
+        js["other"] = o.name;
+        js["other_link"] = slot.other_link < 0
+                               ? o.base_link
+                               : o.mb->links()[slot.other_link].link_name;
+      }
+      slots.push_back(js);
     }
     body["contact_slots"] = slots;
+    body["gravity_scale"] = b.gravity_scale;
+    if (b.inertia_input) {
+      body["inertia_input"] = true;
+      body["param_offset"] = b.param_offset;
+    }
     json loops = json::array();
     for (const auto& l : b.loops) {
       loops.push_back({{"link_a", name_of(l.link_a)},
@@ -236,7 +252,29 @@ inline nlohmann::json generate_world_kernels(
       }
     }
   }
-  if (model.slots_mode()) {
+  if (model.local_anchors()) {
+    // Metamorphysics' manifold model over the world (step_manifolds)
+    const int nk = model.contacts_dim();
+    const int ni = model.impulses_dim();
+    const int nl = model.links_dim();
+    const int np = model.params_dim();
+    const std::vector<double> contacts = double_model.trace_contacts();
+    const std::vector<double> impulses(ni, 0.);
+    const std::vector<double> params = double_model.default_params();
+    std::vector<KernelArray> inputs = {
+        {"state", ns}, {"control", nc}, {"contacts", nk}, {"impulses", ni}};
+    if (np > 0) inputs.push_back({"params", np});
+    codegen.add_function(
+        "step", inputs,
+        {{"next_state", ns}, {"impulses_next", ni}, {"links", nl}},
+        concat(concat(concat(concat(state, control), contacts), impulses),
+               params),
+        [&](const X& x, X& y) {
+          model.step_manifolds(&x[0], &x[ns], &x[ns + nc], &x[ns + nc + nk],
+                               np > 0 ? &x[ns + nc + nk + ni] : nullptr,
+                               &y[0], &y[ns], &y[ns + ni]);
+        });
+  } else if (model.slots_mode()) {
     const int nk = model.contacts_dim();
     const int ni = model.impulses_dim();
     const int nl = model.links_dim();
@@ -321,10 +359,12 @@ inline nlohmann::json generate_world_kernels(
                            model.step(&x[0], &x[ns], &y[0]);
                          });
   }
-  codegen.add_function("poses", {{"state", ns}}, {{"poses", model.poses_dim()}},
-                       state, [&](const X& x, X& y) {
-                         model.poses(&x[0], &y[0]);
-                       });
+  if (model.poses_dim() > 0) {
+    // (a world without visual shapes has none)
+    codegen.add_function("poses", {{"state", ns}},
+                         {{"poses", model.poses_dim()}}, state,
+                         [&](const X& x, X& y) { model.poses(&x[0], &y[0]); });
+  }
   codegen.add_function("links", {{"state", ns}}, {{"links", model.links_dim()}},
                        state, [&](const X& x, X& y) {
                          model.links(&x[0], &y[0]);

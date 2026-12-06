@@ -94,7 +94,16 @@ A tds_bake world (JSON):
                                       {"joint": [lower, upper]}
           "kp": 1000, "kd": 10,       stiffness and damping of all joints
           "gains": {"knee.*": [5000, 50]}   per joint (regex) [kp, kd]
-        }
+        },
+        "armatures": {"finger.*": 0.1},   per joint (regex) rotor inertia
+        "damping": {"joint.*": 1.0},  per joint (regex) passive damping,
+                                      implicit, after the effort limit
+        "couplings": [{"joint": "f2", "partner": "f1", "stiffness": 5e4,
+                       "damping": 100, "multiplier": 1, "offset": 0}],
+                                      a joint pulled toward its partner's
+                                      position (implicit in its own)
+        "stops": "urdf"               solver "slots": or {"joint": [lo, hi]},
+                                      Metamorphysics' joint stops
       },
       "collision": {
         "links": "all",               "all", "none" or a list of link names
@@ -111,7 +120,15 @@ A tds_bake world (JSON):
                  "anchor_a": [0, 0, 0.05], "anchor_b": [0, 0, 0],  "slots"),
                  "axis_a": [0, 1, 0], "axis_b": [0, 1, 0],  in the links'
                  "kind": "hinge"}],   frames: "hinge", "ball" or "planar"
-      "contact_slots": [{"link": "foot_l", "points": 4}]   solver "slots"
+      "contact_slots": [{"link": "foot_l", "points": 4}],  solver "slots";
+                                      with "other": body, "other_link": link
+                                      (default its base) a slot of two bodies
+                                      (needs soft "local_anchors")
+      "gravity_scale": 1,             0: weightless (gravity compensation)
+      "inertia_input": false          solver "slots", a floating body of one
+                                      link: its mass and principal inertia are
+                                      inputs of the step ("params": mass, Ixx,
+                                      Iyy, Izz)
     },
     {
       "name": "ball",
@@ -158,6 +175,7 @@ _DEFAULT_SOFT = {
     "loop_pivot": 1e-4,
     "loop_min_norm2": 1e-8,
     "post_stabilization": True,
+    "local_anchors": False,
 }
 LOOP_KINDS = ("hinge", "ball", "planar")
 
@@ -465,6 +483,8 @@ class World:
     }
     if self.solver == "slots":
       d["soft"] = dict(self.soft)
+      if not d["soft"].get("local_anchors"):
+        d["soft"].pop("local_anchors", None)
     return d
 
   def to_json(self, indent=2):
@@ -566,7 +586,7 @@ class World:
       allowed = {
           "name", "urdf", "shape", "mass", "color", "floating", "position",
           "orientation", "joint_positions", "control", "collision", "friction",
-          "loops", "contact_slots"
+          "loops", "contact_slots", "gravity_scale", "inertia_input"
       }
       unknown = set(b) - allowed
       if unknown:
@@ -645,6 +665,15 @@ class World:
         if "link" not in c or not 1 <= int(c.get("points", 4)) <= 8:
           raise ValueError("%s.contact_slots need a link and 1 to 8 points" %
                            where)
+        if c.get("other") and not self.soft.get("local_anchors"):
+          raise ValueError('%s: a contact slot with another body needs soft '
+                           '"local_anchors"' % where)
+      if b.get("inertia_input") and (self.solver != "slots" or
+                                     not b.get("floating", True)):
+        raise ValueError('%s: inertia_input needs the solver "slots" and a '
+                         'floating body' % where)
+      if control.get("stops") is not None and self.solver != "slots":
+        raise ValueError('%s.control.stops need the solver "slots"' % where)
     for b in self.bodies if references else []:
       collision = b.get("collision", {})
       lists = [collision.get("with", "all")]
@@ -686,6 +715,8 @@ class World:
       # the contacts are inputs of the step
       spec["solver"] = "slots"
       spec["soft"] = dict(self.soft)
+      if not spec["soft"].get("local_anchors"):
+        spec["soft"].pop("local_anchors", None)
       spec["ground"] = None
     if spec["ground"] is not None and spec["ground"].get("friction") is None:
       spec["ground"].pop("friction", None)
@@ -733,6 +764,21 @@ class World:
           control.pop("effort_limits", None)
         if not control.get("feedforward"):
           control.pop("feedforward", None)
+        stops = control.pop("stops", None)
+        if stops == "urdf":
+          stops = {
+              name: [j["lower"], j["upper"]]
+              for name, j in info.joints.items()
+              if j["type"] in ("revolute", "prismatic") and
+              j["lower"] is not None and j["upper"] is not None and
+              j["lower"] <= j["upper"]
+          }
+        if stops:
+          control["stops"] = {k: [float(v[0]), float(v[1])]
+                              for k, v in stops.items()}
+        for key in ("armatures", "damping", "couplings"):
+          if not control.get(key):
+            control.pop(key, None)
         joint_limits = control.pop("joint_limits", None)
         if joint_limits is not None:
           control["limits"] = _resolve_joint_limits(b["name"], joint_limits,
@@ -753,6 +799,12 @@ class World:
       for key in ("loops", "contact_slots"):
         if b.get(key):
           out[key] = copy.deepcopy(b[key])
+      # (only written when not the default, so that the hash of other worlds
+      # stays the same)
+      if b.get("gravity_scale", 1.) != 1.:
+        out["gravity_scale"] = float(b["gravity_scale"])
+      if b.get("inertia_input"):
+        out["inertia_input"] = True
       urdf_files[b["name"]] = out["urdf"]
       spec["bodies"].append(out)
     return spec, urdf_files

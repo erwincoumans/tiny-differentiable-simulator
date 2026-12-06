@@ -102,6 +102,29 @@ struct WorldSpec {
     // a joint whose PD torque is clamped at its effort limit keeps the
     // implicit PD's inertia (dt kd + dt^2 kp) instead of losing it
     bool clamp_implicit{false};
+    // per-joint rotor inertia (regular expressions of joint names, the first
+    // match), instead of armature
+    std::vector<std::pair<std::string, double>> armatures;
+    // per-joint passive damping d (regex): -d qd added to the torque after
+    // the effort limit, implicit (dt d added to the joint's inertia), as
+    // MuJoCo's joint damping and Metamorphysics' robots'
+    std::vector<std::pair<std::string, double>> damping;
+    // a joint pulled toward multiplier * q(partner) + offset by an implicit
+    // spring and damper, explicit in the partner's coordinate (a gripper's
+    // fingers, as Metamorphysics' coupled joints: stiffness (dt d + dt^2 k)
+    // added to the joint's inertia); one way, two joints coupled to each
+    // other are a symmetric coupling
+    struct Coupling {
+      std::string joint, partner;
+      double stiffness{0}, damping{0}, multiplier{1}, offset{0};
+    };
+    std::vector<Coupling> couplings;
+    // joint stops (solver "slots"), by joint name: lower, upper. As
+    // Metamorphysics' robots' joint ranges: a joint that would pass an end in
+    // the step lands on it (an implicit spring 20 D / dt^2), one past it is
+    // pushed back a fifth of the way (5.25 D / dt^2, damper 20 D / dt), with
+    // D the joint's inertia (the mass matrix's diagonal, with its armature)
+    std::map<std::string, std::array<double, 2>> stops;
   };
 
   // a loop closure between two links of a body (the base: its base link's
@@ -116,10 +139,14 @@ struct WorldSpec {
     std::string kind{"hinge"};
   };
 
-  // solver "slots": a contact manifold of a link with up to `points` points
+  // solver "slots": a contact manifold of a link with up to `points` points,
+  // with a static surface, or with a link of another body (other, other_link:
+  // its name, "" for its base link) whose Jacobian the slot's rows also have
   struct ContactSlot {
     std::string link;
     int points{4};
+    std::string other;
+    std::string other_link;
   };
 
   struct CollisionSphere {
@@ -158,6 +185,14 @@ struct WorldSpec {
     double friction{-1};
     std::vector<Loop> loops;
     std::vector<ContactSlot> contact_slots;
+    // the factor of gravity on the body (0: weightless, as a gravity
+    // compensated arm)
+    double gravity_scale{1};
+    // (solver "slots", a floating body of one link) its mass and principal
+    // inertia (about its base frame's axes, at its origin) are inputs of the
+    // step (the "params" array: mass, Ixx, Iyy, Izz), so that one baked world
+    // serves objects of many masses
+    bool inertia_input{false};
   };
 
   // The soft step of the solver "slots" (Box2D v3's, as Metamorphysics'
@@ -180,6 +215,15 @@ struct WorldSpec {
     double loop_pivot{1e-4};
     double loop_min_norm2{1e-8};
     bool post_stabilization{true};
+    // Metamorphysics' manifold model over the whole world (see
+    // WorldModel::step_manifolds): each point of a slot is an anchor in the
+    // link's frame and one in the other body's link frame (or the world's),
+    // with the separation when they were found, so that the same contacts
+    // serve all sub-steps of a world step (the separation follows the
+    // anchors); the push pass uses the separation now; slots of two bodies
+    // are soft as dynamic pairs (hertz, damping_ratio), the others twice as
+    // stiff and half as damped.
+    bool local_anchors{false};
   };
 
   std::string name{"world"};
@@ -230,6 +274,7 @@ struct WorldSpec {
       f.loop_min_norm2 = o.value("loop_min_norm2", f.loop_min_norm2);
       f.post_stabilization =
           o.value("post_stabilization", f.post_stabilization);
+      f.local_anchors = o.value("local_anchors", f.local_anchors);
     }
     const std::string up_axis = j.value("up_axis", std::string("z"));
     if (up_axis != "y" && up_axis != "z") {
@@ -309,7 +354,42 @@ struct WorldSpec {
             control.limits[name] = limit;
           }
         }
+        if (c.contains("armatures")) {
+          for (const auto& [pattern, value] : c.at("armatures").items()) {
+            control.armatures.push_back({pattern, value.get<double>()});
+          }
+        }
+        if (c.contains("damping")) {
+          for (const auto& [pattern, value] : c.at("damping").items()) {
+            control.damping.push_back({pattern, value.get<double>()});
+          }
+        }
+        if (c.contains("couplings")) {
+          for (const auto& k : c.at("couplings")) {
+            Control::Coupling coupling;
+            coupling.joint = k.at("joint").get<std::string>();
+            coupling.partner = k.at("partner").get<std::string>();
+            coupling.stiffness = k.value("stiffness", 0.);
+            coupling.damping = k.value("damping", 0.);
+            coupling.multiplier = k.value("multiplier", 1.);
+            coupling.offset = k.value("offset", 0.);
+            control.couplings.push_back(coupling);
+          }
+        }
+        if (c.contains("stops")) {
+          for (const auto& [name, value] : c.at("stops").items()) {
+            if (!value.is_array() || value.size() != 2) {
+              throw std::runtime_error("Body \"" + body.name +
+                                       "\": the stops of joint \"" + name +
+                                       "\" must be [lower, upper].");
+            }
+            control.stops[name] = {value.at(0).get<double>(),
+                                   value.at(1).get<double>()};
+          }
+        }
       }
+      body.gravity_scale = b.value("gravity_scale", body.gravity_scale);
+      body.inertia_input = b.value("inertia_input", body.inertia_input);
       if (b.contains("collision")) {
         const auto& c = b.at("collision");
         Collision& collision = body.collision;
@@ -368,6 +448,8 @@ struct WorldSpec {
           ContactSlot slot;
           slot.link = c.at("link").get<std::string>();
           slot.points = c.value("points", slot.points);
+          slot.other = c.value("other", slot.other);
+          slot.other_link = c.value("other_link", slot.other_link);
           if (slot.points < 1 || slot.points > 8) {
             throw std::runtime_error("Body \"" + body.name +
                                      "\": a contact slot has 1 to 8 points.");
