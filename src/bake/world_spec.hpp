@@ -224,6 +224,13 @@ struct WorldSpec {
     // are soft as dynamic pairs (hertz, damping_ratio), the others twice as
     // stiff and half as damped.
     bool local_anchors{false};
+    // with local_anchors: the rows of the slots (Jacobians, responses,
+    // effective masses, friction centres) built once per world step by a
+    // function "prepare" at the world step's start, which the step function
+    // of each sub-step reads (Metamorphysics' robots without their response
+    // every sub-step: their rows, and the rigid bodies' lever arms, fixed for
+    // the world step), see WorldModel::prepare_manifolds
+    bool step_rows{false};
   };
 
   std::string name{"world"};
@@ -275,6 +282,7 @@ struct WorldSpec {
       f.post_stabilization =
           o.value("post_stabilization", f.post_stabilization);
       f.local_anchors = o.value("local_anchors", f.local_anchors);
+      f.step_rows = o.value("step_rows", f.step_rows);
     }
     const std::string up_axis = j.value("up_axis", std::string("z"));
     if (up_axis != "y" && up_axis != "z") {

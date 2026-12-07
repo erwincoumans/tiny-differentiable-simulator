@@ -5,3 +5,7 @@ Dockerfile
 .history
 .vscode
 __pycache__/
+
+# Python extension modules and package metadata built in place (python/setup.py)
+python/*.so
+python/*.egg-info/

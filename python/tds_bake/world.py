@@ -176,6 +176,7 @@ _DEFAULT_SOFT = {
     "loop_min_norm2": 1e-8,
     "post_stabilization": True,
     "local_anchors": False,
+    "step_rows": False,
 }
 LOOP_KINDS = ("hinge", "ball", "planar")
 
@@ -483,8 +484,9 @@ class World:
     }
     if self.solver == "slots":
       d["soft"] = dict(self.soft)
-      if not d["soft"].get("local_anchors"):
-        d["soft"].pop("local_anchors", None)
+      for key in ("local_anchors", "step_rows"):
+        if not d["soft"].get(key):
+          d["soft"].pop(key, None)
     return d
 
   def to_json(self, indent=2):
@@ -715,8 +717,9 @@ class World:
       # the contacts are inputs of the step
       spec["solver"] = "slots"
       spec["soft"] = dict(self.soft)
-      if not spec["soft"].get("local_anchors"):
-        spec["soft"].pop("local_anchors", None)
+      for key in ("local_anchors", "step_rows"):
+        if not spec["soft"].get(key):
+          spec["soft"].pop(key, None)
       spec["ground"] = None
     if spec["ground"] is not None and spec["ground"].get("friction") is None:
       spec["ground"].pop("friction", None)

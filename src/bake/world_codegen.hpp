@@ -59,6 +59,8 @@ nlohmann::json world_layout(const WorldModel<Algebra>& model) {
   layout["params_dim"] = model.params_dim();
   layout["default_params"] = model.default_params();
   layout["local_anchors"] = model.local_anchors();
+  layout["step_rows"] = model.step_rows();
+  layout["rows_dim"] = model.rows_dim();
   if (model.slots_mode()) {
     const auto& f = model.spec.soft;
     layout["soft"] = {{"hertz", f.hertz},
@@ -252,7 +254,46 @@ inline nlohmann::json generate_world_kernels(
       }
     }
   }
-  if (model.local_anchors()) {
+  if (model.step_rows()) {
+    // the slots' rows once per world step (prepare_manifolds), the sub-steps
+    // with them (substep_manifolds)
+    const int nk = model.contacts_dim();
+    const int ni = model.impulses_dim();
+    const int np = model.params_dim();
+    const int nr = model.rows_dim();
+    const std::vector<double> contacts = double_model.trace_contacts();
+    const std::vector<double> impulses(ni, 0.);
+    const std::vector<double> params = double_model.default_params();
+    std::vector<KernelArray> inputs = {
+        {"state", ns}, {"control", nc}, {"contacts", nk}};
+    if (np > 0) inputs.push_back({"params", np});
+    codegen.add_function(
+        "prepare", inputs, {{"rows", nr}},
+        concat(concat(concat(state, control), contacts), params),
+        [&](const X& x, X& y) {
+          model.prepare_manifolds(&x[0], &x[ns], &x[ns + nc],
+                                  np > 0 ? &x[ns + nc + nk] : nullptr, &y[0]);
+        });
+    // (the step is traced at the rows of the trace's contacts)
+    std::vector<double> rows(nr, 0.);
+    double_model.prepare_manifolds(state.data(), control.data(),
+                                   contacts.data(), params.data(),
+                                   rows.data());
+    inputs = {{"state", ns}, {"control", nc}, {"contacts", nk}, {"rows", nr},
+              {"impulses", ni}};
+    if (np > 0) inputs.push_back({"params", np});
+    codegen.add_function(
+        "step", inputs, {{"next_state", ns}, {"impulses_next", ni}},
+        concat(concat(concat(concat(concat(state, control), contacts), rows),
+                      impulses),
+               params),
+        [&](const X& x, X& y) {
+          model.substep_manifolds(
+              &x[0], &x[ns], &x[ns + nc], &x[ns + nc + nk],
+              &x[ns + nc + nk + nr],
+              np > 0 ? &x[ns + nc + nk + nr + ni] : nullptr, &y[0], &y[ns]);
+        });
+  } else if (model.local_anchors()) {
     // Metamorphysics' manifold model over the world (step_manifolds)
     const int nk = model.contacts_dim();
     const int ni = model.impulses_dim();
