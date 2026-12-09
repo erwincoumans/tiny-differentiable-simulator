@@ -41,6 +41,7 @@ R"TINYPT(
 #define SHARC_CELL_PER_DISTANCE 0.02f
 #define SHARC_STALE_FRAMES 128.f
 #define TONEMAP_ACES 1
+#define TONEMAP_REINHARD 2
 #define PT_STACK 64
 #define PT_MAX_MOVING 1024  // moving instances whose regions the denoiser tracks (pt_moving)
 
@@ -130,6 +131,12 @@ __device__ __forceinline__ float randf(unsigned& state) {
   state = rand_pcg(state);
   return (state >> 8) * (1.0f / 16777216.0f);
 }
+// Sample n of Roberts' R2 low-discrepancy sequence, shifted by (o1, o2) (a
+// pixel's own: Cranley-Patterson rotation), in fixed point (exact for any n)
+__device__ __forceinline__ void r2(unsigned n, unsigned o1, unsigned o2, float& u1, float& u2) {
+  u1 = ((o1 + n * 3242174889u) >> 8) * (1.0f / 16777216.0f);
+  u2 = ((o2 + n * 2447445414u) >> 8) * (1.0f / 16777216.0f);
+}
 
 __device__ __forceinline__ float luminance(V3 c) { return 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z; }
 
@@ -175,11 +182,12 @@ __device__ __forceinline__ void white_noise(int px, int py, int frame, int dim, 
 __device__ __forceinline__ float srgb_to_linear(float c) {
   return c <= 0.04045f ? c / 12.92f : powf((c + 0.055f) / 1.055f, 2.4f);
 }
-__device__ __forceinline__ unsigned linear_to_srgb_byte(float c) {
+__device__ __forceinline__ float linear_to_srgb(float c) {
   c = fminf(fmaxf(c, 0.f), 1.f);
-  const float s = c <= 0.0031308f ? 12.92f * c : 1.055f * powf(c, 1.f / 2.4f) - 0.055f;
-  return (unsigned)fminf(fmaxf(s * 255.f + 0.5f, 0.f), 255.f);
+  return c <= 0.0031308f ? 12.92f * c : 1.055f * powf(c, 1.f / 2.4f) - 0.055f;
 }
+__device__ __forceinline__ unsigned srgb_byte(float s) { return (unsigned)fminf(fmaxf(s * 255.f + 0.5f, 0.f), 255.f); }
+__device__ __forceinline__ unsigned linear_to_srgb_byte(float c) { return srgb_byte(linear_to_srgb(c)); }
 // Narkowicz's fit of the ACES filmic curve
 __device__ __forceinline__ float aces(float x) {
   return fminf(fmaxf((x * (2.51f * x + 0.03f)) / (x * (2.43f * x + 0.59f) + 0.14f), 0.f), 1.f);
@@ -578,8 +586,27 @@ __device__ __forceinline__ V3 sky_with_sun(const PtLights& L, V3 d) {
 // The lamp's point (lu, lv) seen from pos: what a white surface there reflects
 // from the whole lamp, were all of it like this point (1 / pdf included), the
 // direction and the distance.
+// A sphere lamp's (lu, lv) is a direction in the cone it fills, seen from pos
+// (uniform in solid angle), and its point the nearest along it.
 __device__ V3 eval_lamp_unoccluded(const PtLights& L, V3 pos, V3 normal, float lu, float lv, V3& l_dir,
                                    float& dist) {
+  if (L.lamp_sphere != 0) {
+    const V3 to_c = ld3(L.lamp_q) - pos;
+    const float d2 = dot(to_c, to_c), r2 = L.lamp_radius * L.lamp_radius;
+    if (L.lamp_on == 0 || d2 <= r2) return v3(0.f);
+    const float d = sqrtf(d2), sin2 = r2 / d2, cos_max = sqrtf(fmaxf(0.f, 1.f - sin2));
+    const float one_minus = sin2 / (1.f + cos_max);  // 1 - cos_max
+    const float ct = 1.f - lu * one_minus, st = sqrtf(fmaxf(0.f, 1.f - ct * ct)), phi = 2.f * PT_PI * lv;
+    const V3 w = to_c / d;
+    V3 t, b;
+    make_onb(w, t, b);
+    l_dir = normalize(t * (cosf(phi) * st) + b * (sinf(phi) * st) + w * ct);
+    const float proj = dot(to_c, l_dir);
+    dist = fmaxf(proj - sqrtf(fmaxf(r2 - (d2 - proj * proj), 0.f)), 0.f);
+    const float cos_s = dot(normal, l_dir);
+    if (cos_s <= 0.f) return v3(0.f);
+    return ld3(L.lamp_emit) * (cos_s * 2.f * one_minus);  // cos_s / pi over the cone's pdf
+  }
   const V3 lp = ld3(L.lamp_q) + ld3(L.lamp_u) * lu + ld3(L.lamp_v) * lv;
   const V3 to_l = lp - pos;
   const float dist2 = dot(to_l, to_l);
@@ -589,6 +616,31 @@ __device__ V3 eval_lamp_unoccluded(const PtLights& L, V3 pos, V3 normal, float l
   if (L.lamp_on == 0 || cos_s <= 0.f || cos_l <= 0.f) return v3(0.f);
   const float geom = (cos_s * cos_l * L.lamp_area) / (PT_PI * fmaxf(dist2, 1e-12f));
   return ld3(L.lamp_emit) * geom;
+}
+
+// whether a reflection along rd from ro sees the lamp (its front, nearer than
+// tmax): with L.lamp_seen, metal, glass and coats show it
+__device__ bool lamp_seen_along(const PtLights& L, V3 ro, V3 rd, float tmax) {
+  if (L.lamp_on == 0 || L.lamp_seen == 0) return false;
+  if (L.lamp_sphere != 0) {
+    const V3 oc = ro - ld3(L.lamp_q);
+    const float b = dot(oc, rd), c = dot(oc, oc) - L.lamp_radius * L.lamp_radius, disc = b * b - c;
+    if (disc < 0.f) return false;
+    const float t = -b - sqrtf(disc);
+    return t > 0.f && t < tmax;
+  }
+  const V3 n = ld3(L.lamp_n);
+  const float dn = dot(rd, n);
+  if (dn >= 0.f) return false;  // its back, or along it
+  const V3 q = ld3(L.lamp_q);
+  const float t = dot(q - ro, n) / dn;
+  if (t <= 0.f || t >= tmax) return false;
+  const V3 p = ro + rd * t - q, u = ld3(L.lamp_u), v = ld3(L.lamp_v);
+  const float uu = dot(u, u), vv = dot(v, v), uv = dot(u, v), pu = dot(p, u), pv = dot(p, v);
+  const float det = uu * vv - uv * uv;
+  if (det <= 0.f) return false;
+  const float a = (pu * vv - pv * uv) / det, c = (pv * uu - pu * uv) / det;
+  return a >= 0.f && a <= 1.f && c >= 0.f && c <= 1.f;
 }
 
 // The scene's emissive triangles, sampled as lights when there is no lamp
@@ -914,6 +966,8 @@ __device__ __forceinline__ void tile_view(const PtBuffers& b, int t, PtFrame& f,
     const PtLook& look = b.tile_looks[set];
     f.exposure = look.exposure;
     f.tonemap = look.tonemap;
+    f.contrast = look.contrast;
+    f.saturation = look.saturation;
     if (L) *L = look.lights;
   }
 }
@@ -1017,6 +1071,13 @@ __device__ __forceinline__ void gbuffer_body(const PtScene& s, const PtLights& L
   const Surf sf = surface(s, ro, rd, h);
   V3 ng, ns;
   face_forward(sf, rd, ng, ns);
+  const PtShape& hs = s.shapes[s.inst_shape[h.inst]];
+  if (sf.mat == MAT_LAMBERTIAN && hs.coat > 0.f) {
+    // the surface's own coat (set_shape_coat): Schlick's reflectance, from
+    // hs.coat facing it to hs.coat_grazing at grazing angles
+    const float c = 1.f - fminf(fabsf(dot(rd, ns)), 1.f), c2 = c * c;
+    b.g_coat[i] = hs.coat + fmaxf(hs.coat_grazing - hs.coat, 0.f) * c2 * c2 * c;
+  }
   st4(b.g_pos, i, sf.p);
   st4(b.g_norm, i, sf.mat == MAT_DIELECTRIC ? sf.ns : ns);
   st4(b.g_albedo, i, sf.albedo);
@@ -1366,6 +1427,7 @@ __device__ V3 specular_radiance(const PtScene& s, const PtLights& L, const PtFra
     for (int bounce = st_b[sp]; bounce < f.spec_bounces; ++bounce) {
       if (maxc(tp) < 1e-4f) break;
       const Hit h = trace_closest(s, ro, rd);
+      if (lamp_seen_along(L, ro, rd, h.inst >= 0 ? h.t : 1e30f)) { sum = sum + mul(tp, ld3(L.lamp_emit)); break; }
       if (h.inst < 0) { sum = sum + mul(tp, sky_with_sun(L, rd)); break; }
       dist += h.t;
       const Surf sf = surface(s, ro, rd, h);
@@ -1548,7 +1610,25 @@ __device__ __forceinline__ void shade_body(const PtScene& s, const PtLights& L, 
     // and what it lets through of the surface's
     const float coat = b.g_coat[i];
     V3 coat_spec = v3(0.f);
-    if (coat > 1e-4f) {
+    if (coat > 1e-4f && sh0.coat > 0.f) {
+      // the surface's own coat: its reflection, fuzzed as metal's, by
+      // f.coat_samples rays, whose fuzz directions (points on the unit sphere)
+      // follow the R2 sequence over the frames: the average settles about as
+      // 1 / n instead of 1 / sqrt(n)
+      const V3 rd = normalize(pos - ld3(f.cam.eye));
+      const V3 refl = rd - n0 * (2.f * dot(rd, n0));
+      const int ns = max(f.coat_samples, 1);
+      const unsigned o1 = rand_pcg(unsigned(i) * 2u + 0x9e3779b9u), o2 = rand_pcg(unsigned(i) * 2u + 1u);
+      for (int k = 0; k < ns; ++k) {
+        float u1, u2;
+        r2(unsigned(f.frame_idx) * unsigned(ns) + unsigned(k), o1, o2, u1, u2);
+        const float z = 1.f - 2.f * u1, r = sqrtf(fmaxf(0.f, 1.f - z * z)), phi = 2.f * PT_PI * u2;
+        V3 od = normalize(refl + v3(r * cosf(phi), r * sinf(phi), z) * sh0.coat_fuzz);
+        if (dot(od, n0) <= 0.f) od = refl;
+        coat_spec = coat_spec + specular_radiance(s, L, f, b, pos_off, od, v3(coat), b.g_depth[i], rng, 1);
+      }
+      coat_spec = coat_spec / (float)ns;
+    } else if (coat > 1e-4f) {
       const V3 eye = ld3(f.cam.eye);
       const V3 rd = camera_ray(f.cam, px - f.vp_x0 + f.jitter_x, py - f.vp_y0 + f.jitter_y);
       const Hit hp = trace_closest(s, eye, rd);
@@ -1695,7 +1775,13 @@ __device__ __forceinline__ void temporal_body(const PtScene& s, const PtFrame& f
   // moves: 6 frames)
   const float n = fminf(prev_len + 1.f, fmaxf(f.history_frames, f.spec_history_frames));
   const float alpha = 1.f / fminf(n, f.history_frames);
-  const float max_spec_n = f.cam_moved != 0 ? fminf(6.f, f.spec_history_frames) : f.spec_history_frames;
+  float max_spec_n = f.cam_moved != 0 ? fminf(6.f, f.spec_history_frames) : f.spec_history_frames;
+  if (f.cam_moved != 0 && b.g_mat[i] == MAT_LAMBERTIAN && b.g_inst[i] >= 0) {
+    // a glossy coat's reflections are blurred, and the surface's motion carries
+    // them well enough: 16 frames
+    const PtShape& sh = s.shapes[s.inst_shape[b.g_inst[i]]];
+    if (sh.coat > 0.f && sh.coat_fuzz >= 0.1f) max_spec_n = fminf(16.f, f.spec_history_frames);
+  }
   const float alpha_s = 1.f / fminf(n, max_spec_n);
   st4(b.hist_diff, i, hd * (1.f - alpha) + d_in * alpha);
   st4(b.hist_spec, i, hs * (1.f - alpha_s) + s_in * alpha_s);
@@ -1771,9 +1857,9 @@ extern "C" __global__ void pt_atrous(PtFrame f, PtBuffers b, int step, const flo
 // 8-bit sRGB RGBA and the window-space depth OpenGL's perspective matrix
 // (entries 10 and 14, column-major) gives each pixel's surface, 1 where the
 // ray missed; rows bottom-up, as OpenGL has them
-// The glossy metal reflections, accumulated, blurred across the surface by an
-// edge-stopping a-trous pass of the given step, the more the fuzzier the metal
-// (mirrors and glass stay sharp).
+// The glossy reflections (metal's, coats'), accumulated, blurred across the
+// surface by an edge-stopping a-trous pass of the given step, the more the
+// fuzzier they are (mirrors and glass stay sharp).
 extern "C" __global__ void pt_atrous_spec(PtScene s, PtFrame f, PtBuffers b, int step, const float* in_spec,
                                           float* out_spec) {
   int px, py;
@@ -1782,13 +1868,21 @@ extern "C" __global__ void pt_atrous_spec(PtScene s, PtFrame f, PtBuffers b, int
   if (pixel_frozen(f, b, i)) return;
   const V3 c_p = ld4(in_spec, i);
   const int inst = b.g_inst[i];
+  // metal's fuzz, or a Lambertian surface's coat's
+  const int mat = b.g_mat[i];
   float fuzz = 0.f;
-  if (b.g_mat[i] == MAT_METAL && inst >= 0) fuzz = s.shapes[s.inst_shape[inst]].param;
-  if (fuzz < 0.02f) { st4(out_spec, i, c_p); return; }
+  if (inst >= 0) {
+    const PtShape& sh = s.shapes[s.inst_shape[inst]];
+    if (mat == MAT_METAL) fuzz = sh.param;
+    else if (mat == MAT_LAMBERTIAN && sh.coat > 0.f) fuzz = sh.coat_fuzz;
+  }
+  if (fuzz < 0.02f || (mat == MAT_METAL && step > 2)) { st4(out_spec, i, c_p); return; }  // (metal: 2 passes)
   const V3 n_p = ld4(b.g_norm, i);
   const float d_p = b.g_depth[i], l_p = luminance(c_p);
   const float sigma_z = 0.03f * fmaxf(d_p, 1e-6f);
-  const float sigma_l = 0.25f + 2.f * l_p;
+  // (a glossy coat's reflections, blurred as they are, without stopping at
+  // their noise: only the surface's edges, its normals and depth, stop them)
+  const float sigma_l = mat == MAT_LAMBERTIAN ? 1e30f : 0.25f + 2.f * l_p;
   const float reach = fminf(fuzz * 10.f, 1.f);   // fuzz 0.1 and above: the full kernel
   V3 sum = c_p;
   float wsum = 1.f;
@@ -1798,7 +1892,7 @@ extern "C" __global__ void pt_atrous_spec(PtScene s, PtFrame f, PtBuffers b, int
       const int qx = px + dx * step, qy = py + dy * step;
       if (qx < 0 || qy < 0 || qx >= f.width || qy >= f.height) continue;
       const int q = qy * f.width + qx;
-      if (b.g_inst[q] != inst || b.g_mat[q] != MAT_METAL) continue;
+      if (b.g_inst[q] != inst || b.g_mat[q] != mat) continue;
       if (f.vp_tiles > 0 && b.tile_of[q] != b.tile_of[i]) continue;
       const V3 c_q = ld4(in_spec, q);
       const float w = reach * (dx == 0 || dy == 0 ? 0.5f : 0.25f) *
@@ -2148,6 +2242,8 @@ extern "C" __global__ void pt_composite(PtFrame f, PtBuffers b, const float* col
     if (set >= 0 && b.tile_looks) {  // (a scene of its own: its exposure and tonemapping)
       f.exposure = b.tile_looks[set].exposure;
       f.tonemap = b.tile_looks[set].tonemap;
+      f.contrast = b.tile_looks[set].contrast;
+      f.saturation = b.tile_looks[set].saturation;
     }
   }
   V3 lin = ld4(color, io);
@@ -2189,10 +2285,23 @@ extern "C" __global__ void pt_composite(PtFrame f, PtBuffers b, const float* col
   }
   if (tonemapped) {
     lin = lin * f.exposure;
-    if (f.tonemap == TONEMAP_ACES) lin = v3(aces(lin.x), aces(lin.y), aces(lin.z));
+    if (f.tonemap == TONEMAP_ACES) {
+      lin = v3(aces(lin.x), aces(lin.y), aces(lin.z));
+    } else if (f.tonemap == TONEMAP_REINHARD) {
+      lin = v3(fmaxf(lin.x, 0.f), fmaxf(lin.y, 0.f), fmaxf(lin.z, 0.f));
+      lin = lin / (1.f + maxc(lin));
+    }
   }
-  out_rgba[o] = linear_to_srgb_byte(lin.x) | (linear_to_srgb_byte(lin.y) << 8) |
-                (linear_to_srgb_byte(lin.z) << 16) | (255u << 24);
+  V3 sc = v3(linear_to_srgb(lin.x), linear_to_srgb(lin.y), linear_to_srgb(lin.z));
+  if (tonemapped && (f.contrast != 1.f || f.saturation != 1.f)) {
+    // contrast and saturation, in sRGB
+    sc = v3(fminf(fmaxf(0.5f + (sc.x - 0.5f) * f.contrast, 0.f), 1.f),
+            fminf(fmaxf(0.5f + (sc.y - 0.5f) * f.contrast, 0.f), 1.f),
+            fminf(fmaxf(0.5f + (sc.z - 0.5f) * f.contrast, 0.f), 1.f));
+    const float luma = 0.299f * sc.x + 0.587f * sc.y + 0.114f * sc.z;
+    sc = v3(luma) + (sc - v3(luma)) * f.saturation;
+  }
+  out_rgba[o] = srgb_byte(sc.x) | (srgb_byte(sc.y) << 8) | (srgb_byte(sc.z) << 16) | (255u << 24);
   if (out_depth) {
     float depth = 1.f;
     if (f.write_depth != 0 && mt >= 0) {

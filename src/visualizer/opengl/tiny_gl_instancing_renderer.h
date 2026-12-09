@@ -306,6 +306,12 @@ class TinyGLInstancingRenderer {
   // radiance
   void set_shape_material(int shapeIndex, int material, float param,
                           const ::TINY::TinyVector3f& emission);
+  // a glossy coat on a Lambertian shape, for the path tracer (varnish,
+  // lacquer, a dielectric's own reflection): its reflectance facing it
+  // (Schlick's F0, such as 0.04; 0: none), rising to `grazing` at grazing
+  // angles (1 for a smooth dielectric; less: subtler), and the fuzz of its
+  // reflections (as metal's)
+  void set_shape_coat(int shapeIndex, float reflectance, float fuzz, float grazing = 1.f);
   // traces the shape as pytinyopengl3's unit sphere (radius 0.5) instead of
   // its triangles; register_graphics_unit_sphere_shape() sets it
   void set_shape_sphere(int shapeIndex, bool sphere);

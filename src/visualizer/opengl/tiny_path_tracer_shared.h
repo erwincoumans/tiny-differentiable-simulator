@@ -25,6 +25,11 @@ struct PtShape {
   float param;
   float emission[3];
   int alpha_test;
+  // a glossy coat on a Lambertian surface (set_shape_coat): its reflectance
+  // facing it (Schlick's F0; 0: none) and the fuzz of its reflections
+  float coat;
+  float coat_fuzz;
+  float coat_grazing;  // its reflectance at grazing angles (Schlick's F90)
 };
 
 struct PtTexture {
@@ -88,6 +93,9 @@ struct PtLights {
   float lamp_n[3];
   float lamp_area;
   float lamp_emit[3];
+  int lamp_seen;  // the lamp shows in reflections (metal, glass, coats)
+  int lamp_sphere;  // a sphere (centre lamp_q, radius lamp_radius), not a parallelogram
+  float lamp_radius;
   int bg_on;
   float bg[12];
 };
@@ -96,8 +104,8 @@ struct PtLook {
   PtLights lights;
   float exposure;
   int tonemap;
-  int pad0;
-  int pad1;
+  float contrast;
+  float saturation;
 };
 
 struct PtCamera {
@@ -118,6 +126,8 @@ struct PtFrame {
   float jitter_y;
   int tonemap;
   float exposure;
+  float contrast;
+  float saturation;
   float proj_m10;
   float proj_m14;
   int write_depth;
@@ -142,6 +152,7 @@ struct PtFrame {
   float history_clamp;        // the denoiser's history kept within this many sigmas of the neighbourhood (0: not)
   int moving_history;         // the denoiser's history near moving instances, at most (0: as anywhere)
   int spec_bounces;      // metal and glass: bounces, at most
+  int coat_samples;      // glossy coats (set_shape_coat): reflection rays a pixel, a frame
   int view;              // TINY_PT_VIEW_*: the image, or one of the buffers
   // averaging while nothing moves: the frames still before it starts (-1: off),
   // and whether something changed this frame (the camera, the settings)

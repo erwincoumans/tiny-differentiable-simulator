@@ -178,6 +178,7 @@ struct b3GraphicsInstance {
   int m_ptMaterial;
   float m_ptParam;
   float m_ptEmission[3];
+  float m_ptCoat, m_ptCoatFuzz, m_ptCoatGrazing;
   bool m_ptSphere;
 
   b3GraphicsInstance()
@@ -195,6 +196,9 @@ struct b3GraphicsInstance {
         m_flags(0),
         m_ptMaterial(0),
         m_ptParam(0.f),
+        m_ptCoat(0.f),
+        m_ptCoatFuzz(0.f),
+        m_ptCoatGrazing(1.f),
         m_ptSphere(false) {
     m_ptEmission[0] = m_ptEmission[1] = m_ptEmission[2] = 0.f;
   }
@@ -3388,6 +3392,13 @@ void TinyGLInstancingRenderer::set_shape_material(int shapeIndex, int material, 
   gfxObj->m_ptEmission[2] = float(emission[2]);
 }
 
+void TinyGLInstancingRenderer::set_shape_coat(int shapeIndex, float reflectance, float fuzz, float grazing) {
+  if (shapeIndex < 0 || shapeIndex >= int(m_graphicsInstances.size())) return;
+  m_graphicsInstances[shapeIndex]->m_ptCoat = reflectance;
+  m_graphicsInstances[shapeIndex]->m_ptCoatFuzz = fuzz;
+  m_graphicsInstances[shapeIndex]->m_ptCoatGrazing = grazing;
+}
+
 void TinyGLInstancingRenderer::set_shape_sphere(int shapeIndex, bool sphere) {
   if (shapeIndex < 0 || shapeIndex >= int(m_graphicsInstances.size())) return;
   m_graphicsInstances[shapeIndex]->m_ptSphere = sphere;
@@ -3419,6 +3430,9 @@ void TinyGLInstancingRenderer::get_path_tracer_scene(TinyPathTracerScene& scene)
     d.material = g->m_ptMaterial;
     d.param = g->m_ptParam;
     for (int a = 0; a < 3; ++a) d.emission[a] = g->m_ptEmission[a];
+    d.coat = g->m_ptCoat;
+    d.coat_fuzz = g->m_ptCoatFuzz;
+    d.coat_grazing = g->m_ptCoatGrazing;
   }
   scene.textures.resize(m_data->m_textureHandles.size());
   for (size_t i = 0; i < m_data->m_textureHandles.size(); ++i) {

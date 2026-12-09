@@ -632,6 +632,11 @@ if not _os.environ.get("TDS_NVRTC_LIBRARY"):
          py::arg("emission") = std::array<float, 3>{0.f, 0.f, 0.f},
          "the path tracer's material of a shape: MATERIAL_LAMBERTIAN, _METAL (param: fuzz), _GLASS (param: index "
          "of refraction) or _EMISSIVE (emission: radiance)")
+    .def("set_shape_coat", &TinyGLInstancingRenderer::set_shape_coat, py::arg("shape"), py::arg("reflectance"),
+         py::arg("fuzz") = 0.f, py::arg("grazing") = 1.f,
+         "a glossy coat on a MATERIAL_LAMBERTIAN shape, for the path tracer (varnish, lacquer, a dielectric's own "
+         "reflection): its reflectance facing it (Schlick's F0, such as 0.04; 0: none), rising to `grazing` at "
+         "grazing angles (1 for a smooth dielectric; less: subtler), and the fuzz of its reflections (as metal's)")
     .def("set_shape_sphere", &TinyGLInstancingRenderer::set_shape_sphere)
     // the same from a numpy array (uint8 RGB, [height, width, 3] or flat), read in place: no Python object per
     // texel (registered first; noconvert: lists go to the overload below)
@@ -907,6 +912,7 @@ if not _os.environ.get("TDS_NVRTC_LIBRARY"):
   m.attr("MATERIAL_EMISSIVE") = int(TINY_MATERIAL_EMISSIVE);
   m.attr("TONEMAP_CLAMP") = int(TINY_TONEMAP_CLAMP);
   m.attr("TONEMAP_ACES") = int(TINY_TONEMAP_ACES);
+  m.attr("TONEMAP_REINHARD") = int(TINY_TONEMAP_REINHARD);
   {
     const char* views[TINY_PT_VIEW_COUNT] = {"IMAGE", "ALBEDO", "NORMAL", "DEPTH", "DIFFUSE", "SPECULAR",
                                              "NOISY", "HISTORY", "VARIANCE", "MATERIAL", "COAT"};
@@ -918,8 +924,14 @@ if not _os.environ.get("TDS_NVRTC_LIBRARY"):
   py::class_<TinyPathTracer>(m, "TinyPathTracer",
       "A CUDA path tracer for the renderer's scene (renderer.enable_path_tracer(), renderer.path_tracer)")
       .def_readwrite("scale", &TinyPathTracer::scale, "the fraction of the viewport's resolution traced")
-      .def_readwrite("tonemap", &TinyPathTracer::tonemap, "TONEMAP_ACES (default) or TONEMAP_CLAMP")
+      .def_readwrite("tonemap", &TinyPathTracer::tonemap,
+                     "TONEMAP_ACES (default), TONEMAP_CLAMP or TONEMAP_REINHARD (c / (1 + max(c)): keeps the colors' "
+                     "hue and saturation)")
       .def_readwrite("exposure", &TinyPathTracer::exposure)
+      .def_readwrite("contrast", &TinyPathTracer::contrast,
+                     "after the tonemapping, in sRGB: 0.5 + (c - 0.5) * contrast (1: none)")
+      .def_readwrite("saturation", &TinyPathTracer::saturation,
+                     "after the contrast, in sRGB: luma + (c - luma) * saturation (1: none)")
       .def_readwrite("denoise", &TinyPathTracer::denoise)
       .def_readwrite("firefly_clamp", &TinyPathTracer::firefly_clamp,
                      "a pixel's bounce light above this is clamped to it (fewer fireflies); 0: no clamp")
@@ -944,6 +956,9 @@ if not _os.environ.get("TDS_NVRTC_LIBRARY"):
       .def_readwrite("history_clamp", &TinyPathTracer::history_clamp,
                      "the denoiser's history kept within this many sigmas of the new frame (0: not clamped)")
       .def_readwrite("specular_bounces", &TinyPathTracer::specular_bounces, "bounces through metal and glass")
+      .def_readwrite("coat_samples", &TinyPathTracer::coat_samples,
+                     "reflection rays of a glossy coat's pixel (set_shape_coat) each frame; their directions follow a "
+                     "low-discrepancy sequence over the frames")
       .def_readwrite("sun_scale", &TinyPathTracer::sun_scale)
       .def_readwrite("sky_scale", &TinyPathTracer::sky_scale)
       .def_readwrite("lamp_scale", &TinyPathTracer::lamp_scale)
@@ -953,12 +968,23 @@ if not _os.environ.get("TDS_NVRTC_LIBRARY"):
       .def_property_readonly("split", &TinyPathTracer::split, "the fraction of the rows the first GPU traces")
       .def("set_sky", [tv](TinyPathTracer& t, V3 zenith, V3 horizon, V3 ground) { t.set_sky(tv(zenith), tv(horizon), tv(ground)); },
            py::arg("zenith"), py::arg("horizon"), py::arg("ground"))
-      .def("set_sun", [tv](TinyPathTracer& t, V3 direction, V3 radiance, float angle) { t.set_sun(tv(direction), tv(radiance), angle); },
-           py::arg("direction"), py::arg("radiance"), py::arg("angle_degrees") = 1.5f)
+      .def("set_sun", [tv](TinyPathTracer& t, V3 direction, V3 radiance, float angle, float disk_scale) {
+             t.set_sun(tv(direction), tv(radiance), angle, disk_scale); },
+           py::arg("direction"), py::arg("radiance"), py::arg("angle_degrees") = 1.5f, py::arg("disk_scale") = 8.f,
+           "radiance: what a white surface facing the sun reflects; its disc, which mirrors, glass and coats show, is "
+           "disk_scale times that (1 / sin(angle)^2: a sphere light's radiance, that far away)")
       .def("disable_sun", &TinyPathTracer::disable_sun)
-      .def("set_lamp", [tv](TinyPathTracer& t, V3 corner, V3 u, V3 v, V3 radiance) { t.set_lamp(tv(corner), tv(u), tv(v), tv(radiance)); },
+      .def("set_lamp", [tv](TinyPathTracer& t, V3 corner, V3 u, V3 v, V3 radiance, bool seen) {
+             t.set_lamp(tv(corner), tv(u), tv(v), tv(radiance), seen); },
            py::arg("corner"), py::arg("edge_u"), py::arg("edge_v"), py::arg("radiance"),
-           "a parallelogram lamp, emitting toward cross(edge_u, edge_v)")
+           py::arg("seen_in_reflections") = false,
+           "a parallelogram lamp, emitting toward cross(edge_u, edge_v); camera rays do not see it, reflections "
+           "(metal, glass, coats) do with seen_in_reflections (not when an emissive shape is in its place)")
+      .def("set_lamp_sphere", [tv](TinyPathTracer& t, V3 center, float radius, V3 radiance, bool seen) {
+             t.set_lamp_sphere(tv(center), radius, tv(radiance), seen); },
+           py::arg("center"), py::arg("radius"), py::arg("radiance"), py::arg("seen_in_reflections") = false,
+           "a sphere lamp of uniform radiance (as warp-optix's sphere lights), instead of set_lamp's parallelogram; "
+           "camera rays do not see it, reflections do with seen_in_reflections")
       .def("disable_lamp", &TinyPathTracer::disable_lamp)
       .def("set_default_lights", &TinyPathTracer::set_default_lights, py::arg("sun") = 1.f, py::arg("sky") = 1.f)
       .def("set_background", [tv](TinyPathTracer& t, V3 tl, V3 tr, V3 bl, V3 br) { t.set_background(tv(tl), tv(tr), tv(bl), tv(br)); },

@@ -238,8 +238,12 @@ void settings_page(TinyPathTracerPanel::State& st, TinyGLInstancingRenderer& ren
 
   if (ImGui::CollapsingHeader("image", ImGuiTreeNodeFlags_DefaultOpen)) {
     ImGui::SliderFloat("exposure", &t.exposure, 0.05f, 20.f, "%.2f", ImGuiSliderFlags_Logarithmic);
-    const char* tonemaps[] = {"clamp", "ACES"};
-    ImGui::Combo("tonemap", &t.tonemap, tonemaps, 2);
+    const char* tonemaps[] = {"clamp", "ACES", "Reinhard"};
+    ImGui::Combo("tonemap", &t.tonemap, tonemaps, 3);
+    tip("Reinhard: c / (1 + max(c)), which keeps the colors' hue and saturation.");
+    ImGui::SliderFloat("contrast", &t.contrast, 0.5f, 2.f, "%.2f");
+    ImGui::SliderFloat("saturation", &t.saturation, 0.f, 2.f, "%.2f");
+    tip("After the tonemapping, in sRGB.");
     ImGui::Combo("view", &t.view, kViews, TINY_PT_VIEW_COUNT);
     tip("The image, or one of the buffers behind it: the G-buffer's, the denoiser's.");
   }
@@ -294,6 +298,8 @@ void settings_page(TinyPathTracerPanel::State& st, TinyGLInstancingRenderer& ren
     ImGui::SliderFloat("sky", &t.sky_scale, 0.f, 10.f, "%.2f");
     ImGui::SliderFloat("lamp", &t.lamp_scale, 0.f, 10.f, "%.2f");
     ImGui::SliderInt("metal, glass bounces", &t.specular_bounces, 1, 16);
+    ImGui::SliderInt("coat samples", &t.coat_samples, 1, 8);
+    tip("Reflection rays a pixel of a glossy coat traces each frame (set_shape_coat).");
   }
   if (ImGui::Button("defaults")) {
     t.converge = true;
@@ -310,6 +316,7 @@ void settings_page(TinyPathTracerPanel::State& st, TinyGLInstancingRenderer& ren
     t.denoise = true;
     t.firefly_clamp = 6.f;
     t.specular_bounces = 8;
+    t.coat_samples = 2;
     t.sun_scale = t.sky_scale = t.lamp_scale = 1.f;
     t.view = TINY_PT_VIEW_IMAGE;
   }

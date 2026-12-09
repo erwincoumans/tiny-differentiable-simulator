@@ -74,6 +74,8 @@ enum TinyPathTracerMaterial {
 enum TinyPathTracerTonemap {
   TINY_TONEMAP_CLAMP = 0,
   TINY_TONEMAP_ACES = 1,
+  // c / (1 + max(c)): keeps the colors' hue and saturation (warp-optix's)
+  TINY_TONEMAP_REINHARD = 2,
 };
 
 // What TinyPathTracer::view shows: the image, or one of the buffers behind it.
@@ -106,6 +108,9 @@ struct TinyPathTracerShapeDesc {
   int material{TINY_MATERIAL_LAMBERTIAN};
   float param{0.f};
   float emission[3]{0.f, 0.f, 0.f};
+  float coat{0.f};       // Lambertian: a glossy coat's reflectance facing it
+  float coat_fuzz{0.f};  // and the fuzz of its reflections
+  float coat_grazing{1.f};  // its reflectance at grazing angles
 };
 
 struct TinyPathTracerTextureDesc {
@@ -156,6 +161,10 @@ class TinyPathTracer {
   float scale{1.f};
   int tonemap{TINY_TONEMAP_ACES};
   float exposure{1.f};
+  // after the tonemapping, in sRGB: 0.5 + (c - 0.5) * contrast, then the
+  // colors luma + (c - luma) * saturation (luma 0.299 r + 0.587 g + 0.114 b)
+  float contrast{1.f};
+  float saturation{1.f};
   bool denoise{true};
   // a pixel's bounce light (white-surface radiance) above this is scaled down
   // to it: fewer fireflies, dimmer caustics; 0: no clamp
@@ -211,6 +220,10 @@ class TinyPathTracer {
   int denoise_passes{4};
   // bounces through metal and glass, at most
   int specular_bounces{8};
+  // the reflection rays of a pixel's glossy coat (set_shape_coat) each frame,
+  // stratified; over the frames their directions follow a low-discrepancy
+  // sequence, so that the average settles soon
+  int coat_samples{2};
   // scales of the sun's, the sky's and the lamp's light
   float sun_scale{1.f};
   float sky_scale{1.f};
@@ -222,13 +235,22 @@ class TinyPathTracer {
   // linear RGB, a sun's radiance is what a white surface facing it reflects.
   void set_sky(const ::TINY::TinyVector3f& zenith, const ::TINY::TinyVector3f& horizon,
                const ::TINY::TinyVector3f& ground);
+  // The sun's disc, which mirrors, glass and coats show, is disk_scale times
+  // its radiance (1 / sin^2 of its angle: the radiance of a sphere light that
+  // far away, that lights as it does).
   void set_sun(const ::TINY::TinyVector3f& direction, const ::TINY::TinyVector3f& radiance,
-               float angle_degrees = 1.5f);
+               float angle_degrees = 1.5f, float disk_scale = 8.f);
   void disable_sun();
   // the parallelogram corner + s edge_u + t edge_v (s, t in 0..1), emitting
-  // toward cross(edge_u, edge_v)
+  // toward cross(edge_u, edge_v). Camera rays do not see it; reflections
+  // (metal, glass, coats) do with seen_in_reflections (not when the lamp is an
+  // emissive shape's place, which they see instead).
   void set_lamp(const ::TINY::TinyVector3f& corner, const ::TINY::TinyVector3f& edge_u,
-                const ::TINY::TinyVector3f& edge_v, const ::TINY::TinyVector3f& radiance);
+                const ::TINY::TinyVector3f& edge_v, const ::TINY::TinyVector3f& radiance,
+                bool seen_in_reflections = false);
+  // a sphere lamp of uniform radiance instead (as warp-optix's sphere lights)
+  void set_lamp_sphere(const ::TINY::TinyVector3f& center, float radius, const ::TINY::TinyVector3f& radiance,
+                       bool seen_in_reflections = false);
   void disable_lamp();
   // back to the default: a sun 50 degrees up and a sky, about the camera's up
   // axis, scaled by sun and sky

@@ -773,7 +773,8 @@ struct TinyPathTracer::Impl {
     }
     std::vector<float> mats;
     for (const auto& s : sc.shapes) {
-      mats.insert(mats.end(), {float(s.material), s.param, s.emission[0], s.emission[1], s.emission[2]});
+      mats.insert(mats.end(), {float(s.material), s.param, s.emission[0], s.emission[1], s.emission[2], s.coat,
+                               s.coat_fuzz, s.coat_grazing});
     }
     if (sig == signature) {
       if (mats != materials) {
@@ -782,6 +783,9 @@ struct TinyPathTracer::Impl {
           shapes[i].material = sc.shapes[i].material;
           shapes[i].param = sc.shapes[i].param;
           for (int a = 0; a < 3; ++a) shapes[i].emission[a] = sc.shapes[i].emission[a];
+          shapes[i].coat = sc.shapes[i].material == TINY_MATERIAL_LAMBERTIAN ? sc.shapes[i].coat : 0.f;
+          shapes[i].coat_fuzz = sc.shapes[i].coat_fuzz;
+          shapes[i].coat_grazing = sc.shapes[i].coat_grazing;
         }
         upload(shapes_buf, shapes.data(), shapes.size() * sizeof(PtShape));
         rebuild_tri_lights();
@@ -812,6 +816,9 @@ struct TinyPathTracer::Impl {
       s.material = d.material;
       s.param = d.param;
       for (int a = 0; a < 3; ++a) s.emission[a] = d.emission[a];
+      s.coat = d.material == TINY_MATERIAL_LAMBERTIAN ? d.coat : 0.f;
+      s.coat_fuzz = d.coat_fuzz;
+      s.coat_grazing = d.coat_grazing;
       if (d.num_instances <= 0) continue;  // nothing draws it: no BVH, no texture
       if (d.sphere) {
         s.kind = 1;
@@ -1011,6 +1018,7 @@ struct TinyPathTracer::Impl {
     has_coat = false;
     for (const PtShape& sh : shapes) {
       has_coat |= sh.kind >= 0 && sh.material == TINY_MATERIAL_GLASS && sh.param <= 1.0001f;
+      has_coat |= sh.kind >= 0 && sh.material == TINY_MATERIAL_LAMBERTIAN && sh.coat > 0.f;
     }
   }
 
@@ -1417,7 +1425,7 @@ struct TinyPathTracer::Impl {
     return {t.denoise ? 1.f : 0.f, t.firefly_clamp, t.taa_blend, t.taa_clamp, t.taau_sharpness, t.taau_floor,
             t.history_frames, t.spec_history_frames, float(t.specular_bounces), float(t.denoise_passes),
             t.sun_scale, t.sky_scale, t.lamp_scale, t.converge ? 1.f : 0.f, t.converge_after, t.scale,
-            t.history_clamp, float(t.moving_history)};
+            t.history_clamp, float(t.moving_history), float(t.coat_samples)};
   }
 
   void trace(PtScene& scene, PtScene* wscene, const TinyPathTracerScene& sc, int width, int height, int output_width,
@@ -1431,6 +1439,8 @@ struct TinyPathTracer::Impl {
     f.height = h;
     f.tonemap = tonemap;
     f.exposure = exposure;
+    f.contrast = settings.contrast;
+    f.saturation = settings.saturation;
     f.cam = camera(sc.view, sc.projection, w, h);
     f.proj_m10 = sc.projection[10];
     f.proj_m14 = sc.projection[14];
@@ -1445,6 +1455,7 @@ struct TinyPathTracer::Impl {
     f.history_clamp = std::max(settings.history_clamp, 0.f);
     f.moving_history = std::max(settings.moving_history, 0);
     f.spec_bounces = std::min(std::max(settings.specular_bounces, 1), 32);
+    f.coat_samples = std::min(std::max(settings.coat_samples, 1), 16);
     f.view = settings.view;
     // tiled rendering: the kernels take each pixel's tile's camera and
     // rectangle (tile_view); the frame's are the first tile's, and the image
@@ -1644,13 +1655,14 @@ struct TinyPathTracer::Impl {
       }
     }
     final_diff = src;
-    // glossy metal: two a-trous passes over the accumulated reflections
+    // glossy metal: two a-trous passes over the accumulated reflections; with
+    // coats, four (the coats' glossy reflections take the wider two too)
     const float* spec = hist_spec[hi].as<float>();
     if (use_denoiser) {
       float* dsts[2] = {spec_a.as<float>(), spec_b.as<float>()};
-      for (int k = 0; k < 2; ++k) {
+      for (int k = 0; k < (has_coat ? 4 : 2); ++k) {
         int step = 1 << k;
-        float* dst = dsts[k];
+        float* dst = dsts[k % 2];
         launch("pt_atrous_spec", pixels, {&scene, &f, &b, &step, &spec, &dst});
         spec = dst;
       }
@@ -2228,7 +2240,7 @@ void TinyPathTracer::set_sky(const ::TINY::TinyVector3f& zenith, const ::TINY::T
 }
 
 void TinyPathTracer::set_sun(const ::TINY::TinyVector3f& direction, const ::TINY::TinyVector3f& radiance,
-                             float angle_degrees) {
+                             float angle_degrees, float disk_scale) {
   impl_->custom_lights();
   PtLights& L = impl_->lights;
   ::TINY::TinyVector3f d = direction;
@@ -2238,7 +2250,7 @@ void TinyPathTracer::set_sun(const ::TINY::TinyVector3f& direction, const ::TINY
   copy3(L.sun_dir, d);
   L.sun_cos = std::cos(angle_degrees * float(M_PI) / 180.f);
   copy3(L.sun_radiance, radiance);
-  for (int a = 0; a < 3; ++a) L.sun_disk[a] = 8.f * L.sun_radiance[a];
+  for (int a = 0; a < 3; ++a) L.sun_disk[a] = disk_scale * L.sun_radiance[a];
   impl_->reset();
 }
 
@@ -2249,10 +2261,13 @@ void TinyPathTracer::disable_sun() {
 }
 
 void TinyPathTracer::set_lamp(const ::TINY::TinyVector3f& corner, const ::TINY::TinyVector3f& edge_u,
-                              const ::TINY::TinyVector3f& edge_v, const ::TINY::TinyVector3f& radiance) {
+                              const ::TINY::TinyVector3f& edge_v, const ::TINY::TinyVector3f& radiance,
+                              bool seen_in_reflections) {
   impl_->custom_lights();
   PtLights& L = impl_->lights;
   L.lamp_on = 1;
+  L.lamp_seen = seen_in_reflections ? 1 : 0;
+  L.lamp_sphere = 0;
   copy3(L.lamp_q, corner);
   copy3(L.lamp_u, edge_u);
   copy3(L.lamp_v, edge_v);
@@ -2263,6 +2278,23 @@ void TinyPathTracer::set_lamp(const ::TINY::TinyVector3f& corner, const ::TINY::
   const float area = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
   L.lamp_area = area;
   for (int a = 0; a < 3; ++a) L.lamp_n[a] = area > 0.f ? n[a] / area : (a == 1 ? -1.f : 0.f);
+  impl_->reset();
+}
+
+void TinyPathTracer::set_lamp_sphere(const ::TINY::TinyVector3f& center, float radius,
+                                     const ::TINY::TinyVector3f& radiance, bool seen_in_reflections) {
+  impl_->custom_lights();
+  PtLights& L = impl_->lights;
+  L.lamp_on = 1;
+  L.lamp_seen = seen_in_reflections ? 1 : 0;
+  L.lamp_sphere = 1;
+  L.lamp_radius = radius;
+  copy3(L.lamp_q, center);
+  copy3(L.lamp_emit, radiance);
+  for (int a = 0; a < 3; ++a) L.lamp_u[a] = L.lamp_v[a] = 0.f;
+  L.lamp_area = 4.f * float(M_PI) * radius * radius;
+  L.lamp_n[0] = L.lamp_n[2] = 0.f;
+  L.lamp_n[1] = -1.f;
   impl_->reset();
 }
 
@@ -2307,6 +2339,8 @@ void TinyPathTracer::store_lights(int index) {
   for (int k = 0; k < 12; ++k) look.lights.bg[k] = m.background[k];
   look.exposure = exposure;
   look.tonemap = tonemap;
+  look.contrast = contrast;
+  look.saturation = saturation;
   if (int(m.light_sets.size()) <= index) m.light_sets.resize(size_t(index) + 1, look);
   m.light_sets[size_t(index)] = look;
 }
