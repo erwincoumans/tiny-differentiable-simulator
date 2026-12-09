@@ -9,8 +9,9 @@ kept in $TINY_SCENE_CACHE or ~/.cache/tinyopengl3/scenes (made again when atrium
     python pathtracer_demo.py atrium            # the built-in marble atrium, framed at 16:9
     python pathtracer_demo.py hotel             # polished marble and a crystal sphere in the hotel lobby
     python pathtracer_demo.py sponza            # start with Crytek Sponza (78 MB download)
+    python pathtracer_demo.py chess             # warp-optix's example_pathtracing scene (also key 0)
     python pathtracer_demo.py cornell --variant CornellBox-Original
-    CUDA_VISIBLE_DEVICES=1 python pathtracer_demo.py cube --headless 64 --egl-device 1 --save cube.png
+    python pathtracer_demo.py chess --headless 64 --egl-device 1 --cuda-device 1 --save chess.png
 
 Controls: H shows the panel (ImGui): the settings (the averaging, denoiser, anti-aliasing, lights, the buffers
 to view, ...), the scenes (click one) and these keys. N / B: next / previous model, 1 - 9 / 0: a model.
@@ -24,9 +25,9 @@ changing (TAA alone keeps some noise moving: small lights shimmer). Moving anyth
 With two GPUs (--second-gpu, on by default in a window when there is a second one), the second traces part of
 each frame: they split the rows by their shading times and give the same image as one.
 
-Licenses: the cube is CC0 (Morgan McGuire); the Cornell box (Guedis Cardenas, Morgan McGuire, Michael Mara; from
-Cornell University's data), Crytek Sponza (Frank Meinl, Crytek) and the Mori knob (Yasutoshi Mori) are CC BY 3.0:
-credit them where renders are shown. --list prints each model's credit.
+Licenses: the chess set is warp-optix's (Apache-2.0, pathtracer_chess.py); the Cornell box (Guedis Cardenas,
+Morgan McGuire, Michael Mara; from Cornell University's data), Crytek Sponza (Frank Meinl, Crytek) and the Mori
+knob (Yasutoshi Mori) are CC BY 3.0: credit them where renders are shown. --list prints each model's credit.
 """
 
 import argparse
@@ -41,6 +42,18 @@ import zipfile
 import zlib
 
 ARCHIVE = "https://casual-effects.com/g3d/data10"
+
+
+#   A sphere light (warp-optix's, which camera rays do not see; nor do they see TinyPathTracer's lamp and sun) as
+#   TinyPathTracer's sun, lighting `toward` as the sphere does: from the sphere's direction, as wide as it looks from
+#   there (a white surface facing it reflects radiance * (radius / distance)^2).
+def sphere_as_sun(center, radius, radiance, toward):
+    d = [c - t for c, t in zip(center, toward)]
+    distance = math.sqrt(sum(x * x for x in d))
+    # (its disc, in reflections, as bright as the sphere)
+    return dict(direction=d, radiance=[r * (radius / distance) ** 2 for r in radiance],
+                angle=math.degrees(math.asin(radius / distance)), disk_scale=(distance / radius) ** 2)
+
 
 #   Each model: its archive path and zip, the OBJ in it, the camera (pytinyopengl3's orbit camera: target,
 #   distance, yaw, pitch in degrees, about the model's up axis y; the vertical field of view), the lights, the
@@ -109,17 +122,18 @@ MODELS = {
         build="atrium", credit="Procedural marble atrium, reconstructed from the reference image",
         camera=dict(target=(6.89365, 4.03107, -11.94016), distance=14, yaw=150, pitch=10, fov=58.7155),
         sky=None, tonemap="clamp", exposure=1.0),
-    "cube": dict(
-        path="common/model/cube", zip="cube.zip", obj="cube.obj",
-        credit="Cube, (c) 2005 Morgan McGuire, CC0",
-        # as the archive's icon: the cube from the side, a little above; its right face in the light (about 0.76 of
-        # the texture's brightness), the top half as bright, the left face in the bluish sky's light only; the
-        # background a gradient from orange at the top left to grey at the bottom right
-        camera=dict(target=(0.12, 0.03, 0.10), distance=2.35, yaw=-122.0, pitch=-16.0, fov=40.0),
-        sun=dict(direction=(0.91, 0.41, 0.0), radiance=(0.70, 0.70, 0.70), angle=1.0),
-        sky=((0.17, 0.18, 0.20), (0.11, 0.12, 0.135), (0.06, 0.06, 0.065)),
-        background=((0.863, 0.413, 0.163), (0.331, 0.194, 0.107), (0.331, 0.194, 0.107), (0.063, 0.063, 0.063)),
-        tonemap="clamp", exposure=1.0),
+    "chess": dict(
+        build="chess", credit="Procedural chess set, (c) 2026 NVIDIA, Apache-2.0 (warp-optix's example_pathtracing)",
+        # as example_pathtracing.py --scene chess: from (10, 6.7, 12.5) toward (0, 0.65, 0); its warm sphere light
+        # (radius 1.8, radiance 35 (1, 0.87, 0.7)) as the lamp, a sphere, its cool one (radius 1.2, 15 (0.7, 0.85, 1))
+        # as the sun, from the board's top, both seen in reflections (lamp_seen; the sun's disc as bright as the
+        # sphere); its procedural sky as a gradient, fitted to its radiance (by solid angle: a horizontal surface's
+        # light from it is within 1 %); its display: exposure 0.68, c / (1 + max(c)), contrast 1.08, saturation 1.1.
+        camera=dict(target=(0.0, 0.65, 0.0), distance=17.113, yaw=-141.34, pitch=-20.70, fov=40.0),
+        lamp_sphere=((-3.0, 7.0, 2.0), 1.8, (35.0, 30.45, 24.5)), lamp_seen=True,
+        sun=sphere_as_sun((4.0, 5.0, -3.0), 1.2, (10.5, 12.75, 15.0), (0.0, 0.2, 0.0)),
+        sky=((0.288, 0.407, 0.688), (0.897, 0.996, 1.035), (0.776, 0.796, 0.825)),
+        tonemap="reinhard", exposure=0.68, contrast=1.08, saturation=1.1),
 }
 
 
@@ -686,6 +700,18 @@ class Viewer:
     def build_hotel(self):
         return build_atrium(self.p, self.app, hotel=True, offset=self.offset("hotel"))
 
+    def build_chess(self):
+        """warp-optix's chess set (pathtracer_chess.py): [(None, instance, color)]."""
+        if __package__:     # (installed: pytinydiffsim_examples)
+            from . import pathtracer_chess
+        else:
+            import pathtracer_chess
+        scene = pathtracer_chess.TinyChessScene()
+        pathtracer_chess.build_chess_scene(scene)
+        # (the wood's shine: its specular reflection, a coat, set_shape_coat; subtle: at grazing angles a quarter of
+        # a dielectric's)
+        return scene.upload(self.p, self.r, self.offset("chess"), coat_grazing=0.25)
+
     def build_cornell_vehicles(self):
         """The Cornell box (meters, y up), a glass sphere and three vehicles, as opengl_pathtracer_cornell.cpp
         places them: [(shape, instance, color)]."""
@@ -753,14 +779,20 @@ class Viewer:
         shapes = self.loaded[name][0]
 
         tracer = r.path_tracer
-        tracer.tonemap = p.TONEMAP_ACES if model.get("tonemap") == "aces" else p.TONEMAP_CLAMP
+        tonemaps = dict(aces=p.TONEMAP_ACES, reinhard=getattr(p, "TONEMAP_REINHARD", p.TONEMAP_ACES))
+        tracer.tonemap = tonemaps.get(model.get("tonemap"), p.TONEMAP_CLAMP)
         tracer.exposure = model.get("exposure", 1.0)
+        if hasattr(tracer, "contrast"):   # (after the tonemapping, in sRGB)
+            tracer.contrast = model.get("contrast", 1.0)
+            tracer.saturation = model.get("saturation", 1.0)
         if "sun_and_sky" in model:
             tracer.set_default_lights(**model["sun_and_sky"])
         else:
             tracer.set_sky(*(model.get("sky") or ((0, 0, 0),) * 3))
             sun = model.get("sun")
-            if sun:
+            if sun and "disk_scale" in sun:
+                tracer.set_sun(sun["direction"], sun["radiance"], sun.get("angle", 1.5), sun["disk_scale"])
+            elif sun:
                 tracer.set_sun(sun["direction"], sun["radiance"], sun.get("angle", 1.5))
             else:
                 tracer.disable_sun()
@@ -776,7 +808,13 @@ class Viewer:
             tracer.set_lamp((lo[0], lo[1], lo[2]), (hi[0] - lo[0], 0, 0), (0, 0, hi[2] - lo[2]), emit)
         elif "lamp" in model:
             corner, edge_u, edge_v, radiance = model["lamp"]
-            tracer.set_lamp([c + o for c, o in zip(corner, self.offset(name))], edge_u, edge_v, radiance)
+            # (lamp_seen: reflections show it, the scene having no emissive shape in its place)
+            seen = dict(seen_in_reflections=True) if model.get("lamp_seen") else {}
+            tracer.set_lamp([c + o for c, o in zip(corner, self.offset(name))], edge_u, edge_v, radiance, **seen)
+        elif "lamp_sphere" in model:
+            center, radius, radiance = model["lamp_sphere"]
+            tracer.set_lamp_sphere([c + o for c, o in zip(center, self.offset(name))], radius, radiance,
+                                   seen_in_reflections=bool(model.get("lamp_seen")))
         elif "sun_and_sky" not in model:
             tracer.disable_lamp()
         if "background" in model:
@@ -1003,9 +1041,9 @@ def main():
     parser.add_argument("--list", action="store_true", help="list the models and their credits")
     args = parser.parse_args()
     if args.width is None:
-        args.width = 1280 if args.model in ("atrium", "hotel") else 1024
+        args.width = 1280 if args.model in ("atrium", "hotel", "chess") else 1024
     if args.height is None:
-        args.height = 720 if args.model in ("atrium", "hotel") else 768
+        args.height = 720 if args.model in ("atrium", "hotel", "chess") else 768
     if args.list:
         for name, model in MODELS.items():
             where = "built in"
