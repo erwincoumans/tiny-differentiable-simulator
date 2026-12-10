@@ -16,8 +16,9 @@ kept in $TINY_SCENE_CACHE or ~/.cache/tinyopengl3/scenes (made again when atrium
 Controls: H shows the panel (ImGui): the settings (the averaging, denoiser, anti-aliasing, lights, the buffers
 to view, ...), the scenes (click one) and these keys. N / B: next / previous model, 1 - 9 / 0: a model.
 Free flight: W / S forward and back, A / D left and right, Q / E down and up (Shift: faster); left-drag looks
-around, right-drag pans (the wheel does nothing). V: denoiser on/off; T: trace at 1, 0.75 or 0.5 of the
-window's resolution; G: one GPU or two; - / =: exposure; R: reset the camera; P: save a PNG.
+around, right-drag pans (the wheel does nothing). V: denoiser on/off; T: trace at 0.5 (the default), 0.75 or 1
+of the window's resolution; G: one GPU or two; - / =: exposure; R: reset the camera; C: print the camera (as a
+model's camera entry, to paste into MODELS); P: save a PNG.
 
 With the camera and the scene still, the frames are averaged after half a second: the image settles and stops
 changing (TAA alone keeps some noise moving: small lights shimmer). Moving anything starts it over.
@@ -124,12 +125,13 @@ MODELS = {
         sky=None, tonemap="clamp", exposure=1.0),
     "chess": dict(
         build="chess", credit="Procedural chess set, (c) 2026 NVIDIA, Apache-2.0 (warp-optix's example_pathtracing)",
-        # as example_pathtracing.py --scene chess: from (10, 6.7, 12.5) toward (0, 0.65, 0); its warm sphere light
-        # (radius 1.8, radiance 35 (1, 0.87, 0.7)) as the lamp, a sphere, its cool one (radius 1.2, 15 (0.7, 0.85, 1))
-        # as the sun, from the board's top, both seen in reflections (lamp_seen; the sun's disc as bright as the
-        # sphere); its procedural sky as a gradient, fitted to its radiance (by solid angle: a horizontal surface's
-        # light from it is within 1 %); its display: exposure 0.68, c / (1 + max(c)), contrast 1.08, saturation 1.1.
-        camera=dict(target=(0.0, 0.65, 0.0), distance=17.113, yaw=-141.34, pitch=-20.70, fov=40.0),
+        # as example_pathtracing.py --scene chess, but seen from (8.53, 7.75, 8.57), steeper and closer than its view
+        # from (10, 6.7, 12.5) toward (0, 0.65, 0); its warm sphere light (radius 1.8, radiance 35 (1, 0.87, 0.7)) as
+        # the lamp, a sphere, its cool one (radius 1.2, 15 (0.7, 0.85, 1)) as the sun, from the board's top, both seen
+        # in reflections (lamp_seen; the sun's disc as bright as the sphere); its procedural sky as a gradient, fitted
+        # to its radiance (by solid angle: a horizontal surface's light from it is within 1 %); its display: exposure
+        # 0.68, c / (1 + max(c)), contrast 1.08, saturation 1.1.
+        camera=dict(target=(-0.5346, -2.4204, -1.7962), distance=17.113, yaw=-138.84, pitch=-36.45, fov=40.0),
         lamp_sphere=((-3.0, 7.0, 2.0), 1.8, (35.0, 30.45, 24.5)), lamp_seen=True,
         sun=sphere_as_sun((4.0, 5.0, -3.0), 1.2, (10.5, 12.75, 15.0), (0.0, 0.2, 0.0)),
         sky=((0.288, 0.407, 0.688), (0.897, 0.996, 1.035), (0.776, 0.796, 0.825)),
@@ -892,6 +894,12 @@ class FlyCamera:
     def move(self, offset):
         self.eye = [e + o for e, o in zip(self.eye, offset)]
 
+    def entry(self, offset, fov):
+        """The camera as a model's camera entry (less the model's offset), to paste into MODELS."""
+        t = [e + c * self.scale - o for e, c, o in zip(self.eye, self.forward(), offset)]
+        return (f"camera=dict(target=({t[0]:.4f}, {t[1]:.4f}, {t[2]:.4f}), distance={self.scale:.5g}, "
+                f"yaw={self.yaw:.2f}, pitch={self.pitch:.2f}, fov={fov:g}),")
+
     def key(self, ch, down):
         (self.keys.add if down else self.keys.discard)(ch)
 
@@ -973,10 +981,11 @@ Shift\tfaster
 left-drag\tlook around
 right-drag\tpan
 R\treset the camera
+C\tprint the camera (a model's camera entry)
 
 ## Path tracer
 V\tdenoiser on or off
-T\ttrace at 1, 0.75 or 0.5 of the window's resolution
+T\ttrace at 0.5 (the default), 0.75 or 1 of the window's resolution
 G\tone GPU or two
 - / =\texposure
 P\tsave a PNG
@@ -1038,6 +1047,9 @@ def main():
     parser.add_argument("--idle", type=float, default=3.0, metavar="SECONDS",
                         help="in a window: once the view (camera, scene, window, settings) has not changed for this "
                              "long, stop tracing and wait for input, keeping the image (0: always trace)")
+    parser.add_argument("--scale", type=float, default=0.5,
+                        help="the fraction of the window's resolution traced, upscaled over time to the window's "
+                             "(default 0.5; T: 0.5, 0.75, 1)")
     parser.add_argument("--list", action="store_true", help="list the models and their credits")
     args = parser.parse_args()
     if args.width is None:
@@ -1080,6 +1092,7 @@ def main():
     if second is None:
         second = 1 - args.cuda_device if (not args.headless and args.cuda_device in (0, 1)) else -1
     tracer.second_device = second  # tried at the first frame; one GPU if it is not there
+    tracer.scale = args.scale
 
     def frame():
         app.renderer.update_camera(1)
@@ -1114,7 +1127,7 @@ def main():
         p.gl_finish()
         if t0 is not None and args.headless > n0 and not args.raster:
             print(f"{(time.perf_counter() - t0) / (args.headless - n0) * 1000:.2f} ms/frame at "
-                  f"{tracer.width}x{tracer.height}")
+                  f"{tracer.width}x{tracer.height}, traced at {tracer.trace_width}x{tracer.trace_height}")
         return
 
     names = list(MODELS)
@@ -1145,7 +1158,7 @@ def main():
             elif ch == "v":
                 tracer.denoise = not tracer.denoise
             elif ch == "t":
-                tracer.scale = {1.0: 0.75, 0.75: 0.5}.get(tracer.scale, 1.0)
+                tracer.scale = {0.5: 0.75, 0.75: 1.0}.get(tracer.scale, 0.5)
             elif ch == "g":
                 tracer.second_device = -1 if tracer.second_device >= 0 else (second if second >= 0 else
                                                                             1 - args.cuda_device)
@@ -1155,6 +1168,8 @@ def main():
                 tracer.exposure = tracer.exposure * 1.25
             elif ch == "r":
                 fly.reset(viewer.camera)
+            elif ch == "c":
+                print(f"{viewer.name}: {fly.entry(viewer.offset(viewer.name), viewer.camera['fov'])}", flush=True)
             elif ch == "p":
                 state["save"] = True
 
@@ -1183,7 +1198,8 @@ def main():
         # The panel keeps its key (H) from on_key, so a key is noted here, in front of the panel's callback: H
         # shows the panel even while idling (below), which stops while the panel shows.
         window.set_keyboard_callback(noted(window.get_keyboard_callback()))
-    window.set_window_title(title)
+    hint = "  |  'H'elp" if panel else ""      # (at the end of the title)
+    window.set_window_title(title + hint)
     print(__doc__.split("Controls: ")[1].split("\n\n")[0])
     fps_t, fps_frames = time.perf_counter(), 0
     # Idling (--idle): once the view (the camera, the scene, the window's size; a key or the settings panel) has not
@@ -1207,7 +1223,7 @@ def main():
                 continue
             state["input"] = False
             if resting and not idle["drawn"]:
-                window.set_window_title(f"{title}  |  idle")
+                window.set_window_title(f"{title}  |  idle{hint}")
             idle["drawn"] = resting
             if panel:
                 k = panel.take_choice()
@@ -1235,8 +1251,8 @@ def main():
             now = time.perf_counter()
             if now - fps_t >= 1.0 and not idle["drawn"]:
                 fps = fps_frames / (now - fps_t)
-                gpus = "  |  2 GPUs" if tracer.gpu_count > 1 else ""
-                window.set_window_title(f"{title}  |  {fps:.0f} FPS{gpus}")
+                gpus = f"{tracer.gpu_count} GPU{'s' if tracer.gpu_count > 1 else ''}"
+                window.set_window_title(f"{title}  |  {fps:.0f} FPS  |  {gpus}{hint}")
                 fps_t, fps_frames = now, 0
     finally:
         if panel:
