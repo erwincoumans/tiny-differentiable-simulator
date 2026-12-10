@@ -343,7 +343,7 @@ pytinyopengl3_ext = Extension(
     ])
 extensions.append(pytinyopengl3_ext)
 
-VERSION = '0.9.14'
+VERSION = '0.9.15'
 install_requires = ['numpy']
 # The path tracer's cubins (see above): the release wheels require them ($PYTINYDIFFSIM_REQUIRE_CUBINS), and so do
 # builds from the sdist (which has a PKG-INFO), whose kernels are those of its version's cubins. Not on macOS, which
