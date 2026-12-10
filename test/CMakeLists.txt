@@ -62,3 +62,8 @@ IF (USE_CPPAD)
     #    add_test(CodegenTests test_codegen)
     #ENDIF()
 endif (USE_CPPAD)
+
+# capsule-capsule contacts against a brute-force distance (needs only src/)
+add_executable(test_capsule_contacts test_capsule_contacts.cpp)
+target_include_directories(test_capsule_contacts PRIVATE ../src)
+add_test(test_capsule_contacts_PASS test_capsule_contacts)

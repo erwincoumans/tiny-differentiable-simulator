@@ -142,7 +142,7 @@ A tds_bake world (JSON):
   ]
 }
 Supported contacts: sphere-sphere, sphere-plane, capsule-plane, box-plane,
-sphere-box, capsule-sphere. Other pairs are ignored (bake warns about them). The ground is
+sphere-box, capsule-sphere, capsule-capsule. Other pairs are ignored (bake warns about them). The ground is
 a plane. Collision meshes are not supported, use contact spheres instead.
 """
 

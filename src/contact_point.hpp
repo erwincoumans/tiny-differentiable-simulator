@@ -461,9 +461,115 @@ int contact_capsule_sphere(const tds::Geometry<Algebra>* geomA,
   return 2;
 }
 
+// The sphere-sphere contact of two points on the capsules' axes: a at radius
+// ra on A, b at radius rb on B, the normal on B pointing from b to a. When a
+// and b (nearly) coincide, as where the axes cross, the normal is `fallback`
+// (unit length).
+template <typename Algebra>
+ContactPoint<Algebra> capsule_axis_contact(
+    const typename Algebra::Vector3& a, const typename Algebra::Scalar& ra,
+    const typename Algebra::Vector3& b, const typename Algebra::Scalar& rb,
+    const typename Algebra::Vector3& fallback) {
+  using Scalar = typename Algebra::Scalar;
+  using Vector3 = typename Algebra::Vector3;
+  const Scalar min_length2 = Algebra::fraction(1, 1000000) *
+                             Algebra::fraction(1, 1000000);
+  const Vector3 diff = a - b;
+  const Scalar length2 = Algebra::dot(diff, diff);
+  const Scalar use =
+      where_gt(length2, min_length2, Algebra::one(), Algebra::zero());
+  const Scalar length =
+      Algebra::sqrt(where_gt(length2, min_length2, length2, Algebra::one()));
+  const Vector3 normal_on_b = (use / length) * diff +
+                              (Algebra::one() - use) * fallback;
+  const Scalar distance = Algebra::dot(diff, normal_on_b) - (ra + rb);
+  ContactPoint<Algebra> pt;
+  pt.world_normal_on_b = normal_on_b;
+  pt.world_point_on_a = a - ra * normal_on_b;
+  pt.world_point_on_b = pt.world_point_on_a - distance * normal_on_b;
+  pt.distance = distance;
+  return pt;
+}
 
+// Two contact points, always (a fixed count, so that the bake can trace it):
+// the closest points of the two axes (Ericson, Real-Time Collision Detection,
+// 5.1.9, without branches), and the other end of A's axis against B's axis,
+// so that capsules lying side by side touch at both ends of their overlap.
+// Each is a sphere-sphere contact of the two radii; the normal on B points
+// from B to A.
+template <typename Algebra>
+int contact_capsule_capsule(const tds::Geometry<Algebra>* geomA,
+                            const tds::Pose<Algebra>& poseA,
+                            const tds::Geometry<Algebra>* geomB,
+                            const tds::Pose<Algebra>& poseB,
+                            std::vector<ContactPoint<Algebra> >& contactsOut) {
+  using Scalar = typename Algebra::Scalar;
+  using Vector3 = typename Algebra::Vector3;
+  typedef tds::Capsule<Algebra> Capsule;
+  assert(geomA->get_type() == TINY_CAPSULE_TYPE);
+  assert(geomB->get_type() == TINY_CAPSULE_TYPE);
+  const Capsule* capA = (const Capsule*)geomA;
+  const Capsule* capB = (const Capsule*)geomB;
+  const Scalar zero = Algebra::zero();
+  const Scalar one = Algebra::one();
+  const Scalar half = Algebra::fraction(1, 2);
+  const Scalar tiny = Algebra::fraction(1, 1000000);
+  const Scalar eps = Algebra::fraction(1, 1000000000);
+  auto clamp01 = [&](const Scalar& x) {
+    return where_lt(x, zero, zero, where_gt(x, one, one, x));
+  };
 
+  // the axes: p1 + s d1 and p2 + t d2, s and t in [0, 1]
+  const Scalar ha = half * capA->get_length();
+  const Scalar hb = half * capB->get_length();
+  const Vector3 p1 = poseA.transform(Vector3(zero, zero, -ha));
+  const Vector3 q1 = poseA.transform(Vector3(zero, zero, ha));
+  const Vector3 p2 = poseB.transform(Vector3(zero, zero, -hb));
+  const Vector3 q2 = poseB.transform(Vector3(zero, zero, hb));
+  const Vector3 d1 = q1 - p1;
+  const Vector3 d2 = q2 - p2;
+  const Vector3 r = p1 - p2;
+  const Scalar a = Algebra::dot(d1, d1) + eps;
+  const Scalar e = Algebra::dot(d2, d2) + eps;
+  const Scalar b = Algebra::dot(d1, d2);
+  const Scalar c = Algebra::dot(d1, r);
+  const Scalar f = Algebra::dot(d2, r);
+  const Scalar denom = a * e - b * b;
+  // the closest point of A's line to B's line, clamped to A's segment (s = 0
+  // when the axes are parallel)
+  const Scalar crossing = where_gt(denom, tiny * a * e, one, zero);
+  const Scalar safe_denom = crossing * denom + (one - crossing);
+  const Scalar s0 = crossing * clamp01((b * f - c * e) / safe_denom);
+  const Scalar t0 = (b * s0 + f) / e;
+  // B's point clamped to its segment, and A's point again for it
+  const Scalar s = where_lt(t0, zero, clamp01(-c / a),
+                            where_gt(t0, one, clamp01((b - c) / a), s0));
+  const Scalar t = clamp01(t0);
 
+  // the normal for points that coincide: across both axes, or across A's
+  // axis when they are parallel too
+  const Vector3 both = Algebra::cross(d1, d2);
+  const Scalar use_both =
+      where_gt(Algebra::dot(both, both), tiny * a * e, one, zero);
+  const Scalar use_x = where_lt(d1.x() * d1.x(), half * a, one, zero);
+  const Vector3 helper(use_x, one - use_x, zero);
+  const Vector3 across = use_both * both +
+                         (one - use_both) * Algebra::cross(d1, helper);
+  const Vector3 fallback =
+      (one / Algebra::sqrt(Algebra::dot(across, across) + eps)) * across;
+
+  contactsOut.push_back(capsule_axis_contact<Algebra>(
+      p1 + s * d1, capA->get_radius(), p2 + t * d2, capB->get_radius(),
+      fallback));
+
+  // the other end of A's axis against B's axis
+  const Scalar s2 = where_lt(s, half, one, zero);
+  const Vector3 a2 = p1 + s2 * d1;
+  const Scalar t2 = clamp01(Algebra::dot(a2 - p2, d2) / e);
+  contactsOut.push_back(capsule_axis_contact<Algebra>(
+      a2, capA->get_radius(), p2 + t2 * d2, capB->get_radius(), fallback));
+  return 2;
+}
 
 template <typename Algebra>
 class CollisionDispatcher {
@@ -492,6 +598,7 @@ class CollisionDispatcher {
     contactFuncs[TINY_PLANE_TYPE][TINY_CAPSULE_TYPE] = contact_plane_capsule;
     contactFuncs[TINY_PLANE_TYPE][TINY_BOX_TYPE] = contact_plane_box;
     contactFuncs[TINY_CAPSULE_TYPE][TINY_SPHERE_TYPE] = contact_capsule_sphere;
+    contactFuncs[TINY_CAPSULE_TYPE][TINY_CAPSULE_TYPE] = contact_capsule_capsule;
     contactFuncs[TINY_SPHERE_TYPE][TINY_BOX_TYPE] = contact_sphere_box;
     contactFuncs[TINY_BOX_TYPE][TINY_SPHERE_TYPE] = contact_box_sphere;
 
@@ -509,7 +616,7 @@ class CollisionDispatcher {
       int prev_contacts = contactsOut.size();
       int num_contacts = g(geomB, poseB, geomA, poseA, contactsOut);
       // swap normal and points a,b
-      for (int i = prev_contacts; i < num_contacts; i++) {
+      for (int i = prev_contacts; i < prev_contacts + num_contacts; i++) {
         auto tmp = contactsOut[i].world_point_on_a;
         contactsOut[i].world_point_on_a = contactsOut[i].world_point_on_b;
         contactsOut[i].world_point_on_b = tmp;
