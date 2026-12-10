@@ -43,11 +43,17 @@ const int kSharcTableSize = 1 << 20;
 // the output's pixels, whatever the traced resolution (surfaces seen in a
 // mirror or through glass are shaded from the cache alone, and fewer paths
 // show there as blotches): tiles of kSharcTile times the traced fraction of
-// traced pixels.
+// traced pixels. At most kSharcMaxPaths, a 1920x1080 output's: the cache's
+// cells are sized by distance, not by pixels, so a larger output (a maximized
+// 4K window: 486k paths, 52 ms a frame on an RTX 5090 in the Bistro, more
+// than the shading) gives each cell no fewer samples than 1080p does.
 const int kSharcTile = 4;
+const long long kSharcMaxPaths = 1 << 17;
 const size_t kSharcTileBytes = 4 * 48;  // a tile's cache path: 4 vertices of 3 float4
-int sharc_tile(int w, int out_w) {
-  return std::max(1, int(std::lround(double(kSharcTile) * w / std::max(out_w, 1))));
+int sharc_tile(int w, int h, int out_w) {
+  int tile = std::max(1, int(std::lround(double(kSharcTile) * w / std::max(out_w, 1))));
+  while ((long long)((w + tile - 1) / tile) * ((h + tile - 1) / tile) > kSharcMaxPaths) ++tile;
+  return tile;
 }
 // the second GPU shades its rows in bands, each copied to the first while it
 // shades the next
@@ -1157,7 +1163,7 @@ struct TinyPathTracer::Impl {
     taa[0].reserve(d, size_t(out_w) * out_h * 16);
     taa[1].reserve(d, size_t(out_w) * out_h * 16);
     if (!is_worker) mean.reserve(d, size_t(out_w) * out_h * 16);
-    const int tile = sharc_tile(w, out_w);
+    const int tile = sharc_tile(w, h, out_w);
     const size_t tiles = size_t((w + tile - 1) / tile) * ((h + tile - 1) / tile);
     sharc_samples.reserve(d, tiles * kSharcTileBytes);
     (is_worker ? shade_packed : shade_in).reserve(d, n * 16);
@@ -1519,7 +1525,7 @@ struct TinyPathTracer::Impl {
     f.jitter_x = halton(frame_idx % 16 + 1, 2);
     f.jitter_y = halton(frame_idx % 16 + 1, 3);
     const long long pixels = (long long)w * h;
-    const int tile = sharc_tile(w, out_w);
+    const int tile = sharc_tile(w, h, out_w);
     const int tw = (w + tile - 1) / tile, th = (h + tile - 1) / tile;
     f.sharc_tile = tile;
     f.shade_y0 = 0;

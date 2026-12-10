@@ -13,8 +13,9 @@
 //           Karras' hierarchy, bottom-up bounds)
 //   1.      G-buffer: one jittered camera ray per pixel
 //   2.      SHARC, a spatial hash radiance cache, updated from a sixteenth of
-//           the pixels; it stores what a white surface reflects, so that a
-//           query multiplies in the (textured) albedo where it lands
+//           the output's pixels (at most 2^17 paths); it stores what a white
+//           surface reflects, so that a query multiplies in the (textured)
+//           albedo where it lands
 //   3.      ReSTIR DI for a quad lamp
 //   4.      shading: direct light, one diffuse bounce into the cache or the
 //           sky, up to 8 bounces through metal and glass
@@ -1671,7 +1672,10 @@ __device__ __forceinline__ void shade_body(const PtScene& s, const PtLights& L, 
   }
   shade_out(b, i, v3(0.f), spec / (float)spp);
 }
-extern "C" __global__ void pt_shade(PtScene s, PtLights L, PtFrame f, PtBuffers b) {
+// (at most 168 registers, so that three 128-thread blocks fit an SM's 64k:
+// left to itself NVRTC gives it 176 since the tiles' light sets, two blocks,
+// and the Bistro shades 36 % slower)
+extern "C" __global__ void __launch_bounds__(128, 3) pt_shade(PtScene s, PtLights L, PtFrame f, PtBuffers b) {
   const int i = f.shade_y0 * f.width + blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= f.shade_y1 * f.width) return;
   PT_TILED_LIT(i, shade_body(st, Lt, ft, b), shade_body(s, L, f, b))
