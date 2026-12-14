@@ -292,14 +292,16 @@ NW_FN void nw_fp_load(NW_MDP, int k, int lane, int* e) {
   for (int q = 0; q < NW_NP; ++q) { const int p = lane + NW_LANES * q; e[q] = p < c ? T_fp[b0 + p] : DUMMY_FP; }
 }
 NW_FN_CALL void nw_factor(NW_MDP, float* L, int lane) {
-  int e[NW_NP], e1[NW_NP], e2[NW_NP];
+  // A single-DOF chain has no factor pairs. Keep the arrays legal while the pair loops run zero times.
+  constexpr int slots = NW_NP > 0 ? NW_NP : 1;
+  int e[slots], e1[slots], e2[slots];
   nw_fp_load(md, NV - 1, lane, e);
   if (NV > 1) nw_fp_load(md, NV - 2, lane, e1);
   for (int k = NV - 1; k >= 0; --k) {
     if (k > 1) nw_fp_load(md, k - 2, lane, e2);
     const int ak = C_madr[k], dk = C_ddepth[k];
     const float inv = NW_RCP(L[ak]);
-    float v[NW_NP];
+    float v[slots];
 #pragma unroll
     for (int q = 0; q < NW_NP; ++q) v[q] = L[e[q] & 1023] - L[(e[q] >> 10) & 1023] * inv * L[e[q] >> 20];
 #pragma unroll
