@@ -14,6 +14,7 @@
 # limitations under the License.
 
 from setuptools import find_packages
+from setuptools.command.build_py import build_py
 from sys import platform as _platform
 import sys
 import glob
@@ -370,7 +371,17 @@ install_requires = ['numpy']
 if os.environ.get("PYTINYDIFFSIM_REQUIRE_CUBINS") or os.path.exists(os.path.join(setup_py_dir, "PKG-INFO")):
     install_requires.append('pytinydiffsim-cubins==' + VERSION + '; platform_system != "Darwin"')
 
+class BuildPy(build_py):
+    """Keep coop's NVRTC source next to its code generator in installed wheels."""
+    def run(self):
+        super().run()
+        dest = os.path.join(self.build_lib, "tds_bake", "coop")
+        self.mkpath(dest)
+        self.copy_file("src/newton/newton_kernel.h", dest)
+
+
 setup(
+    cmdclass={"build_py": BuildPy},
     name='pytinydiffsim',
     version=VERSION,
     description=

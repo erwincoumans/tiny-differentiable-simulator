@@ -13,5 +13,15 @@ recursive-include third_party/dear_imgui *.*
 recursive-include src *.*
 include .
 # not build artifacts, which a working tree's python/ collects (the extensions, bytecode)
-global-exclude *.so *.pyd *.dylib *.o *.pyc
+global-exclude *.so *.pyd *.dylib *.o *.pyc *.whl *.cubin
 recursive-exclude python *.egg-info/*
+
+# The bake generator needs the same pinned headers from an sdist as from Git.
+recursive-include third_party/CppAD/include *
+include third_party/CppAD/COPYING third_party/CppAD/epl-2.0.txt
+recursive-include third_party/CppADCodeGen/include *
+include third_party/CppADCodeGen/COPYING third_party/CppADCodeGen/epl-v10.txt third_party/CppADCodeGen/gpl3.txt
+recursive-include third_party/patches *.hpp *.txt *.diff
+recursive-include third_party/nlohmann/include *.hpp
+prune python/cubins_package/build
+prune python/cubins_package/dist
