@@ -187,6 +187,16 @@ class WorldModel {
     double gravity_scale{1};
     // mass and principal inertia from the "params" input (WorldSpec::Body)
     bool inertia_input{false};
+    struct InertiaInput {
+      int link;
+      std::string field;
+      tds::RigidBodyInertia<Algebra> nominal;
+      int width() const { return field == "com_offset" ? 3 : 1; }
+    };
+    std::vector<InertiaInput> inertia_inputs;
+    tds::RigidBodyInertia<Algebra>& inertia(int link) {
+      return link < 0 ? mb->base_rbi() : (*mb)[link].rbi;
+    }
     int param_offset{0};
     // (Soft::step_rows) where the stops' joint inertias are in rows, and a
     // free body's inverse inertia and mass
@@ -256,8 +266,8 @@ class WorldModel {
   }
   int contacts_dim() const { return contacts_dim_; }
   int impulses_dim() const { return impulses_dim_; }
-  // the bodies' mass properties of the step (Body::inertia_input): mass,
-  // Ixx, Iyy, Izz per such body
+  // Per-world inertial parameters. Slots use absolute mass and principal
+  // moments. Articulations use scale factors and local center offsets.
   int params_dim() const { return params_dim_; }
   // whether the slots' rows are built once per world step (Soft::step_rows)
   bool step_rows() const { return local_anchors() && spec.soft.step_rows; }
@@ -265,11 +275,36 @@ class WorldModel {
   std::vector<double> default_params() const {
     std::vector<double> p(params_dim_, 0.);
     for (const auto& b : bodies) {
+      int offset = b.param_offset;
+      for (const auto& input : b.inertia_inputs) {
+        if (input.width() == 1) p[offset] = 1.;
+        offset += input.width();
+      }
       if (!b.inertia_input) continue;
       p[b.param_offset] = 1;
       for (int k = 1; k < 4; ++k) p[b.param_offset + k] = 0.01;
     }
     return p;
+  }
+
+  // Each trace (predict, articulation, contact or step) starts from the
+  // URDF values, even when several fields refer to the same link.
+  void set_inertia_params(const Scalar* params) {
+    for (auto& b : bodies) {
+      for (const auto& input : b.inertia_inputs)
+        b.inertia(input.link) = input.nominal;
+      int offset = b.param_offset;
+      for (const auto& input : b.inertia_inputs) {
+        auto& rbi = b.inertia(input.link);
+        if (input.field == "com_offset") {
+          for (int k = 0; k < 3; ++k) rbi.com[k] += params[offset + k];
+        } else {
+          if (input.field == "mass_scale") rbi.mass *= params[offset];
+          rbi.inertia *= params[offset];
+        }
+        offset += input.width();
+      }
+    }
   }
 
   WorldModel(const WorldModel&) = delete;
@@ -2584,6 +2619,23 @@ class WorldModel {
       }
     }
     body.gravity_scale = s.gravity_scale;
+    for (const auto& [name, field] : s.inertia_inputs) {
+      if (slots_mode())
+        throw std::runtime_error("inertia_inputs requires tds or external");
+      if (field != "mass_scale" && field != "inertia_scale" &&
+          field != "com_offset")
+        throw std::runtime_error(s.name + ": unknown inertia field " + field);
+      int index = name == body.base_link ? -1 : -2;
+      for (const auto& l : mb)
+        if (l.link_name == name) index = l.index;
+      if (name.empty() || index == -2)
+        throw std::runtime_error(s.name + ": unknown inertia link " + name);
+      for (const auto& input : body.inertia_inputs)
+        if (input.link == index && input.field == field)
+          throw std::runtime_error(s.name + ": duplicate inertia input " +
+                                   name + "." + field);
+      body.inertia_inputs.push_back({index, field, body.inertia(index)});
+    }
     body.inertia_input = s.inertia_input;
     if (s.inertia_input && (!slots_mode() || !s.floating ||
                             mb.num_links() != 0)) {
@@ -2742,6 +2794,7 @@ class WorldModel {
     for (auto& b : bodies) {
       b.param_offset = params_dim_;
       if (b.inertia_input) params_dim_ += 4;
+      for (const auto& input : b.inertia_inputs) params_dim_ += input.width();
     }
     // the rows of the slots (Soft::step_rows, see prepare_manifolds)
     rows_dim_ = 0;

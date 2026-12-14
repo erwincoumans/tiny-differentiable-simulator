@@ -79,6 +79,10 @@ class BodyLayout:
     # with inertia_input: where its mass, Ixx, Iyy, Izz are in "params"
     self.param_offset = layout.get("param_offset") if layout.get(
         "inertia_input") else None
+    self.inertia_inputs = {
+        (p["link"], p["field"]): slice(p["offset"], p["offset"] + p["width"])
+        for p in layout.get("inertia_inputs", [])
+    }
     # contact points of the body: (first, count, other body, link, other link)
     self.contacts = []
     for c in contacts:

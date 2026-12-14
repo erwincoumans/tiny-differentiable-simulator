@@ -74,3 +74,38 @@ the contacts of their links:
 `factor_offset`, `link_dofs`), `Batch.stream` puts the kernels on the engine's
 CUDA stream, and `urdf.UrdfInfo` has the links' collision and visual shapes.
 `python -m tds_bake.test_external_kernels` checks the kernels.
+
+## Randomizing inertial properties
+
+For the `tds` and `external` solvers, request fields by URDF link name when
+creating the robot. One bake can simulate different inertias in each world.
+For example, if the base is named `trunk` and a child is named `head`,
+
+```python
+import numpy as np
+import tds_bake
+
+world = tds_bake.World()
+world.add_urdf("robot", "robot.urdf", inertia_inputs=[
+    ("trunk", "mass_scale"), ("trunk", "com_offset"), ("head", "com_offset")])
+baked = tds_bake.bake(world)
+batch = baked.batch(256)
+fields = baked.body("robot").inertia_inputs
+params = np.tile(baked.default_params(), (256, 1))
+rng = np.random.default_rng(42)
+params[:, fields["trunk", "mass_scale"]] = rng.uniform(.9, 1.1, (256, 1))
+params[:, fields["head", "com_offset"]] = rng.uniform(-.002, .002, (256, 3))
+batch.set("params", params)
+batch.step()
+```
+
+`mass_scale` scales both mass and the inertia tensor at constant shape.
+`inertia_scale` multiplies the tensor alone. Both must be positive and default
+to one. `com_offset` adds XYZ in metres in the link frame, defaulting to zero.
+The order of each body's fields determines its columns in `params`. Omit
+`inertia_inputs` to keep the original kernel signatures. The slots solver
+retains its separate `inertia_input` format for a single free rigid body.
+
+Initialize the CppAD and CppADCodeGen submodules before creating a source
+distribution with `python setup.py sdist`. Verify the installed generator
+with `python -m unittest tds_bake.test_inertia_inputs`.

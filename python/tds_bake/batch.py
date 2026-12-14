@@ -121,6 +121,15 @@ class Batch:
     (num_worlds or len(worlds), dim)."""
     host = self._batch.array(name)
     values = np.asarray(values, dtype=self.dtype)
+    if name == "params" and self.solver != "slots":
+      if values.ndim not in (1, 2) or values.shape[-1] != self.baked.params_dim:
+        raise ValueError("params must end in %d values" % self.baked.params_dim)
+      if not np.isfinite(values).all():
+        raise ValueError("inertial parameters must be finite")
+      for body in self.baked.bodies.values():
+        for (_, field), columns in body.inertia_inputs.items():
+          if field != "com_offset" and np.any(values[..., columns] <= 0):
+            raise ValueError("%s must be positive" % field)
     if worlds is None:
       host[:, :] = values.T if values.ndim == 2 else values[:, None]
     else:

@@ -323,9 +323,14 @@ class World:
                friction=None,
                loops=None,
                contact_slots=None,
-               clamp_implicit=False):
+               clamp_implicit=False,
+               inertia_inputs=None):
     """Adds a robot from a URDF file.
 
+    inertia_inputs: ordered (URDF link name, field) pairs for the tds and
+      external solvers. "mass_scale" scales mass and inertia at fixed shape,
+      "inertia_scale" additionally scales the tensor, "com_offset" adds
+      local XYZ in metres. Defaults are one for scales and zero for offsets.
     control: "pd" (inputs: joint targets, kp and kd of each movable joint),
       "torque" (inputs: joint torques) or "none".
     gains: {joint name regex: (kp, kd)} overrides kp and kd per joint.
@@ -377,6 +382,8 @@ class World:
     }
     if feedforward:
       body["control"]["feedforward"] = True
+    if inertia_inputs is not None:
+      body["inertia_inputs"] = [list(pair) for pair in inertia_inputs]
     if clamp_implicit:
       body["control"]["clamp_implicit"] = True
     if loops:
@@ -588,7 +595,8 @@ class World:
       allowed = {
           "name", "urdf", "shape", "mass", "color", "floating", "position",
           "orientation", "joint_positions", "control", "collision", "friction",
-          "loops", "contact_slots", "gravity_scale", "inertia_input"
+          "loops", "contact_slots", "gravity_scale", "inertia_input",
+          "inertia_inputs"
       }
       unknown = set(b) - allowed
       if unknown:
@@ -670,6 +678,20 @@ class World:
         if c.get("other") and not self.soft.get("local_anchors"):
           raise ValueError('%s: a contact slot with another body needs soft '
                            '"local_anchors"' % where)
+      if "inertia_inputs" in b:
+        inputs = b["inertia_inputs"]
+        if (self.solver == "slots" or "urdf" not in b or
+            not isinstance(inputs, (list, tuple))):
+          raise ValueError("%s: inertia_inputs needs a URDF with tds or external" % where)
+        seen = set()
+        for pair in inputs:
+          if (not isinstance(pair, (list, tuple)) or len(pair) != 2 or
+              not isinstance(pair[0], str) or not pair[0] or
+              pair[1] not in ("mass_scale", "inertia_scale", "com_offset")):
+            raise ValueError("%s: invalid inertia input %r" % (where, pair))
+          if tuple(pair) in seen:
+            raise ValueError("%s: duplicate inertia input %r" % (where, pair))
+          seen.add(tuple(pair))
       if b.get("inertia_input") and (self.solver != "slots" or
                                      not b.get("floating", True)):
         raise ValueError('%s: inertia_input needs the solver "slots" and a '
@@ -799,7 +821,7 @@ class World:
       collision.setdefault("links", "all")
       collision.setdefault("with", "all")
       out["collision"] = collision
-      for key in ("loops", "contact_slots"):
+      for key in ("loops", "contact_slots", "inertia_inputs"):
         if b.get(key):
           out[key] = copy.deepcopy(b[key])
       # (only written when not the default, so that the hash of other worlds

@@ -193,6 +193,9 @@ struct WorldSpec {
     // step (the "params" array: mass, Ixx, Iyy, Izz), so that one baked world
     // serves objects of many masses
     bool inertia_input{false};
+    // Ordered (URDF link, field) pairs. The scales default to one and
+    // com_offset to zero. Distinct from the slots solver's absolute values.
+    std::vector<std::array<std::string, 2>> inertia_inputs;
   };
 
   // The soft step of the solver "slots" (Box2D v3's, as Metamorphysics'
@@ -398,6 +401,7 @@ struct WorldSpec {
       }
       body.gravity_scale = b.value("gravity_scale", body.gravity_scale);
       body.inertia_input = b.value("inertia_input", body.inertia_input);
+      body.inertia_inputs = b.value("inertia_inputs", body.inertia_inputs);
       if (b.contains("collision")) {
         const auto& c = b.at("collision");
         Collision& collision = body.collision;

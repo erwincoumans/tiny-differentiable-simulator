@@ -173,6 +173,14 @@ nlohmann::json world_layout(const WorldModel<Algebra>& model) {
       body["inertia_input"] = true;
       body["param_offset"] = b.param_offset;
     }
+    int param = b.param_offset;
+    for (const auto& input : b.inertia_inputs) {
+      body["inertia_inputs"].push_back({{"link", name_of(input.link)},
+                                        {"field", input.field},
+                                        {"offset", param},
+                                        {"width", input.width()}});
+      param += input.width();
+    }
     json loops = json::array();
     for (const auto& l : b.loops) {
       loops.push_back({{"link_a", name_of(l.link_a)},
@@ -253,6 +261,14 @@ inline nlohmann::json generate_world_kernels(
                   << " left out (its Jacobian vanishes)" << std::endl;
       }
     }
+  }
+  // Supply variable inertias only where dynamics or mass factors are traced.
+  // With no inputs the kernel signatures and cache keys stay unchanged.
+  std::vector<KernelArray> dynamics = {{"state", ns}, {"control", nc}};
+  auto nominal = concat(state, control);
+  if (!model.slots_mode() && model.params_dim()) {
+    dynamics.push_back({"params", model.params_dim()});
+    nominal = concat(nominal, double_model.default_params());
   }
   if (model.step_rows()) {
     // the slots' rows once per world step (prepare_manifolds), the sub-steps
@@ -338,14 +354,16 @@ inline nlohmann::json generate_world_kernels(
     const int nl = model.links_dim();
     std::vector<double> velocity(nv);
     double_model.predict(state.data(), control.data(), velocity.data());
-    codegen.add_function("predict", {{"state", ns}, {"control", nc}},
-                         {{"velocity", nv}}, concat(state, control),
+    codegen.add_function("predict", dynamics,
+                         {{"velocity", nv}}, nominal,
                          [&](const X& x, X& y) {
+                           model.set_inertia_params(x.data() + ns + nc);
                            model.predict(&x[0], &x[ns], &y[0]);
                          });
-    codegen.add_function("articulation", {{"state", ns}, {"control", nc}},
+    codegen.add_function("articulation", dynamics,
                          {{"factor", nf}, {"dof_axis", na}},
-                         concat(state, control), [&](const X& x, X& y) {
+                         nominal, [&](const X& x, X& y) {
+                           model.set_inertia_params(x.data() + ns + nc);
                            model.articulation(&x[0], &x[ns], &y[0], &y[nf]);
                          });
     codegen.add_function("advance", {{"state", ns}, {"velocity", nv}},
@@ -363,13 +381,14 @@ inline nlohmann::json generate_world_kernels(
                          mlcp.data(), jacobian.data(), factor.data(),
                          distance.data());
     codegen.add_function(
-        "contact", {{"state", ns}, {"control", nc}},
+        "contact", dynamics,
         {{"velocity", nv},
          {"mlcp", nm},
          {"jacobian", nj},
          {"factor", nf},
          {"contact_distance", model.num_contacts}},
-        concat(state, control), [&](const X& x, X& y) {
+        nominal, [&](const X& x, X& y) {
+          model.set_inertia_params(x.data() + ns + nc);
           model.contact(&x[0], &x[ns], &y[0], &y[nv], &y[nv + nm],
                         &y[nv + nm + nj], &y[nv + nm + nj + nf]);
         });
@@ -394,9 +413,10 @@ inline nlohmann::json generate_world_kernels(
                           &x[ns + nv + nj + nf], &y[0]);
         });
   } else {
-    codegen.add_function("step", {{"state", ns}, {"control", nc}},
-                         {{"next_state", ns}}, concat(state, control),
+    codegen.add_function("step", dynamics,
+                         {{"next_state", ns}}, nominal,
                          [&](const X& x, X& y) {
+                           model.set_inertia_params(x.data() + ns + nc);
                            model.step(&x[0], &x[ns], &y[0]);
                          });
   }

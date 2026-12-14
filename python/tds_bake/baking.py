@@ -143,6 +143,10 @@ def generate(world, directory=None, max_segment_kb=256, force=False,
       spec, _ = world.resolve(os.path.join(tmp, "bodies"))
       layout = json.loads(
           tk.generate_world(json.dumps(spec), tmp, max_segment_kb))
+      # Older native generators silently ignore unknown JSON keys.
+      if (any(b.get("inertia_inputs") for b in spec["bodies"]) and
+          not layout.get("params_dim")):
+        raise RuntimeError("Rebuild pytinykernels to support inertia_inputs")
       for warning in layout.get("warnings", []):
         _log(True, "warning: " + warning)
       # the paths of the final directory
