@@ -12,7 +12,7 @@
 // kernel, pt_shade, takes most of the time, so a run hardly uses a second
 // core). Build it with
 //
-//   g++ -std=c++17 -O2 -Isrc src/visualizer/opengl/tools/tiny_path_tracer_cubins.cpp -ldl
+//   g++ -std=c++17 -O2 -Isrc src/visualizer/cuda/tools/tiny_path_tracer_cubins.cpp -ldl
 
 #include <chrono>
 #include <cstdio>
@@ -22,7 +22,7 @@
 #include <string>
 
 #include "utils/kernel_nvrtc.hpp"
-#include "visualizer/opengl/tiny_path_tracer_kernels.h"
+#include "visualizer/cuda/tiny_path_tracer_kernels.h"
 
 int main(int argc, char** argv) {
   if (argc == 3 && std::string(argv[1]) == "--name") {

@@ -3438,7 +3438,7 @@ void TinyGLInstancingRenderer::get_path_tracer_scene(TinyPathTracerScene& scene)
   for (size_t i = 0; i < m_data->m_textureHandles.size(); ++i) {
     const InternalTextureHandle& h = m_data->m_textureHandles[i];
     TinyPathTracerTextureDesc& d = scene.textures[i];
-    d.gl_texture = h.m_glTexture;
+    d.texture_id = h.m_glTexture;
     d.width = h.m_width;
     d.height = h.m_height;
     d.filtering = h.m_enableFiltering != 0;

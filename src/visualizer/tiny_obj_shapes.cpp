@@ -15,11 +15,12 @@
 #include <sys/stat.h>
 
 #include "stb_image/stb_image.h"
-#include "tiny_gl_instancing_renderer.h"
+#include "tiny_shape_renderer.h"
+#include "tiny_vertex_format.h"
 #include "tiny_obj_loader.h"
-#include "tiny_path_tracer.h"
+#include "cuda/tiny_path_tracer.h"
 #include "utils/file_utils.hpp"
-#include "utils/tiny_mesh_utils.h"
+#include "tiny_mesh_utils.h"
 
 namespace {
 
@@ -162,7 +163,7 @@ std::vector<DecodedTexture> wanted_textures(const std::vector<tinyobj::shape_t>&
 // The textures as renderer textures, in order (-1 where an image cannot be
 // read). Decoded on up to 16 threads, a few batches at a time (they are
 // large: the Bistro's took 6 s one by one), registered in order.
-std::vector<int> register_textures(TinyGLInstancingRenderer& renderer, std::vector<DecodedTexture>& wanted,
+std::vector<int> register_textures(TinyShapeRenderer& renderer, std::vector<DecodedTexture>& wanted,
                                    const std::string& obj_filename) {
   std::vector<int> index(wanted.size(), -1);
   const size_t threads = std::max<size_t>(1, std::min<size_t>(16, std::thread::hardware_concurrency()));
@@ -329,7 +330,7 @@ struct CacheReader {
 };
 
 // the shapes from the cache, if it is there and of these source files
-bool load_cached(TinyGLInstancingRenderer& renderer, const std::string& cache, const std::string& stamp,
+bool load_cached(TinyShapeRenderer& renderer, const std::string& cache, const std::string& stamp,
                  bool double_sided, const std::string& obj_filename, std::vector<TinyObjShape>& result) {
   FILE* f = fopen(cache.c_str(), "rb");
   if (!f) return false;
@@ -395,7 +396,7 @@ bool load_cached(TinyGLInstancingRenderer& renderer, const std::string& cache, c
     indices.resize(part.ni);
     memcpy(vertices.data(), part.vertices, vertices.size() * 4);
     memcpy(indices.data(), part.indices, indices.size() * 4);
-    out.shape = renderer.register_shape(vertices.data(), int(part.nv), indices.data(), int(part.ni), B3_GL_TRIANGLES,
+    out.shape = renderer.register_shape(vertices.data(), int(part.nv), indices.data(), int(part.ni), TINY_TRIANGLES,
                                         out.texture, double_sided);
     if (out.shape < 0) continue;
     renderer.set_shape_material(out.shape, out.material, out.param,
@@ -407,7 +408,7 @@ bool load_cached(TinyGLInstancingRenderer& renderer, const std::string& cache, c
 
 }  // namespace
 
-std::vector<TinyObjShape> tiny_load_obj_shapes(TinyGLInstancingRenderer& renderer,
+std::vector<TinyObjShape> tiny_load_obj_shapes(TinyShapeRenderer& renderer,
                                                const std::string& obj_filename, bool double_sided,
                                                const std::string& cache_dir) {
   std::vector<TinyObjShape> result;
@@ -495,7 +496,7 @@ std::vector<TinyObjShape> tiny_load_obj_shapes(TinyGLInstancingRenderer& rendere
         }
       }
       out.shape = renderer.register_shape(&vertices[0].x, int(vertices.size()), &indices[0], int(indices.size()),
-                                          B3_GL_TRIANGLES, out.texture, double_sided);
+                                          TINY_TRIANGLES, out.texture, double_sided);
       if (out.shape < 0) continue;
       renderer.set_shape_material(out.shape, out.material, out.param,
                                   ::TINY::TinyVector3f(out.emission[0], out.emission[1], out.emission[2]));

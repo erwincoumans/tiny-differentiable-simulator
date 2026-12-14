@@ -380,6 +380,7 @@ set(CXXOPTS_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
 #add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/third_party/cxxopts)
 #add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/third_party/fmt)
 
+add_subdirectory(src/visualizer/cuda)
 subdirs(${CMAKE_CURRENT_LIST_DIR}/src/visualizer/opengl)
 subdirs(${CMAKE_CURRENT_LIST_DIR}/src/visualizer/pybullet)
 

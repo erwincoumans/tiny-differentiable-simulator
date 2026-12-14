@@ -44,10 +44,11 @@ def find_pip_nvrtc():
     return None
 
 
-def error():
+def error(backend=None):
     """An empty string if the path tracer can load NVRTC, else why it cannot."""
-    import pytinyopengl3
-    return pytinyopengl3.nvrtc_error()
+    if backend is None:
+        import pytinyopengl3 as backend
+    return backend.nvrtc_error()
 
 
 def install():
@@ -66,19 +67,20 @@ def install():
     return False
 
 
-def shipped(cuda_device=0):
+def shipped(cuda_device=0, backend=None):
     """The cubin of the path tracer's kernels, compiled ahead of time, that it loads on the CUDA device without
     NVRTC: its path in the pytinydiffsim-cubins package, which the wheels require (or its name, if built into
     pytinyopengl3). An empty string if there is none."""
-    import pytinyopengl3
-    return pytinyopengl3.path_tracer_cubin(cuda_device) if hasattr(pytinyopengl3, "path_tracer_cubin") else ""
+    if backend is None:
+        import pytinyopengl3 as backend
+    return backend.path_tracer_cubin(cuda_device) if hasattr(backend, "path_tracer_cubin") else ""
 
 
-def ensure(ask=True, cuda_device=0):
+def ensure(ask=True, cuda_device=0, backend=None):
     """Whether the path tracer has its kernels on the CUDA device: a cubin for its GPU (the wheels require the
     pytinydiffsim-cubins package), or else NVRTC loads to compile them. If not: with ask and a terminal, asks
     whether to pip install nvidia-cuda-nvrtc-cu12 and does, else says how to get NVRTC."""
-    if shipped(cuda_device) or not error():
+    if shipped(cuda_device, backend) or not error(backend):
         return True
     print(f"The path tracer needs NVRTC, CUDA's run-time compiler, which is not installed. It comes with the CUDA\n"
           f"toolkit, or from pip as {PACKAGE} (about 90 MB): pip install \"pytinydiffsim[cuda]\" adds it.",
@@ -97,7 +99,7 @@ def ensure(ask=True, cuda_device=0):
     library = find_pip_nvrtc()
     if library:
         os.environ["TDS_NVRTC_LIBRARY"] = library
-    message = error()
+    message = error(backend)
     if message:
         print(f"NVRTC still does not load: {message.splitlines()[0]}")
         return False

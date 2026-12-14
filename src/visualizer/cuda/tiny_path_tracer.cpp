@@ -1,6 +1,5 @@
-// TinyPathTracer: see tiny_path_tracer.h. The kernels are in
-// tiny_path_tracer_cuda.h; this is the host side: the scene from the
-// renderer, the BVH builds, the frame's passes, and OpenGL.
+// CUDA host implementation. The optional viewer adapter owns all graphics
+// resources. Headless frames go directly from the compositor to CUDA memory.
 
 #include "tiny_path_tracer.h"
 
@@ -26,8 +25,9 @@
 #include <direct.h>
 #endif
 
-#include "tiny_gl_instancing_renderer.h"
-#include "tiny_opengl_include.h"
+#include "../tiny_viewport_tile.h"
+#include "../tiny_shape_renderer.h"
+#include "tiny_path_tracer_interop.h"
 #include "tiny_path_tracer_kernels.h"
 #include "../../utils/kernel_cuda_driver.hpp"
 #include "../../utils/kernel_nvrtc.hpp"
@@ -59,9 +59,6 @@ int sharc_tile(int w, int h, int out_w) {
 // shades the next
 const int kShadeBands = 4;
 const int kRadixTile = 256 * 16;  // RS_TILE
-// CU_GRAPHICS_REGISTER_FLAGS_READ_ONLY, _WRITE_DISCARD
-const unsigned kRegisterReadOnly = 1;
-const unsigned kRegisterWriteDiscard = 2;
 
 // A device allocation that grows.
 struct DeviceBuffer {
@@ -169,42 +166,6 @@ bool make_dirs(const std::string& path) {
   return stat(path.c_str(), &info) == 0;
 }
 
-GLuint compile_shader(GLenum type, const char* source) {
-  GLuint shader = glCreateShader(type);
-  glShaderSource(shader, 1, &source, nullptr);
-  glCompileShader(shader);
-  GLint ok = 0;
-  glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
-  if (!ok) {
-    char log[2048] = {0};
-    glGetShaderInfoLog(shader, sizeof(log) - 1, nullptr, log);
-    glDeleteShader(shader);
-    throw std::runtime_error(std::string("OpenGL shader: ") + log);
-  }
-  return shader;
-}
-
-const char* kVertexShader = R"(#version 330 core
-out vec2 uv;
-void main() {
-  vec2 p = vec2((gl_VertexID == 1) ? 3.0 : -1.0, (gl_VertexID == 2) ? 3.0 : -1.0);
-  uv = p * 0.5 + 0.5;
-  gl_Position = vec4(p, 0.0, 1.0);
-}
-)";
-
-const char* kFragmentShader = R"(#version 330 core
-in vec2 uv;
-uniform sampler2D u_color;
-uniform sampler2D u_depth;
-out vec4 frag_color;
-void main() {
-  frag_color = texture(u_color, uv);
-  if (frag_color.a < 0.5) discard;  // (tiled rendering: in no tile, what is there shows)
-  gl_FragDepth = texture(u_depth, uv).r;
-}
-)";
-
 }  // namespace
 
 #ifdef TINY_PT_EMBEDDED_CUBINS
@@ -276,8 +237,7 @@ struct TinyPathTracer::Impl {
   DeviceBuffer shapes_buf, inst_shape, tri_vertices;
   DeviceBuffer blas_child, blas_box, blas_prim, blas_parent, blas_flags, blas_leaves, blas_node;
   DeviceBuffer texels, textures, srgb_lut;
-  // the textures in texels (see update_scene), by OpenGL texture: its version
-  // and place; the texels in use (those of textures since dropped too)
+  // Cached RGBA8 texels, keyed by texture id and version.
   struct CachedTexture {
     int version;
     size_t offset;
@@ -301,14 +261,8 @@ struct TinyPathTracer::Impl {
   DeviceBuffer prev_pos, prev_orn, prev_scale;
   bool have_prev_instances{false};
 
-  // OpenGL
-  unsigned vbo{0};
-  CudaDriver::CUgraphicsResource vbo_resource{nullptr};
-  GLuint pbo[2]{0, 0};
-  CudaDriver::CUgraphicsResource pbo_resource[2]{nullptr, nullptr};
-  GLuint tex[2]{0, 0};
-  GLuint program{0}, vao{0};
-  int present_w{0}, present_h{0};
+  DeviceBuffer output_rgba;
+  unsigned long long vertex_version{0}, instance_version{0};
 
   // per pixel: traced at w x h, shown at out_w x out_h (temporal upscaling
   // from the one to the other when they differ)
@@ -427,7 +381,6 @@ struct TinyPathTracer::Impl {
 
   ~Impl() {
     worker.reset();
-    release_gl();
     if (driver && driver->cuEventDestroy) {
       driver->make_current();
       for (CudaDriver::CUevent e : {ev_scene, ev_done, ev_end, ev_time[0], ev_time[1], ev_copied}) {
@@ -454,10 +407,8 @@ struct TinyPathTracer::Impl {
   void init() {
     if (driver) return;
     driver = &CudaDriver::get(device);
-    if ((!is_worker && !driver->cuGraphicsGLRegisterBuffer) || !driver->cuMemsetD32Async ||
-        !driver->cuMemsetD8Async) {
-      throw std::runtime_error("the CUDA driver has no OpenGL interop or memset");
-    }
+    if (!driver->cuMemsetD32Async || !driver->cuMemsetD8Async)
+      throw std::runtime_error("the CUDA driver has no asynchronous memset");
     driver->make_current();
     if (driver->cuStreamCreate) driver->check(driver->cuStreamCreate(&stream, 1), "cuStreamCreate");  // non-blocking
     load_module();
@@ -764,7 +715,7 @@ struct TinyPathTracer::Impl {
 
   // Rebuilds what does not change from frame to frame when the renderer's
   // shapes, instances or textures do. Returns whether it did.
-  bool update_scene(const TinyPathTracerScene& sc) {
+  bool update_scene(const TinyPathTracerScene& sc, TinyPathTracerInterop* io) {
     std::vector<long long> sig;
     sig.push_back(sc.total_instances);
     sig.push_back(sc.vbo);
@@ -774,7 +725,7 @@ struct TinyPathTracer::Impl {
                              s.primitive_type, s.texture, s.instance_offset, s.num_instances, s.sphere ? 1 : 0});
       if (s.texture >= 0 && s.texture < int(sc.textures.size())) {
         sig.push_back(sc.textures[s.texture].version);
-        sig.push_back(sc.textures[s.texture].gl_texture);
+        sig.push_back(sc.textures[s.texture].texture_id);
       }
     }
     std::vector<float> mats;
@@ -808,9 +759,7 @@ struct TinyPathTracer::Impl {
     mesh_shapes.clear();
     std::vector<int> tris;
     std::vector<int> leaves;
-    std::vector<int> indices;
-    GLint previous_copy_read = 0;
-    glGetIntegerv(GL_COPY_READ_BUFFER_BINDING, &previous_copy_read);
+    std::vector<int> index_buffer;
     int nodes = 0;
     for (size_t i = 0; i < sc.shapes.size(); ++i) {
       const TinyPathTracerShapeDesc& d = sc.shapes[i];
@@ -830,10 +779,14 @@ struct TinyPathTracer::Impl {
         s.kind = 1;
         continue;
       }
-      if (d.primitive_type != B3_GL_TRIANGLES || d.num_indices < 3 || !d.index_buffer) continue;
-      indices.resize(d.num_indices);
-      glBindBuffer(GL_COPY_READ_BUFFER, d.index_buffer);
-      glGetBufferSubData(GL_COPY_READ_BUFFER, 0, GLsizeiptr(d.num_indices) * 4, indices.data());
+      if (d.primitive_type != TINY_TRIANGLES || d.num_indices < 3) continue;
+      const int* indices = d.indices;
+      if (io && d.index_buffer) {
+        index_buffer.resize(d.num_indices);
+        io->read_indices(d.index_buffer, index_buffer);
+        indices = index_buffer.data();
+      }
+      if (!indices) continue;
       const int first = int(tris.size() / 3);
       for (int k = 0; k + 2 < d.num_indices; k += 3) {
         const int a = indices[k], b = indices[k + 1], c = indices[k + 2];
@@ -849,7 +802,6 @@ struct TinyPathTracer::Impl {
       nodes += 2 * s.num_tris - 1;
       mesh_shapes.push_back(int(i));
     }
-    glBindBuffer(GL_COPY_READ_BUFFER, GLuint(previous_copy_read));
     total_tris = int(tris.size() / 3);
     total_nodes = nodes;
     num_leaves = int(leaves.size());
@@ -877,20 +829,12 @@ struct TinyPathTracer::Impl {
     upload(inst_shape, slot_shape.data(), slot_shape.size() * 4);
     slot_shape_host = slot_shape;
 
-    // the textures the shapes use, as RGBA8 (rows from v = 0 up, as OpenGL has
-    // them), in `texels`, which keeps them from scene to scene: a texture that
-    // is there (the same OpenGL texture and version: the renderer's versions
-    // are unique) stays where it is; the others are copied in from OpenGL on the
-    // GPU (CUDA-OpenGL interop), or, one CUDA cannot map (not RGBA8: RGB8,
-    // say), read back through the host. Never every frame: only when the scene
-    // changes (this function returns above when it did not).
+    // Only upload textures when the scene changes. Texels are RGBA8, v = 0 first.
     std::vector<PtTexture> tex_table(std::max<size_t>(sc.textures.size(), 1), PtTexture{0, 0, 0, 1});
     std::vector<char> used(sc.textures.size(), 0);
     for (const auto& s : shapes) {
       if (s.kind >= 0 && s.texture >= 0 && s.texture < int(used.size())) used[s.texture] = 1;
     }
-    GLint previous_texture = 0;
-    glGetIntegerv(GL_TEXTURE_BINDING_2D, &previous_texture);
     struct Wanted {
       size_t i;
       int width, height;
@@ -899,11 +843,9 @@ struct TinyPathTracer::Impl {
     size_t live = 0;
     for (size_t i = 0; i < sc.textures.size(); ++i) {
       const TinyPathTracerTextureDesc& d = sc.textures[i];
-      if (!used[i] || !d.gl_texture || !glIsTexture(d.gl_texture)) continue;
-      glBindTexture(GL_TEXTURE_2D, d.gl_texture);
-      GLint tw = 0, th = 0;
-      glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &tw);
-      glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &th);
+      if (!used[i] || !d.texture_id) continue;
+      int tw = d.width, th = d.height;
+      if (io) io->texture_size(d.texture_id, tw, th);
       if (tw <= 0 || th <= 0) continue;
       wanted.push_back(Wanted{i, tw, th});
       live += size_t(tw) * th;
@@ -918,13 +860,13 @@ struct TinyPathTracer::Impl {
     for (const Wanted& w : wanted) {
       const TinyPathTracerTextureDesc& d = sc.textures[w.i];
       const int filter = d.filtering ? 1 : 0;
-      auto it = texture_cache.find(d.gl_texture);
+      auto it = texture_cache.find(d.texture_id);
       if (it != texture_cache.end() && it->second.version == d.version && it->second.width == w.width &&
           it->second.height == w.height) {
         tex_table[w.i] = PtTexture{int(it->second.offset), w.width, w.height, filter};
         continue;
       }
-      texture_cache[d.gl_texture] = CachedTexture{d.version, texels_used, w.width, w.height};
+      texture_cache[d.texture_id] = CachedTexture{d.version, texels_used, w.width, w.height};
       tex_table[w.i] = PtTexture{int(texels_used), w.width, w.height, filter};
       texels_used += size_t(w.width) * w.height;
       read.push_back(w.i);
@@ -947,67 +889,17 @@ struct TinyPathTracer::Impl {
       const unsigned white = 0xffffffffu;
       upload(texels, &white, 4);
     }
-    std::vector<size_t> through_host;
-    if (driver->cuGraphicsGLRegisterImage && driver->cuGraphicsSubResourceGetMappedArray && driver->cuMemcpy2DAsync) {
-      driver->make_current();
-      std::vector<CudaDriver::CUgraphicsResource> resources;
-      std::vector<size_t> mapped;  // their textures
-      for (size_t i : read) {
-        CudaDriver::CUgraphicsResource r = nullptr;
-        if (driver->cuGraphicsGLRegisterImage(&r, sc.textures[i].gl_texture, GL_TEXTURE_2D, kRegisterReadOnly) == 0 &&
-            r) {
-          resources.push_back(r);
-          mapped.push_back(i);
-        } else {
-          through_host.push_back(i);
-        }
-      }
-      if (!resources.empty()) {
-        const bool ok = driver->cuGraphicsMapResources(unsigned(resources.size()), resources.data(), stream) == 0;
-        for (size_t k = 0; k < mapped.size(); ++k) {
-          const PtTexture& t = tex_table[mapped[k]];
-          CudaDriver::CUarray array = nullptr;
-          bool copied = ok && driver->cuGraphicsSubResourceGetMappedArray(&array, resources[k], 0, 0) == 0;
-          if (copied) {
-            CudaDriver::CUDA_MEMCPY2D c{};
-            c.srcMemoryType = 3;  // array
-            c.srcArray = array;
-            c.dstMemoryType = 2;  // device
-            c.dstDevice = texels.ptr + CUdeviceptr(size_t(t.offset) * 4);
-            c.dstPitch = size_t(t.width) * 4;
-            c.WidthInBytes = size_t(t.width) * 4;
-            c.Height = size_t(t.height);
-            copied = driver->cuMemcpy2DAsync(&c, stream) == 0;
-          }
-          if (!copied) through_host.push_back(mapped[k]);
-        }
-        if (ok) driver->cuGraphicsUnmapResources(unsigned(resources.size()), resources.data(), stream);
-        for (CudaDriver::CUgraphicsResource r : resources) driver->cuGraphicsUnregisterResource(r);
-      }
+    if (io) {
+      io->copy_textures(sc, tex_table, read, texels.ptr);
     } else {
-      through_host = read;
-    }
-    if (!through_host.empty()) {
-      GLint previous_pack_buffer = 0, previous_pack_alignment = 4;
-      glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &previous_pack_buffer);
-      glGetIntegerv(GL_PACK_ALIGNMENT, &previous_pack_alignment);
-      glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
-      glPixelStorei(GL_PACK_ALIGNMENT, 4);
-      std::vector<unsigned> pixels;
-      for (size_t i : through_host) {
-        const PtTexture& t = tex_table[i];
-        pixels.resize(size_t(t.width) * t.height);
-        glBindTexture(GL_TEXTURE_2D, sc.textures[i].gl_texture);
-        glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
-        driver->make_current();
-        driver->check(driver->cuMemcpyHtoDAsync(texels.ptr + CUdeviceptr(size_t(t.offset) * 4), pixels.data(),
-                                                pixels.size() * 4, stream),
+      driver->make_current();
+      for (size_t i : read) {
+        const auto& t = tex_table[i];
+        driver->check(driver->cuMemcpyHtoDAsync(texels.ptr + size_t(t.offset) * 4, sc.textures[i].rgba,
+                                                size_t(t.width) * t.height * 4, stream),
                       "cuMemcpyHtoD(texture)");
       }
-      glBindBuffer(GL_PIXEL_PACK_BUFFER, GLuint(previous_pack_buffer));
-      glPixelStorei(GL_PACK_ALIGNMENT, previous_pack_alignment);
     }
-    glBindTexture(GL_TEXTURE_2D, GLuint(previous_texture));
     upload(textures, tex_table.data(), tex_table.size() * sizeof(PtTexture));
     if (shapes.empty()) shapes.push_back(PtShape{-1});
     upload(shapes_buf, shapes.data(), shapes.size() * sizeof(PtShape));
@@ -1723,184 +1615,6 @@ struct TinyPathTracer::Impl {
     launch("pt_composite", (long long)ow * oh, {&f, &b, &fc, &rgba, &depth, &ow, &oh, &fd, &fs});
   }
 
-  // -- OpenGL -----------------------------------------------------------------------------------------------
-
-  void release_gl() {
-    if (driver) {
-      driver->make_current();
-      if (vbo_resource) driver->cuGraphicsUnregisterResource(vbo_resource);
-      for (auto& r : pbo_resource)
-        if (r) driver->cuGraphicsUnregisterResource(r);
-    }
-    vbo_resource = nullptr;
-    pbo_resource[0] = pbo_resource[1] = nullptr;
-    vbo = 0;
-    if (pbo[0]) glDeleteBuffers(2, pbo);
-    if (tex[0]) glDeleteTextures(2, tex);
-    if (program) glDeleteProgram(program);
-    if (vao) glDeleteVertexArrays(1, &vao);
-    pbo[0] = pbo[1] = tex[0] = tex[1] = program = vao = 0;
-    present_w = present_h = 0;
-  }
-
-  void map_vbo(unsigned buffer, CUdeviceptr& base, size_t& size) {
-    driver->make_current();
-    if (buffer != vbo || !vbo_resource) {
-      if (vbo_resource) driver->cuGraphicsUnregisterResource(vbo_resource);
-      vbo_resource = nullptr;
-      driver->check(driver->cuGraphicsGLRegisterBuffer(&vbo_resource, buffer, kRegisterReadOnly),
-                    "cuGraphicsGLRegisterBuffer(vertex buffer)");
-      vbo = buffer;
-    }
-    driver->check(driver->cuGraphicsMapResources(1, &vbo_resource, stream), "cuGraphicsMapResources");
-    const auto r = driver->cuGraphicsResourceGetMappedPointer(&base, &size, vbo_resource);
-    if (r != 0) {
-      driver->cuGraphicsUnmapResources(1, &vbo_resource, stream);
-      driver->check(r, "cuGraphicsResourceGetMappedPointer");
-    }
-  }
-  void unmap_vbo() {
-    driver->make_current();
-    if (vbo_resource) driver->cuGraphicsUnmapResources(1, &vbo_resource, stream);
-  }
-
-  void ensure_present(int width, int height) {
-    if (!program) {
-      GLuint vs = compile_shader(GL_VERTEX_SHADER, kVertexShader);
-      GLuint fs = compile_shader(GL_FRAGMENT_SHADER, kFragmentShader);
-      program = glCreateProgram();
-      glAttachShader(program, vs);
-      glAttachShader(program, fs);
-      glLinkProgram(program);
-      glDeleteShader(vs);
-      glDeleteShader(fs);
-      GLint ok = 0;
-      glGetProgramiv(program, GL_LINK_STATUS, &ok);
-      if (!ok) throw std::runtime_error("OpenGL: the path tracer's program does not link");
-      GLint previous = 0;
-      glGetIntegerv(GL_CURRENT_PROGRAM, &previous);
-      glUseProgram(program);
-      glUniform1i(glGetUniformLocation(program, "u_color"), 0);
-      glUniform1i(glGetUniformLocation(program, "u_depth"), 1);
-      glUseProgram(GLuint(previous));
-      glGenVertexArrays(1, &vao);
-    }
-    if (width == present_w && height == present_h) return;
-    for (auto& r : pbo_resource) {
-      if (r) driver->cuGraphicsUnregisterResource(r);
-      r = nullptr;
-    }
-    if (pbo[0]) glDeleteBuffers(2, pbo);
-    if (tex[0]) glDeleteTextures(2, tex);
-    GLint previous_unpack = 0, previous_texture = 0;
-    glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &previous_unpack);
-    glGetIntegerv(GL_TEXTURE_BINDING_2D, &previous_texture);
-    glGenBuffers(2, pbo);
-    glGenTextures(2, tex);
-    for (int k = 0; k < 2; ++k) {
-      glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pbo[k]);
-      glBufferData(GL_PIXEL_UNPACK_BUFFER, GLsizeiptr(width) * height * 4, nullptr, GL_STREAM_DRAW);
-      glBindTexture(GL_TEXTURE_2D, tex[k]);
-      if (k == 0) {
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-      } else {
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_R32F, width, height, 0, GL_RED, GL_FLOAT, nullptr);
-      }
-      const GLint filter = k == 0 ? GL_LINEAR : GL_NEAREST;
-      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
-      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
-      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    }
-    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, GLuint(previous_unpack));
-    glBindTexture(GL_TEXTURE_2D, GLuint(previous_texture));
-    for (int k = 0; k < 2; ++k) {
-      driver->check(driver->cuGraphicsGLRegisterBuffer(&pbo_resource[k], pbo[k], kRegisterWriteDiscard),
-                    "cuGraphicsGLRegisterBuffer(pixel buffer)");
-    }
-    present_w = width;
-    present_h = height;
-  }
-
-  // the frame into the pixel buffers, then over the viewport, depth-tested
-  // (LEQUAL) so that lines drawn before render_scene() stay in front of what
-  // they are in front of
-  void present() {
-    driver->make_current();
-    ensure_present(out_w, out_h);
-    driver->check(driver->cuGraphicsMapResources(2, pbo_resource, stream), "cuGraphicsMapResources(pixels)");
-    CUdeviceptr ptr[2] = {0, 0};
-    size_t size[2] = {0, 0};
-    CudaDriver::CUresult r = 0;
-    for (int k = 0; k < 2 && r == 0; ++k) r = driver->cuGraphicsResourceGetMappedPointer(&ptr[k], &size[k], pbo_resource[k]);
-    if (r == 0) {
-      try {
-        composite(reinterpret_cast<unsigned*>(static_cast<uintptr_t>(ptr[0])),
-                  reinterpret_cast<float*>(static_cast<uintptr_t>(ptr[1])));
-      } catch (...) {
-        driver->cuGraphicsUnmapResources(2, pbo_resource, stream);
-        throw;
-      }
-    }
-    driver->cuGraphicsUnmapResources(2, pbo_resource, stream);
-    driver->check(r, "cuGraphicsResourceGetMappedPointer(pixels)");
-
-    GLint prev_program = 0, prev_vao = 0, prev_active = 0, prev_tex0 = 0, prev_tex1 = 0, prev_unpack = 0;
-    GLint prev_depth_func = 0, prev_unpack_alignment = 4;
-    GLboolean prev_depth_mask = GL_TRUE;
-    glGetIntegerv(GL_CURRENT_PROGRAM, &prev_program);
-    glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prev_vao);
-    glGetIntegerv(GL_ACTIVE_TEXTURE, &prev_active);
-    glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &prev_unpack);
-    glGetIntegerv(GL_UNPACK_ALIGNMENT, &prev_unpack_alignment);
-    glGetIntegerv(GL_DEPTH_FUNC, &prev_depth_func);
-    glGetBooleanv(GL_DEPTH_WRITEMASK, &prev_depth_mask);
-    const GLboolean depth_test = glIsEnabled(GL_DEPTH_TEST);
-    const GLboolean blend = glIsEnabled(GL_BLEND);
-    const GLboolean cull = glIsEnabled(GL_CULL_FACE);
-    glActiveTexture(GL_TEXTURE1);
-    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex1);
-    glActiveTexture(GL_TEXTURE0);
-    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex0);
-
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-    for (int k = 0; k < 2; ++k) {
-      glActiveTexture(GL_TEXTURE0 + k);
-      glBindTexture(GL_TEXTURE_2D, tex[k]);
-      glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pbo[k]);
-      if (k == 0) {
-        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, out_w, out_h, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-      } else {
-        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, out_w, out_h, GL_RED, GL_FLOAT, nullptr);
-      }
-    }
-    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
-    glUseProgram(program);
-    glBindVertexArray(vao);
-    glEnable(GL_DEPTH_TEST);
-    glDepthFunc(GL_LEQUAL);
-    glDepthMask(GL_TRUE);
-    glDisable(GL_BLEND);
-    glDisable(GL_CULL_FACE);
-    glDrawArrays(GL_TRIANGLES, 0, 3);
-
-    glBindVertexArray(GLuint(prev_vao));
-    glUseProgram(GLuint(prev_program));
-    glActiveTexture(GL_TEXTURE1);
-    glBindTexture(GL_TEXTURE_2D, GLuint(prev_tex1));
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, GLuint(prev_tex0));
-    glActiveTexture(GLenum(prev_active));
-    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, GLuint(prev_unpack));
-    glPixelStorei(GL_UNPACK_ALIGNMENT, prev_unpack_alignment);
-    glDepthFunc(GLenum(prev_depth_func));
-    glDepthMask(prev_depth_mask);
-    if (!depth_test) glDisable(GL_DEPTH_TEST);
-    if (blend) glEnable(GL_BLEND);
-    if (cull) glEnable(GL_CULL_FACE);
-    rendered = true;
-  }
-
   // -- a second GPU ----------------------------------------------------------------------------------------
 
   // starts (or stops) the worker on the second device
@@ -1987,18 +1701,23 @@ struct TinyPathTracer::Impl {
   // this frame's hashes of the renderer's vertices in use (used bytes from
   // base) and of its instances (after vertex_bytes), into still[0] and
   // still[1]: what pt_still compares with last frame's
-  void hash_scene(CUdeviceptr base, long long used, long long vertex_bytes, size_t inst_bytes) {
+  void hash_scene(CUdeviceptr base, long long used, long long vertex_bytes, size_t inst_bytes,
+                  bool vertices_dirty, bool instances_dirty) {
+    // Keep the previous hashes for resident buffers that were not written.
+    // Interop buffers can be modified externally, so always hash both.
     driver->make_current();
-    driver->check(driver->cuMemsetD8Async(still_buf.ptr, 0, 16, stream), "cuMemsetD8");
-    unsigned long long* out = still_buf.as<unsigned long long>();
-    const unsigned* words = reinterpret_cast<const unsigned*>(static_cast<uintptr_t>(base));
-    long long n = used / 4;
-    launch_blocks("pt_hash_words", 512, 256, {&words, &n, &out});
-    const unsigned* inst = reinterpret_cast<const unsigned*>(static_cast<uintptr_t>(base + CUdeviceptr(vertex_bytes)));
-    long long ni = (long long)inst_bytes;  // 4 arrays of inst_bytes: in words, inst_bytes
-    unsigned long long* out_inst = out + 1;
-    const unsigned blocks = unsigned(std::min<long long>(512, std::max<long long>(1, (ni + 255) / 256)));
-    launch_blocks("pt_hash_words", blocks, 256, {&inst, &ni, &out_inst});
+    auto hash = [&](CUdeviceptr ptr, long long n, size_t offset, unsigned blocks) {
+      driver->check(driver->cuMemsetD8Async(still_buf.ptr + offset, 0, 8, stream), "cuMemsetD8");
+      auto* words = reinterpret_cast<const unsigned*>(static_cast<uintptr_t>(ptr));
+      auto* out = still_buf.as<unsigned long long>() + offset / 8;
+      launch_blocks("pt_hash_words", blocks, 256, {&words, &n, &out});
+    };
+    if (vertices_dirty) hash(base, used / 4, 0, 512);
+    if (instances_dirty) {
+      // Four arrays of inst_bytes each, in 32-bit words.
+      const unsigned blocks = unsigned(std::min<size_t>(512, std::max<size_t>(1, (inst_bytes + 255) / 256)));
+      hash(base + CUdeviceptr(vertex_bytes), inst_bytes, 8, blocks);
+    }
   }
 
   // whether the renderer's vertices changed since the last call (their hash, hash_scene's)
@@ -2110,14 +1829,14 @@ struct TinyPathTracer::Impl {
     copy(prev_scale.ptr, inst + 3 * inst_bytes, inst_bytes);
   }
 
-  void render(TinyGLInstancingRenderer& renderer, const TinyPathTracer& settings,
-              const std::vector<TinyViewportTile>* vt = nullptr) {
+  void render(const TinyPathTracerScene& sc, const int vp[4], const TinyPathTracer& settings,
+              const std::vector<TinyViewportTile>* vt, TinyPathTracerInterop* io) {
     init();
     driver->make_current();
-    TinyPathTracerScene sc;
-    renderer.get_path_tracer_scene(sc);
-    GLint vp[4] = {0, 0, 0, 0};
-    glGetIntegerv(GL_VIEWPORT, vp);
+    if (io) {
+      io->driver = driver;
+      io->stream = stream;
+    }
     if (vp[2] <= 0 || vp[3] <= 0) return;
     // tiles: traced at the viewport's resolution, on one GPU
     const bool tiled = vt && !vt->empty();
@@ -2125,7 +1844,7 @@ struct TinyPathTracer::Impl {
     const int width = std::max(1, int(std::lround(vp[2] * scale)));
     const int height = std::max(1, int(std::lround(vp[3] * scale)));
     update_lights(sc.up_axis);
-    update_scene(sc);
+    const bool rebuilt = update_scene(sc, io);
     setup_worker(settings.second_device);
     track_moving = settings.moving_history > 0;
     tiles.was_active = tiles.active;
@@ -2135,7 +1854,29 @@ struct TinyPathTracer::Impl {
     const size_t inst_bytes = size_t(num_instances) * 16;
     CUdeviceptr base = 0;
     size_t size = 0;
-    map_vbo(sc.vbo, base, size);
+    bool vertices_dirty = io || rebuilt || sc.vertex_version != vertex_version;
+    bool instances_dirty = io || rebuilt || sc.instance_version != instance_version;
+    if (io) {
+      io->map_vertices(sc.vbo, base, size);
+    } else {
+      // Meshes stay resident. Only the four instance arrays need refreshing
+      // when articulated objects move. No window or graphics buffer exists.
+      size = size_t(sc.vertex_bytes) + 4 * inst_bytes;
+      if (size > vbo_copy.bytes) vertices_dirty = instances_dirty = true;
+      vbo_copy.reserve(*driver, size);
+      base = vbo_copy.ptr;
+      driver->make_current();
+      if (vertices_dirty && sc.vertex_bytes) {
+        driver->check(driver->cuMemcpyHtoDAsync(base, sc.vertices, size_t(sc.vertex_bytes), stream),
+                      "cuMemcpyHtoD(vertices)");
+      }
+      vertex_version = sc.vertex_version;
+      instance_version = sc.instance_version;
+      if (instances_dirty && inst_bytes) {
+        driver->check(driver->cuMemcpyHtoDAsync(base + sc.vertex_bytes, sc.instances, 4 * inst_bytes, stream),
+                      "cuMemcpyHtoD(instances)");
+      }
+    }
     Impl* wk = tiled ? nullptr : worker.get();
     try {
       if (size_t(sc.vertex_bytes) + 4 * inst_bytes > size) {
@@ -2145,8 +1886,8 @@ struct TinyPathTracer::Impl {
       long long used = 0;
       for (const auto& d : sc.shapes) used = std::max(used, (long long)(d.vertex_offset + d.num_vertices) * 36);
       used = std::min(used, (long long)sc.vertex_bytes);
-      hash_scene(base, used, sc.vertex_bytes, inst_bytes);
-      bool refit = true;
+      hash_scene(base, used, sc.vertex_bytes, inst_bytes, vertices_dirty, instances_dirty);
+      bool refit = vertices_dirty;
       PtScene wscene{};
       if (wk) {
         // the worker is done with last frame's copies; it gets this frame's
@@ -2161,7 +1902,7 @@ struct TinyPathTracer::Impl {
         const size_t need = size_t(sc.vertex_bytes) + 4 * inst_bytes;
         const CUdeviceptr before = wk->vbo_copy.ptr;
         wk->vbo_copy.reserve(*wk->driver, need);
-        refit = vertices_changed() || wk->vbo_copy.ptr != before || !wk->blas_built;
+        refit = (io ? vertices_changed() : vertices_dirty) || wk->vbo_copy.ptr != before || !wk->blas_built;
         if (refit) peer_copy(wk->vbo_copy.ptr, *wk->driver, base, *driver, size_t(used));
         peer_copy(wk->vbo_copy.ptr + CUdeviceptr(sc.vertex_bytes), *wk->driver, base + CUdeviceptr(sc.vertex_bytes),
                   *driver, 4 * inst_bytes);
@@ -2181,22 +1922,39 @@ struct TinyPathTracer::Impl {
         wk->record(wk->ev_end);
       }
     } catch (...) {
-      unmap_vbo();
+      if (io) io->unmap_vertices();
       throw;
     }
-    unmap_vbo();
-    present();
+    if (io) {
+      io->unmap_vertices();
+      io->present(out_w, out_h, [this](unsigned* rgba, float* depth) { composite(rgba, depth); });
+    } else {
+      driver->make_current();
+      const size_t bytes = size_t(out_w) * out_h * 4;
+      output_rgba.reserve(*driver, bytes);
+      composite(output_rgba.as<unsigned>(), nullptr);
+    }
+    rendered = true;
   }
 
-  std::vector<unsigned char> read_pixels() {
+  void synchronize() {
+    if (!driver) return;
+    driver->make_current();
+    driver->check(driver->cuStreamSynchronize(stream), "cuStreamSynchronize");
+  }
+
+  std::vector<unsigned char> read_pixels(TinyPathTracerInterop* io) {
     std::vector<unsigned char> out;
-    if (!rendered || !pbo[0]) return out;
+    if (!rendered || failed) return out;
     std::vector<unsigned char> bottom_up(size_t(out_w) * out_h * 4);
-    GLint previous = 0;
-    glGetIntegerv(GL_COPY_READ_BUFFER_BINDING, &previous);
-    glBindBuffer(GL_COPY_READ_BUFFER, pbo[0]);
-    glGetBufferSubData(GL_COPY_READ_BUFFER, 0, GLsizeiptr(bottom_up.size()), bottom_up.data());
-    glBindBuffer(GL_COPY_READ_BUFFER, GLuint(previous));
+    if (io) {
+      io->read_pixels(bottom_up);
+    } else {
+      driver->make_current();
+      driver->check(driver->cuMemcpyDtoHAsync(bottom_up.data(), output_rgba.ptr, bottom_up.size(), stream),
+                    "cuMemcpyDtoH(pixels)");
+      synchronize();
+    }
     out.resize(bottom_up.size());
     const size_t row = size_t(out_w) * 4;
     for (int y = 0; y < out_h; ++y) memcpy(&out[size_t(y) * row], &bottom_up[size_t(out_h - 1 - y) * row], row);
@@ -2208,30 +1966,16 @@ TinyPathTracer::TinyPathTracer(int cuda_device) : impl_(new Impl) { impl_->devic
 
 TinyPathTracer::~TinyPathTracer() = default;
 
-bool TinyPathTracer::render_tiled(TinyGLInstancingRenderer& renderer, const std::vector<TinyViewportTile>& tiles) {
+bool TinyPathTracer::render_frame(const TinyPathTracerScene& scene, const int viewport[4],
+                                   const std::vector<TinyViewportTile>* tiles) {
   Impl& m = *impl_;
   if (m.failed) return false;
   try {
-    m.render(renderer, *this, &tiles);
+    m.render(scene, viewport, *this, tiles, interop_.get());
     return true;
   } catch (const std::exception& e) {
     m.error = e.what();
     m.failed = true;
-    fprintf(stderr, "TinyPathTracer: %s\nTinyPathTracer: rasterizing instead.\n", e.what());
-    return false;
-  }
-}
-
-bool TinyPathTracer::render(TinyGLInstancingRenderer& renderer) {
-  Impl& m = *impl_;
-  if (m.failed) return false;
-  try {
-    m.render(renderer, *this);
-    return true;
-  } catch (const std::exception& e) {
-    m.error = e.what();
-    m.failed = true;
-    fprintf(stderr, "TinyPathTracer: %s\nTinyPathTracer: rasterizing instead.\n", e.what());
     return false;
   }
 }
@@ -2373,4 +2117,5 @@ int TinyPathTracer::height() const { return impl_->out_h; }
 int TinyPathTracer::trace_width() const { return impl_->w; }
 int TinyPathTracer::trace_height() const { return impl_->h; }
 const std::string& TinyPathTracer::last_error() const { return impl_->error; }
-std::vector<unsigned char> TinyPathTracer::read_pixels() { return impl_->read_pixels(); }
+void TinyPathTracer::synchronize() { impl_->synchronize(); }
+std::vector<unsigned char> TinyPathTracer::read_pixels() { return impl_->read_pixels(interop_.get()); }

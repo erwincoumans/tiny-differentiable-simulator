@@ -1,5 +1,10 @@
 project(opengl_window)
 
+# External viewers, including Metamorphysics, add this directory directly.
+if(NOT TARGET cuda_tinypathtracer)
+  add_subdirectory(../cuda cuda)
+endif()
+
 FILE(GLOB OpenGLWindow_HDRS "*.h" )
 
 FILE(GLOB OpenGLWindowMac_CPP "tiny_mac*.cpp")
@@ -41,7 +46,6 @@ IF(NOT WIN32 AND NOT APPLE)
 ENDIF()
 
 SET(OpenGLWindow_SRCS ${OpenGLWindow_SRCS}
-    ../../../third_party/tinyobjloader/tiny_obj_loader.cc
     utils/tiny_clock.cpp
     utils/tiny_chrome_trace_util.cpp
     utils/tiny_logging.cpp)
@@ -61,7 +65,6 @@ ENDIF(ENABLE_EGL)
 
 SET(OpenGLWindow_SRCS ${OpenGLWindow_SRCS}
     ../../../third_party/stb_image/stb_image_write.cpp
-    ../../../third_party/stb_image/stb_image.cpp
     ../../../third_party/dear_imgui/opengl3/imgui_impl_opengl3.cpp)
 
 MESSAGE("OpenGLWindow_SRCS=${OpenGLWindow_SRCS}")
@@ -69,7 +72,7 @@ MESSAGE("OpenGLWindow_SRCS=${OpenGLWindow_SRCS}")
 ADD_LIBRARY(opengl_window ${OpenGLWindow_SRCS} ${OpenGLWindow_HDRS})
 # TinyPathTracerPanel (tiny_path_tracer_panel.cpp): Dear ImGui and its OpenGL 3 backend (glad)
 target_include_directories(opengl_window PRIVATE ../../../third_party/dear_imgui ../../../third_party/glad)
-target_link_libraries(opengl_window dear_imgui)
+target_link_libraries(opengl_window dear_imgui cuda_tinypathtracer)
 
 IF(ENABLE_EGL)
     target_compile_definitions(opengl_window PUBLIC TINY_USE_EGL PRIVATE TINY_USE_EGL)    

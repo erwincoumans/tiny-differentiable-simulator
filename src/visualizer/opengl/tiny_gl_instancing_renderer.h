@@ -25,7 +25,10 @@ misrepresented as being the original software.
 #include "tiny_camera.h"
 #include "tiny_vertex_format.h"
 
-enum { B3_GL_TRIANGLES = 1, B3_GL_POINTS };
+#include "../tiny_shape_renderer.h"
+#include "../tiny_viewport_tile.h"
+
+enum { B3_GL_TRIANGLES = TINY_TRIANGLES, B3_GL_POINTS = TINY_POINTS };
 
 enum {
   B3_INSTANCE_TRANSPARANCY = 1,
@@ -44,32 +47,10 @@ enum {
   B3_SEGMENTATION_MASK_RENDERMODE,
 };
 
-struct TinyViewportTile
-{
-  std::vector<int> visual_instances;
-  std::vector<int> internal_visual_instances;
-  std::array<int, 4> viewport_dims;
-  std::array<float, 16> view_matrix;
-  std::array<float, 16> projection_matrix;
-  // which tile this is from frame to frame (-1: its index in the list), for
-  // the path tracer, which keeps a tile's history while it moves or changes
-  // size on the window: a caller that passes only the tiles in view sets it
-  int id{-1};
-  // the path tracer's light set this tile takes its lights, exposure and
-  // tonemapping from (TinyPathTracer::store_lights; -1: the tracer's own), for
-  // tiles that each show a scene of their own
-  int lights{-1};
-  // for the path tracer: keep showing the tile's last image instead of
-  // tracing it (to save energy). The caller decides when, e.g. when its camera
-  // and the objects it shows have not moved for a while; it is honored only
-  // while the tile is where it was last frame, with the same camera.
-  bool frozen{false};
-};
-
 class TinyPathTracer;
 struct TinyPathTracerScene;
 
-class TinyGLInstancingRenderer {
+class TinyGLInstancingRenderer : public TinyShapeRenderer {
   std::vector<struct b3GraphicsInstance*> m_graphicsInstances;
 
   TinyPathTracer* m_pathTracer{nullptr};
@@ -129,7 +110,7 @@ class TinyGLInstancingRenderer {
                              const int* indices, int numIndices,
                              int primitiveType = B3_GL_TRIANGLES,
                              int textureIndex = -1,
-                             bool double_sided = false);
+                             bool double_sided = false) override;
 
   std::vector<int> get_shape_vertex_count() const;
   std::vector<int> get_shape_vertex_offsets() const;
@@ -146,7 +127,7 @@ class TinyGLInstancingRenderer {
   // RGBA texels upload without a conversion.)
   int register_texture_rgba(const unsigned char* texels, int width,
                             int height, bool flipPixelsY = true,
-                            bool alphaHoles = true);
+                            bool alphaHoles = true) override;
   virtual void update_texture(int textureIndex, const unsigned char* texels,
                               bool flipPixelsY = true);
   // A texture of width x height RGBA8 texels left undefined, for CUDA to write
@@ -305,7 +286,7 @@ class TinyGLInstancingRenderer {
   // parameter (metal: fuzz, glass: index of refraction) and, for emissive, its
   // radiance
   void set_shape_material(int shapeIndex, int material, float param,
-                          const ::TINY::TinyVector3f& emission);
+                          const ::TINY::TinyVector3f& emission) override;
   // a glossy coat on a Lambertian shape, for the path tracer (varnish,
   // lacquer, a dielectric's own reflection): its reflectance facing it
   // (Schlick's F0, such as 0.04; 0: none), rising to `grazing` at grazing

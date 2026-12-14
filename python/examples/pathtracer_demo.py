@@ -1,6 +1,6 @@
 """Path-traced models from Morgan McGuire's Computer Graphics Archive (https://casual-effects.com/data).
 
-pytinyopengl3 loads the archive models (OBJ, MTL and textures) and renders them with TinyPathTracer.
+TinyPathTracer renders the archive models with pytinypathtracer headless or pytinyopengl3 in a window.
 Archive downloads are cached in $TINY_CASUAL_EFFECTS_DIR or ~/.cache/tinyopengl3/casual-effects.
 The built-in atrium and hotel generate their geometry, material textures and lights locally; their textures are
 kept in $TINY_SCENE_CACHE or ~/.cache/tinyopengl3/scenes (made again when atrium_textures changes).
@@ -11,7 +11,7 @@ kept in $TINY_SCENE_CACHE or ~/.cache/tinyopengl3/scenes (made again when atrium
     python pathtracer_demo.py sponza            # start with Crytek Sponza (78 MB download)
     python pathtracer_demo.py chess             # warp-optix's example_pathtracing scene (also key 0)
     python pathtracer_demo.py cornell --variant CornellBox-Original
-    python pathtracer_demo.py chess --headless 64 --egl-device 1 --cuda-device 1 --save chess.png
+    python pathtracer_demo.py chess --headless 64 --cuda-device 1 --save chess.png
 
 Controls: H shows the panel (ImGui): the settings (the averaging, denoiser, anti-aliasing, lights, the buffers
 to view, ...), the scenes (click one) and these keys. N / B: next / previous model, 1 - 9 / 0: a model.
@@ -452,7 +452,10 @@ HOTEL_SPHERE = ((7.84, 3.60, -11.56), 3.88)   # the hotel lobby's crystal sphere
 
 def cornell_glass_sphere(p, app, center, diameter):
     renderer = app.renderer
-    shape = app.register_graphics_unit_sphere_shape(p.EnumSphereLevelOfDetail.SPHERE_LOD_HIGH, -1)
+    if hasattr(renderer, "register_unit_sphere"):
+        shape = renderer.register_unit_sphere()
+    else:
+        shape = app.register_graphics_unit_sphere_shape(p.EnumSphereLevelOfDetail.SPHERE_LOD_HIGH, -1)
     renderer.set_shape_material(shape, p.MATERIAL_GLASS, 1.5)
     V = p.TinyVector3f
     white = (1., 1., 1.)
@@ -1027,9 +1030,9 @@ def main():
     parser.add_argument("--width", type=int)
     parser.add_argument("--height", type=int)
     parser.add_argument("--headless", type=int, default=0, metavar="FRAMES",
-                        help="no window (EGL): render FRAMES frames, print the time per frame, then exit")
-    parser.add_argument("--egl-device", type=int, default=0, help="with --headless, the EGL device (GPU)")
-    parser.add_argument("--cuda-device", type=int, default=0, help="the CUDA device: the window's GPU")
+                        help="render FRAMES on CUDA without a window or GL, print the time per frame, then exit")
+    parser.add_argument("--egl-device", type=int, default=0, help="EGL device for --headless --raster only")
+    parser.add_argument("--cuda-device", type=int, default=0, help="CUDA device index (in interactive mode, the window's GPU)")
     parser.add_argument("--second-gpu", type=int, default=None, metavar="CUDA_DEVICE",
                         help="a second CUDA device that traces part of each frame (-1: none; default: in a window, "
                              "the other of devices 0 and 1, if there is one)")
@@ -1064,7 +1067,13 @@ def main():
             print(f"{name:16} {where}\n                 {model['credit']}")
         return
 
-    import pytinyopengl3 as p
+    cuda_only = args.headless > 0 and not args.raster
+    if args.headless < 0:
+        parser.error("--headless expects a positive frame count")
+    if cuda_only:
+        import pytinypathtracer as p
+    else:
+        import pytinyopengl3 as p
     if not args.raster:
         # the path tracer's kernels: the wheels ship them compiled for the GPU, else NVRTC compiles them (if it is
         # missing, offer to pip install it)
@@ -1072,10 +1081,12 @@ def main():
             import pytinyopengl3_nvrtc
         except ImportError:
             pytinyopengl3_nvrtc = None
-        if pytinyopengl3_nvrtc and not pytinyopengl3_nvrtc.ensure(cuda_device=args.cuda_device):
+        if pytinyopengl3_nvrtc and not pytinyopengl3_nvrtc.ensure(cuda_device=args.cuda_device, backend=p):
             raise SystemExit("The path tracer needs NVRTC to compile its kernels (--raster rasterizes instead).")
     title = "TinyPathTracer"
-    if args.headless:
+    if cuda_only:
+        app = p.TinyHeadlessApp(args.width, args.height, args.cuda_device)
+    elif args.headless:
         app = p.TinyOpenGL3App(title, args.width, args.height, True, 2, args.egl_device,
                                maxShapeCapacityInBytes=args.vertex_mb << 20)
     else:
@@ -1083,7 +1094,7 @@ def main():
         if not app.set_vsync(args.vsync):
             print(f"could not turn vsync {'on' if args.vsync else 'off'} (the driver's setting applies)")
         splash(app, "Please wait a little while loading assets")
-    if not args.raster:
+    if not args.raster and not cuda_only:
         app.renderer.enable_path_tracer(True, args.cuda_device)
     viewer = Viewer(p, app, args.variant)
     viewer.show(args.model)
@@ -1096,7 +1107,8 @@ def main():
 
     def frame():
         app.renderer.update_camera(1)
-        aspect = app.window.get_width() / max(1, app.window.get_height())
+        aspect = (args.width / args.height if cuda_only else
+                  app.window.get_width() / max(1, app.window.get_height()))
         near = viewer.camera["distance"] * 0.01
         app.renderer.projection_matrix = perspective(viewer.camera["fov"], aspect, near, near * 1e4)
         app.renderer.render_scene()
@@ -1115,16 +1127,18 @@ def main():
         print(f"saved {path}")
 
     if args.headless:
+        finish = tracer.synchronize if cuda_only else p.gl_finish
         t0, n0 = None, 0
         for i in range(args.headless):
             if i == min(16, args.headless - 1):
-                p.gl_finish()
+                finish()
                 t0, n0 = time.perf_counter(), i
             frame()
             if i == args.headless - 1 and args.save:
                 save(args.save)
-            app.swap_buffer()
-        p.gl_finish()
+            if not cuda_only:
+                app.swap_buffer()
+        finish()
         if t0 is not None and args.headless > n0 and not args.raster:
             print(f"{(time.perf_counter() - t0) / (args.headless - n0) * 1000:.2f} ms/frame at "
                   f"{tracer.width}x{tracer.height}, traced at {tracer.trace_width}x{tracer.trace_height}")

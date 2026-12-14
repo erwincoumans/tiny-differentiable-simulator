@@ -114,10 +114,75 @@ Explicit frame limits in an example are independent of VSYNC.
 
 #### Path tracing
 
+TinyPathTracer has one CUDA implementation in
+[`src/visualizer/cuda`](src/visualizer/cuda)
+and a separate [OpenGL adapter](src/visualizer/opengl/tiny_path_tracer_gl.cpp).
+Both use the same camera, OBJ loader, materials, lighting, denoiser and kernels.
+
+##### Headless CUDA
+
+Use `pytinypathtracer` for a compute node. No OpenGL, EGL, display server,
+graphics context or graphics development headers are required. Pick a visible
+CUDA device with `--cuda-device`. With one GPU assigned to a job, the index
+inside the job is normally 0. The following command uses bundled models.
+
+```sh
+python python/examples/pathtracer_demo.py cornell_vehicles --headless 32 --cuda-device 0 --save frame.png
+```
+
+With the source checkout, build just the Python renderer with a C++17
+compiler, Python development headers, setuptools, NumPy and the bundled
+dependencies. Pillow is needed for PNG output. A regular build includes both
+Python renderers.
+
+```sh
+TDS_HEADLESS_ONLY=1 python setup.py build_ext --inplace
+export PYTHONPATH="$PWD/python${PYTHONPATH:+:$PYTHONPATH}"
+TDS_TEST_CUDA=1 python test/test_headless_path_tracer.py
+```
+
+A compatible NVIDIA driver and either a matching precompiled cubin or NVRTC
+are needed to render. Without a matching cubin the first frame compiles the
+kernels. Set `TINY_PATH_TRACER_CACHE` to a writable directory to reuse them
+between jobs. The build does not require nvcc. For a C++-only build, use
+`cmake -S src/visualizer/cuda -B build/pt` followed by
+`cmake --build build/pt` and link `cuda_tinypathtracer`.
+
+```python
+import pytinypathtracer as p
+
+app = p.TinyHeadlessApp(640, 480, cuda_device=0)
+r = app.renderer
+v = p.TinyVector3f
+sphere = r.register_unit_sphere()
+r.register_graphics_instance(sphere, v(0, 0, 0), p.TinyQuaternionf(0, 0, 0, 1),
+                             v(0.2, 0.6, 1), v(1, 1, 1))
+cam = p.TinyCamera()
+cam.set_camera_distance(1.3)
+r.set_camera(cam)
+r.update_camera(2)
+for _ in range(16):
+    r.render_scene()
+rgba = r.path_tracer.read_pixels()  # uint8 [480, 640, 4], top row first
+```
+
+For mesh scenes, use `p.load_obj(app, filename)` or `r.register_shape`.
+`p.TinyHeadlessRenderer(width, height, cuda_device=0)` also works on its own.
+Meshes stay on the GPU between frames. Use `update_shape` for deformation
+and `write_instance_transforms_to_cpu` for rigid motion. Readback waits for
+the tracer stream. For timing without readback, call `r.path_tracer.synchronize()`.
+Set `TDS_TEST_EGL_DEVICE` for the optional pixel comparison to the GL adapter.
+
+##### Interactive OpenGL
+
+The viewer still imports `pytinyopengl3` and keeps its window, controls,
+ImGui panel and depth-tested overlays. A request for the separate rasterizer
+(`--raster --headless N`) still uses EGL.
+
 `renderer.enable_path_tracer(True)` makes `render_scene()` path-trace the
 renderer's own scene with CUDA instead of rasterizing it: the same shapes,
 instances, textures and camera, in the same window
-(`src/visualizer/opengl/tiny_path_tracer.h`). The kernels (two-level BVH,
+(`src/visualizer/cuda/tiny_path_tracer.h`). The kernels (two-level BVH,
 radiance cache, ReSTIR for a quad lamp, SVGF denoising) are compiled at run
 time with NVRTC and launched through the CUDA driver, so building needs no
 CUDA toolkit; running needs an NVIDIA driver and NVRTC (the CUDA toolkit or

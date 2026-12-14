@@ -45,8 +45,7 @@
 #include "visualizer/opengl/tiny_path_tracer.h"
 #include "visualizer/opengl/tiny_path_tracer_panel.h"
 #include "visualizer/opengl/tiny_obj_shapes.h"
-#include "utils/kernel_cuda_driver.hpp"
-#include "utils/kernel_nvrtc.hpp"
+#include "tiny_path_tracer_bindings.h"
 
 using namespace TINY;
 typedef ::TINY::FloatUtils MyTinyConstants;
@@ -329,74 +328,10 @@ static std::string wayland_glfw_library(int windowType, std::string selected) {
 }
 
 PYBIND11_MODULE(pytinyopengl3, m) {
-  // The path tracer compiles its kernels with NVRTC, loaded when first used (src/utils/kernel_nvrtc.hpp): from
-  // TDS_NVRTC_LIBRARY, a CUDA toolkit, or else pip's nvidia-cuda-nvrtc package (pip install pytinydiffsim[cuda]),
-  // which is found here (on Windows its folder goes on PATH too: NVRTC loads its builtins DLL from there). See
-  // pytinyopengl3_nvrtc.py, which also offers to install it.
-  try {
-    py::exec(R"(
-import os as _os, glob as _glob
-if not _os.environ.get("TDS_NVRTC_LIBRARY"):
-    try:
-        import nvidia as _nvidia
-        for _root in list(getattr(_nvidia, "__path__", [])):
-            _found = sorted(f for f in _glob.glob(_os.path.join(_root, "*", "lib", "libnvrtc.so*")) +
-                            _glob.glob(_os.path.join(_root, "*", "bin", "nvrtc64_*.dll")) if "builtins" not in f)
-            if _found:
-                _os.environ["TDS_NVRTC_LIBRARY"] = _found[-1]
-                if _os.name == "nt":
-                    _os.environ["PATH"] = _os.path.dirname(_found[-1]) + _os.pathsep + _os.environ.get("PATH", "")
-                break
-    except Exception:
-        pass
-)");
-  } catch (...) {
-  }
-
-  // The path tracer's kernels compiled ahead of time for each GPU architecture (cubins), from the
-  // pytinydiffsim-cubins package, which the wheels require: then it need not compile them with NVRTC.
-  try {
-    tiny_path_tracer_set_cubin_dir(
-        py::module_::import("pytinydiffsim_cubins").attr("directory")().cast<std::string>());
-  } catch (...) {
-  }
-
+  bind_path_tracer(m, false);
   m.def("gl_finish", []() { glFinish(); },
         "waits until OpenGL has done the work given to it so far, in the current context (such as before timing "
         "frames)");
-
-  m.def("nvrtc_error", []() -> std::string {
-          try {
-            tds::Nvrtc::get();
-            return std::string();
-          } catch (const std::exception& e) {
-            return e.what();
-          }
-        },
-        "an empty string if NVRTC (CUDA's run-time compiler, which the path tracer needs) loads, else why not");
-  m.def("nvrtc_library", []() -> std::string {
-          try {
-            return tds::Nvrtc::get().library_path();
-          } catch (const std::exception&) {
-            return std::string();
-          }
-        },
-        "the NVRTC library the path tracer uses, or an empty string if none loads");
-  m.def("path_tracer_cubin", [](int cuda_device, int compute_capability) -> std::string {
-          try {
-            if (compute_capability <= 0) {
-              compute_capability = tds::CudaDriver::get(cuda_device).compute_capability();
-            }
-            return tiny_path_tracer_shipped_cubin(compute_capability);
-          } catch (const std::exception&) {
-            return std::string();
-          }
-        },
-        py::arg("cuda_device") = 0, py::arg("compute_capability") = 0,
-        "the cubin of the path tracer's kernels, compiled ahead of time, that it loads on this CUDA device (or on a "
-        "GPU of this compute capability, such as 120 for sm_120): its path in the pytinydiffsim-cubins package, "
-        "which the wheels require (or its name, if built in). An empty string if there is none: the path tracer "
-        "then compiles its kernels with NVRTC");
 
   m.doc() = R"pbdoc(
         tiny opengl3 graphics engine python binding
@@ -559,20 +494,9 @@ if not _os.environ.get("TDS_NVRTC_LIBRARY"):
   
   
 
-  py::class_<TinyCamera>(m, "TinyCamera")
-    .def(py::init<>())
-    .def("update", &TinyCamera::update)
-    .def("set_camera_distance", &TinyCamera::set_camera_distance)
-    .def("set_camera_pitch", &TinyCamera::set_camera_pitch)
-    .def("set_camera_yaw", &TinyCamera::set_camera_yaw)
-    .def("set_camera_up_vector",&TinyCamera::set_camera_up_vector)
-    .def("set_camera_up_axis", &TinyCamera::set_camera_up_axis)
-    .def("set_camera_target_position", &TinyCamera::set_camera_target_position)
-    .def("get_camera_projection_matrix", &TinyCamera::get_camera_projection_matrix2)
-    .def("get_camera_view_matrix", &TinyCamera::get_camera_view_matrix2)
-      ;
-      
-  py::class_<TinyGLInstancingRenderer>(m, "TinyGLInstancingRenderer")
+  auto gl_renderer = py::class_<TinyGLInstancingRenderer>(m, "TinyGLInstancingRenderer");
+  bind_path_tracer_renderer(gl_renderer);
+  gl_renderer
     .def("init", &TinyGLInstancingRenderer::init)
     .def("update_camera", &TinyGLInstancingRenderer::update_camera)
     .def("get_active_camera", &TinyGLInstancingRenderer::get_active_camera2)
@@ -624,20 +548,6 @@ if not _os.environ.get("TDS_NVRTC_LIBRARY"):
     .def_property_readonly("path_tracing", &TinyGLInstancingRenderer::path_tracer_enabled)
     .def_property_readonly("path_tracer", &TinyGLInstancingRenderer::get_path_tracer,
                            py::return_value_policy::reference_internal)
-    .def("set_shape_material",
-         [](TinyGLInstancingRenderer& r, int shape, int material, float param, std::array<float, 3> emission) {
-             r.set_shape_material(shape, material, param, ::TINY::TinyVector3f(emission[0], emission[1], emission[2]));
-         },
-         py::arg("shape"), py::arg("material"), py::arg("param") = 0.f,
-         py::arg("emission") = std::array<float, 3>{0.f, 0.f, 0.f},
-         "the path tracer's material of a shape: MATERIAL_LAMBERTIAN, _METAL (param: fuzz), _GLASS (param: index "
-         "of refraction) or _EMISSIVE (emission: radiance)")
-    .def("set_shape_coat", &TinyGLInstancingRenderer::set_shape_coat, py::arg("shape"), py::arg("reflectance"),
-         py::arg("fuzz") = 0.f, py::arg("grazing") = 1.f,
-         "a glossy coat on a MATERIAL_LAMBERTIAN shape, for the path tracer (varnish, lacquer, a dielectric's own "
-         "reflection): its reflectance facing it (Schlick's F0, such as 0.04; 0: none), rising to `grazing` at "
-         "grazing angles (1 for a smooth dielectric; less: subtler), and the fuzz of its reflections (as metal's)")
-    .def("set_shape_sphere", &TinyGLInstancingRenderer::set_shape_sphere)
     // the same from a numpy array (uint8 RGB, [height, width, 3] or flat), read in place: no Python object per
     // texel (registered first; noconvert: lists go to the overload below)
     .def("register_texture",
@@ -700,32 +610,6 @@ if not _os.environ.get("TDS_NVRTC_LIBRARY"):
          py::arg("shape_index"), py::arg("positions"), py::arg("orientations"), py::arg("colors"),
          py::arg("scalings"), py::arg("opacity") = 1.f, py::arg("rebuild") = true)
 
-    .def("write_single_instance_transform_to_cpu", &TinyGLInstancingRenderer::write_single_instance_transform_to_cpu)
-    // writes the transforms of many instances at once: instances[n],
-    // positions[n, 3], orientations[n, 4] (quaternion x, y, z, w)
-    .def("write_instance_transforms_to_cpu",
-         [](TinyGLInstancingRenderer& renderer,
-            py::array_t<int, py::array::c_style | py::array::forcecast> instances,
-            py::array_t<float, py::array::c_style | py::array::forcecast> positions,
-            py::array_t<float, py::array::c_style | py::array::forcecast> orientations) {
-           const py::ssize_t n = instances.size();
-           if (positions.size() != 3 * n || orientations.size() != 4 * n) {
-             throw std::runtime_error(
-                 "write_instance_transforms_to_cpu: expected positions[n, 3] "
-                 "and orientations[n, 4] for n instances");
-           }
-           const int* ids = instances.data();
-           const float* pos = positions.data();
-           const float* orn = orientations.data();
-           for (py::ssize_t i = 0; i < n; ++i) {
-             renderer.write_single_instance_transform_to_cpu(
-                 ::TINY::TinyVector3f(pos[3 * i], pos[3 * i + 1], pos[3 * i + 2]),
-                 ::TINY::TinyQuaternionf(orn[4 * i], orn[4 * i + 1],
-                                         orn[4 * i + 2], orn[4 * i + 3]),
-                 ids[i]);
-           }
-         },
-         py::arg("instances"), py::arg("positions"), py::arg("orientations"))
     // the vertex buffer and the internal indices of instances, to write the
     // instance transforms on the GPU, such as with CUDA-OpenGL interop. The
     // positions and orientations (x, y, z, w) of instance k are 4 floats at
@@ -879,21 +763,6 @@ if not _os.environ.get("TDS_NVRTC_LIBRARY"):
   
   m.def("load_obj_shapes", &my_load_obj_shapes);
 
-  py::class_<TinyObjShape>(m, "TinyObjShape")
-      .def_readonly("shape", &TinyObjShape::shape)
-      .def_readonly("name", &TinyObjShape::name)
-      .def_readonly("material_name", &TinyObjShape::material_name)
-      .def_property_readonly("color", [](const TinyObjShape& s) { return std::array<float, 3>{s.color[0], s.color[1], s.color[2]}; })
-      .def_readonly("texture", &TinyObjShape::texture)
-      .def_readonly("material", &TinyObjShape::material)
-      .def_readonly("param", &TinyObjShape::param)
-      .def_property_readonly("emission", [](const TinyObjShape& s) { return std::array<float, 3>{s.emission[0], s.emission[1], s.emission[2]}; })
-      .def_property_readonly("bounds_min", [](const TinyObjShape& s) { return std::array<float, 3>{s.bounds_min[0], s.bounds_min[1], s.bounds_min[2]}; })
-      .def_property_readonly("bounds_max", [](const TinyObjShape& s) { return std::array<float, 3>{s.bounds_max[0], s.bounds_max[1], s.bounds_max[2]}; })
-      .def("__repr__", [](const TinyObjShape& s) {
-          return "TinyObjShape(shape=" + std::to_string(s.shape) + ", name='" + s.name + "', material='" +
-                 s.material_name + "', material=" + std::to_string(s.material) + ")";
-      });
   m.def("load_obj",
         [](TinyOpenGL3App& app, const std::string& filename, bool double_sided, const std::string& cache_dir) {
             auto shapes = tiny_load_obj_shapes(*app.m_renderer, filename, double_sided, cache_dir);
@@ -906,108 +775,6 @@ if not _os.environ.get("TDS_NVRTC_LIBRARY"):
         "have no instances yet. cache_dir (an existing directory): the parsed shapes are kept there after the "
         "first load and read from there while the OBJ and .mtl files stay the same (much faster for big files).");
 
-  m.attr("MATERIAL_LAMBERTIAN") = int(TINY_MATERIAL_LAMBERTIAN);
-  m.attr("MATERIAL_METAL") = int(TINY_MATERIAL_METAL);
-  m.attr("MATERIAL_GLASS") = int(TINY_MATERIAL_GLASS);
-  m.attr("MATERIAL_EMISSIVE") = int(TINY_MATERIAL_EMISSIVE);
-  m.attr("TONEMAP_CLAMP") = int(TINY_TONEMAP_CLAMP);
-  m.attr("TONEMAP_ACES") = int(TINY_TONEMAP_ACES);
-  m.attr("TONEMAP_REINHARD") = int(TINY_TONEMAP_REINHARD);
-  {
-    const char* views[TINY_PT_VIEW_COUNT] = {"IMAGE", "ALBEDO", "NORMAL", "DEPTH", "DIFFUSE", "SPECULAR",
-                                             "NOISY", "HISTORY", "VARIANCE", "MATERIAL", "COAT"};
-    for (int k = 0; k < TINY_PT_VIEW_COUNT; ++k) m.attr((std::string("VIEW_") + views[k]).c_str()) = k;
-  }
-
-  using V3 = std::array<float, 3>;
-  auto tv = [](const V3& v) { return ::TINY::TinyVector3f(v[0], v[1], v[2]); };
-  py::class_<TinyPathTracer>(m, "TinyPathTracer",
-      "A CUDA path tracer for the renderer's scene (renderer.enable_path_tracer(), renderer.path_tracer)")
-      .def_readwrite("scale", &TinyPathTracer::scale, "the fraction of the viewport's resolution traced")
-      .def_readwrite("tonemap", &TinyPathTracer::tonemap,
-                     "TONEMAP_ACES (default), TONEMAP_CLAMP or TONEMAP_REINHARD (c / (1 + max(c)): keeps the colors' "
-                     "hue and saturation)")
-      .def_readwrite("exposure", &TinyPathTracer::exposure)
-      .def_readwrite("contrast", &TinyPathTracer::contrast,
-                     "after the tonemapping, in sRGB: 0.5 + (c - 0.5) * contrast (1: none)")
-      .def_readwrite("saturation", &TinyPathTracer::saturation,
-                     "after the contrast, in sRGB: luma + (c - luma) * saturation (1: none)")
-      .def_readwrite("denoise", &TinyPathTracer::denoise)
-      .def_readwrite("firefly_clamp", &TinyPathTracer::firefly_clamp,
-                     "a pixel's bounce light above this is clamped to it (fewer fireflies); 0: no clamp")
-      .def_readwrite("second_device", &TinyPathTracer::second_device,
-                     "a second CUDA device that traces part of each frame, peer to peer (-1: none)")
-      .def_readwrite("converge", &TinyPathTracer::converge,
-                     "average the frames once nothing has changed for converge_after seconds (the image settles)")
-      .def_readwrite("converge_after", &TinyPathTracer::converge_after, "seconds still before averaging")
-      .def_property_readonly("still_frames", &TinyPathTracer::still_frames, "the frames nothing has changed for")
-      .def_property_readonly("averaged_frames", &TinyPathTracer::averaged_frames,
-                             "the frames averaged so far (0: not averaging)")
-      .def_readwrite("taa_blend", &TinyPathTracer::taa_blend, "the share of a new frame in TAA's history")
-      .def_readwrite("taa_clamp", &TinyPathTracer::taa_clamp, "TAA's clamp, in standard deviations")
-      .def_readwrite("taau_sharpness", &TinyPathTracer::taau_sharpness, "temporal upscaling's Gaussian")
-      .def_readwrite("taau_floor", &TinyPathTracer::taau_floor, "temporal upscaling's least share of a frame")
-      .def_readwrite("history_frames", &TinyPathTracer::history_frames, "the denoiser's diffuse history, frames")
-      .def_readwrite("spec_history_frames", &TinyPathTracer::spec_history_frames,
-                     "the denoiser's history of reflections, frames")
-      .def_readwrite("denoise_passes", &TinyPathTracer::denoise_passes, "the denoiser's a-trous passes (1-6)")
-      .def_readwrite("moving_history", &TinyPathTracer::moving_history,
-                     "frames of the denoiser's history near moving instances, at most (0: as anywhere)")
-      .def_readwrite("history_clamp", &TinyPathTracer::history_clamp,
-                     "the denoiser's history kept within this many sigmas of the new frame (0: not clamped)")
-      .def_readwrite("specular_bounces", &TinyPathTracer::specular_bounces, "bounces through metal and glass")
-      .def_readwrite("coat_samples", &TinyPathTracer::coat_samples,
-                     "reflection rays of a glossy coat's pixel (set_shape_coat) each frame; their directions follow a "
-                     "low-discrepancy sequence over the frames")
-      .def_readwrite("sun_scale", &TinyPathTracer::sun_scale)
-      .def_readwrite("sky_scale", &TinyPathTracer::sky_scale)
-      .def_readwrite("lamp_scale", &TinyPathTracer::lamp_scale)
-      .def_readwrite("view", &TinyPathTracer::view, "VIEW_IMAGE, or a buffer: VIEW_ALBEDO, VIEW_NORMAL, ...")
-      .def_property_readonly("cuda_device", &TinyPathTracer::cuda_device)
-      .def_property_readonly("gpu_count", &TinyPathTracer::gpu_count, "the GPUs tracing: 1 or 2")
-      .def_property_readonly("split", &TinyPathTracer::split, "the fraction of the rows the first GPU traces")
-      .def("set_sky", [tv](TinyPathTracer& t, V3 zenith, V3 horizon, V3 ground) { t.set_sky(tv(zenith), tv(horizon), tv(ground)); },
-           py::arg("zenith"), py::arg("horizon"), py::arg("ground"))
-      .def("set_sun", [tv](TinyPathTracer& t, V3 direction, V3 radiance, float angle, float disk_scale) {
-             t.set_sun(tv(direction), tv(radiance), angle, disk_scale); },
-           py::arg("direction"), py::arg("radiance"), py::arg("angle_degrees") = 1.5f, py::arg("disk_scale") = 8.f,
-           "radiance: what a white surface facing the sun reflects; its disc, which mirrors, glass and coats show, is "
-           "disk_scale times that (1 / sin(angle)^2: a sphere light's radiance, that far away)")
-      .def("disable_sun", &TinyPathTracer::disable_sun)
-      .def("set_lamp", [tv](TinyPathTracer& t, V3 corner, V3 u, V3 v, V3 radiance, bool seen) {
-             t.set_lamp(tv(corner), tv(u), tv(v), tv(radiance), seen); },
-           py::arg("corner"), py::arg("edge_u"), py::arg("edge_v"), py::arg("radiance"),
-           py::arg("seen_in_reflections") = false,
-           "a parallelogram lamp, emitting toward cross(edge_u, edge_v); camera rays do not see it, reflections "
-           "(metal, glass, coats) do with seen_in_reflections (not when an emissive shape is in its place)")
-      .def("set_lamp_sphere", [tv](TinyPathTracer& t, V3 center, float radius, V3 radiance, bool seen) {
-             t.set_lamp_sphere(tv(center), radius, tv(radiance), seen); },
-           py::arg("center"), py::arg("radius"), py::arg("radiance"), py::arg("seen_in_reflections") = false,
-           "a sphere lamp of uniform radiance (as warp-optix's sphere lights), instead of set_lamp's parallelogram; "
-           "camera rays do not see it, reflections do with seen_in_reflections")
-      .def("disable_lamp", &TinyPathTracer::disable_lamp)
-      .def("set_default_lights", &TinyPathTracer::set_default_lights, py::arg("sun") = 1.f, py::arg("sky") = 1.f)
-      .def("set_background", [tv](TinyPathTracer& t, V3 tl, V3 tr, V3 bl, V3 br) { t.set_background(tv(tl), tv(tr), tv(bl), tv(br)); },
-           py::arg("top_left"), py::arg("top_right"), py::arg("bottom_left"), py::arg("bottom_right"),
-           "what camera rays that miss show instead of the sky (linear RGB, interpolated between the corners)")
-      .def("disable_background", &TinyPathTracer::disable_background)
-      .def("store_lights", &TinyPathTracer::store_lights, py::arg("index"),
-           "keep the lights as they are now (sky, sun, lamp, background), with the exposure and the tonemapping, as "
-           "light set `index`, for tiles with scenes of their own (TinyViewportTile.lights)")
-      .def("light_set_count", &TinyPathTracer::light_set_count)
-      .def("reset", &TinyPathTracer::reset, "drop the accumulated history")
-      .def_property_readonly("frame_index", &TinyPathTracer::frame_index)
-      .def_property_readonly("width", &TinyPathTracer::width)
-      .def_property_readonly("height", &TinyPathTracer::height)
-      .def_property_readonly("trace_width", &TinyPathTracer::trace_width, "the traced width (scale times width)")
-      .def_property_readonly("trace_height", &TinyPathTracer::trace_height)
-      .def_property_readonly("last_error", &TinyPathTracer::last_error)
-      .def("read_pixels", [](TinyPathTracer& t) {
-          std::vector<unsigned char> pixels = t.read_pixels();
-          py::array_t<unsigned char> out({t.height(), t.width(), 4});
-          if (!pixels.empty()) memcpy(out.mutable_data(), pixels.data(), pixels.size());
-          return out;
-      }, "the last traced frame, height x width x 4 (RGBA), top row first");
   py::class_<TinyPathTracerPanel>(m, "TinyPathTracerPanel",
       "An ImGui window with the path tracer's settings, hidden until its key (H). Make it after setting the "
       "window's callbacks (it goes in front of them); call draw() after render_scene(), before swap_buffer().")
@@ -1141,28 +908,6 @@ if not _os.environ.get("TDS_NVRTC_LIBRARY"):
       .def_readwrite("orientation", &TinyPose<float, FloatUtils>::m_orientation)
       .def("set_identity", &TinyPose<float, FloatUtils>::set_identity);
 
-  py::class_<TinyVector3<float, FloatUtils>>(m, "TinyVector3f")
-      .def(py::init<float, float, float>())
-      .def("set_zero", &TinyVector3<float, FloatUtils>::set_zero)
-      .def_readwrite("x", &TinyVector3<float, FloatUtils>::m_x)
-      .def_readwrite("y", &TinyVector3<float, FloatUtils>::m_y)
-      .def_readwrite("z", &TinyVector3<float, FloatUtils>::m_z)
-      .def(py::self * float())
-      .def(py::self + py::self)
-      .def(py::self - py::self)
-      .def(py::self += py::self)
-      .def(py::self -= py::self)
-      .def(-py::self)
-      .def("__repr__",
-           [](const TinyVector3<float, FloatUtils> &a) {
-             return "[" + std::to_string(a.m_x) + " " + std::to_string(a.m_y) +
-                    " " + std::to_string(a.m_z) + "]";
-           })
-      .def("__getitem__", [](const TinyVector3<float, FloatUtils> &a,
-                             int i) { return a[i]; })
-      .def("__setitem__", [](TinyVector3<float, FloatUtils> &a, int i,
-                             double v) { a[i] = v; });
-
     py::class_<TinyMatrix3x3<float, FloatUtils>>(m, "TinyMatrix3x3f")
         .def(py::init<float, float, float,
             float, float, float,
@@ -1175,28 +920,6 @@ if not _os.environ.get("TDS_NVRTC_LIBRARY"):
         .def("setRotation", &TinyMatrix3x3<float, FloatUtils>::setRotation)
         .def("getRotation", &TinyMatrix3x3<float, FloatUtils>::getRotation2);
 
-  py::class_<TinyQuaternion<float, FloatUtils>>(m, "TinyQuaternionf")
-      .def(py::init<float, float, float, float>())
-      .def("set_identity", &TinyQuaternion<float, FloatUtils>::set_identity)
-      .def("get_euler_rpy", &TinyQuaternion<float, FloatUtils>::get_euler_rpy)
-      .def("get_euler_rpy2",
-           &TinyQuaternion<float, FloatUtils>::get_euler_rpy2)
-      .def("set_euler_rpy", &TinyQuaternion<float, FloatUtils>::set_euler_rpy)
-
-      .def_readwrite("x", &TinyQuaternion<float, FloatUtils>::m_x)
-      .def_readwrite("y", &TinyQuaternion<float, FloatUtils>::m_y)
-      .def_readwrite("z", &TinyQuaternion<float, FloatUtils>::m_z)
-      .def_readwrite("w", &TinyQuaternion<float, FloatUtils>::m_w)
-      .def("__repr__",
-           [](const TinyQuaternion<float, FloatUtils> &q) {
-             return "[" + std::to_string(q.m_x) + " " + std::to_string(q.m_y) +
-                    " " + std::to_string(q.m_z) + " " + std::to_string(q.m_w) +
-                    "]";
-           })
-      .def("__getitem__", [](const TinyQuaternion<float, FloatUtils> &a,
-                             int i) { return a[i]; })
-      .def("__setitem__", [](TinyQuaternion<float, FloatUtils> &a, int i,
-                             float v) { a[i] = v; });
     py::enum_<EnumSphereLevelOfDetail>(m, "EnumSphereLevelOfDetail")
         .value("SPHERE_LOD_POINT_SPRITE", SPHERE_LOD_POINT_SPRITE, "SPHERE_LOD_POINT_SPRITE")
         .value("SPHERE_LOD_LOW", SPHERE_LOD_LOW, "SPHERE_LOD_LOW")

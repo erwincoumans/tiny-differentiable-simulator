@@ -111,7 +111,7 @@ if [[ "${1:-}" == --build ]]; then
     touch "$nvrtc_dir/.complete"
   fi
   nvrtc=$(find "$nvrtc_dir/nvidia" -name 'libnvrtc.so.*' ! -name '*builtins*' | sort | tail -1)
-  g++ -std=c++17 -O2 -I/work/src/src /work/src/src/visualizer/opengl/tools/tiny_path_tracer_cubins.cpp \
+  g++ -std=c++17 -O2 -I/work/src/src /work/src/src/visualizer/cuda/tools/tiny_path_tracer_cubins.cpp \
     -o /work/tiny_path_tracer_cubins -ldl
   cubins=/ccache/pathtracer-cubins/$NVRTC_VERSION
   mkdir -p "$cubins"
