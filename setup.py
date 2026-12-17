@@ -372,7 +372,14 @@ if os.environ.get("PYTINYDIFFSIM_REQUIRE_CUBINS") or os.path.exists(os.path.join
     install_requires.append('pytinydiffsim-cubins==' + VERSION + '; platform_system != "Darwin"')
 
 class BuildPy(build_py):
-    """Keep coop's NVRTC source next to its code generator in installed wheels."""
+    """Keep coop's NVRTC source next to its code generator in installed wheels, and leave tds_bake's unit tests
+    (test_*.py) out of them: they stay in the source tree and the sdist (python -m tds_bake.test_... from there)."""
+    def find_package_modules(self, package, package_dir):
+        modules = super().find_package_modules(package, package_dir)
+        if package == "tds_bake":
+            modules = [m for m in modules if not m[1].startswith("test_")]
+        return modules
+
     def run(self):
         super().run()
         dest = os.path.join(self.build_lib, "tds_bake", "coop")
