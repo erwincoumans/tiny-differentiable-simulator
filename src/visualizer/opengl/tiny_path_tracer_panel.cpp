@@ -285,6 +285,7 @@ void settings_page(TinyPathTracerPanel::State& st, TinyGLInstancingRenderer& ren
     tip("Bounce light brighter than this (as a white surface's radiance) is scaled down to it. 0: no clamp.");
   }
   if (ImGui::CollapsingHeader("anti-aliasing")) {
+    ImGui::Checkbox("TAA", &t.taa);
     ImGui::SliderFloat("TAA blend", &t.taa_blend, 0.01f, 1.f, "%.3f", ImGuiSliderFlags_Logarithmic);
     tip("The share of a new frame in TAA's history: less is smoother, and ghosts more.");
     ImGui::SliderFloat("TAA clamp (sigma)", &t.taa_clamp, 0.25f, 8.f, "%.2f");
@@ -296,6 +297,7 @@ void settings_page(TinyPathTracerPanel::State& st, TinyGLInstancingRenderer& ren
   if (ImGui::CollapsingHeader("lights and paths")) {
     ImGui::SliderFloat("sun", &t.sun_scale, 0.f, 10.f, "%.2f");
     ImGui::SliderFloat("sky", &t.sky_scale, 0.f, 10.f, "%.2f");
+    ImGui::SliderFloat("environment rotation", &t.environment_rotation, -180.f, 180.f, "%.1f deg");
     ImGui::SliderFloat("lamp", &t.lamp_scale, 0.f, 10.f, "%.2f");
     ImGui::SliderInt("metal, glass bounces", &t.specular_bounces, 1, 16);
     ImGui::SliderInt("coat samples", &t.coat_samples, 1, 8);
@@ -304,6 +306,8 @@ void settings_page(TinyPathTracerPanel::State& st, TinyGLInstancingRenderer& ren
   if (ImGui::Button("defaults")) {
     t.converge = true;
     t.converge_after = 0.5f;
+    t.taa = true;
+    t.environment_rotation = 0.f;
     t.taa_blend = 0.1f;
     t.taa_clamp = 1.25f;
     t.taau_sharpness = 4.5f;

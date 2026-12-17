@@ -81,6 +81,17 @@ enum TinyPathTracerView {
   TINY_PT_VIEW_COUNT
 };
 
+// Optional glTF shading inputs. Tangents use glTF's xyz and handedness.
+// The film is a linear RGB Fresnel curve sampled uniformly in cos(theta).
+struct TinyPathTracerSurface {
+  int normal_texture{-1}, roughness_texture{-1};
+  float normal_scale{1.f}, roughness{1.f};
+  float anisotropy{0.f}, rotation{0.f};  // radians in tangent space
+  float absorption[3]{};  // Beer-Lambert coefficients per world unit
+  bool single_sided_emission{false};
+  std::vector<float> tangents, film;
+};
+
 // Host data is borrowed during a headless frame. Interactive renderers
 // supply their own buffer handles instead.
 struct TinyPathTracerShapeDesc {
@@ -100,6 +111,8 @@ struct TinyPathTracerShapeDesc {
   float coat{0.f};       // Lambertian: a glossy coat's reflectance facing it
   float coat_fuzz{0.f};  // and the fuzz of its reflections
   float coat_grazing{1.f};  // its reflectance at grazing angles
+  std::shared_ptr<const TinyPathTracerSurface> surface;
+  int surface_version{0};
 };
 
 struct TinyPathTracerTextureDesc {
@@ -189,6 +202,7 @@ class TinyPathTracer {
   // more noise). Temporal upscaling (scale < 1): how sharply the samples are
   // weighed by their distance to an output pixel's centre (a Gaussian,
   // exp(-sharpness d^2), d in output pixels), and the least share of a frame.
+  bool taa{true};
   float taa_blend{0.1f};
   float taa_clamp{1.25f};
   float taau_sharpness{4.5f};
@@ -220,6 +234,7 @@ class TinyPathTracer {
   // scales of the sun's, the sky's and the lamp's light
   float sun_scale{1.f};
   float sky_scale{1.f};
+  float environment_rotation{0.f};  // degrees around the up axis
   float lamp_scale{1.f};
   // TinyPathTracerView: the image, or one of the buffers behind it
   int view{TINY_PT_VIEW_IMAGE};
@@ -228,6 +243,10 @@ class TinyPathTracer {
   // linear RGB, a sun's radiance is what a white surface facing it reflects.
   void set_sky(const ::TINY::TinyVector3f& zenith, const ::TINY::TinyVector3f& horizon,
                const ::TINY::TinyVector3f& ground);
+  // Equirectangular, scene-linear RGB, top row at the zenith. Like shapes,
+  // maps are registered once. set_sky switches back to the gradient.
+  int register_environment(const float* rgb, int width, int height);
+  void set_environment(int index);
   // The sun's disc, which mirrors, glass and coats show, is disk_scale times
   // its radiance (1 / sin^2 of its angle: the radiance of a sphere light that
   // far away, that lights as it does).

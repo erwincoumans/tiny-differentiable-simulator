@@ -218,6 +218,9 @@ struct TinyPathTracer::Impl {
 
   // lights
   PtLights lights{};
+  std::vector<PtTexture> environments;
+  std::vector<float> environment_pixels;
+  DeviceBuffer env_buf;
   bool default_lights{true};
   float default_sun{1.f}, default_sky{1.f};
   bool background_on{false};
@@ -236,7 +239,7 @@ struct TinyPathTracer::Impl {
   std::vector<int> mesh_shapes;  // the shapes with a BVH
   DeviceBuffer shapes_buf, inst_shape, tri_vertices;
   DeviceBuffer blas_child, blas_box, blas_prim, blas_parent, blas_flags, blas_leaves, blas_node;
-  DeviceBuffer texels, textures, srgb_lut;
+  DeviceBuffer texels, textures, srgb_lut, surface_data;
   // Cached RGBA8 texels, keyed by texture id and version.
   struct CachedTexture {
     int version;
@@ -315,7 +318,7 @@ struct TinyPathTracer::Impl {
   DeviceBuffer moving_buf, moving_count;
   bool track_moving{true};
   unsigned long long* still_host{nullptr};
-  std::array<float, 20> last_knobs{};
+  std::array<float, 21> last_knobs{};
   bool have_knobs{false};
   double frame_period{1.0 / 60.0};
   std::chrono::steady_clock::time_point last_trace{};
@@ -723,9 +726,16 @@ struct TinyPathTracer::Impl {
     for (const auto& s : sc.shapes) {
       sig.insert(sig.end(), {s.vertex_offset, s.num_vertices, (long long)s.index_buffer, s.num_indices,
                              s.primitive_type, s.texture, s.instance_offset, s.num_instances, s.sphere ? 1 : 0});
-      if (s.texture >= 0 && s.texture < int(sc.textures.size())) {
-        sig.push_back(sc.textures[s.texture].version);
-        sig.push_back(sc.textures[s.texture].texture_id);
+      sig.push_back(s.surface_version);
+      const auto texture_version = [&](int index) {
+        if (index < 0 || index >= int(sc.textures.size())) return;
+        sig.push_back(sc.textures[index].version);
+        sig.push_back(sc.textures[index].texture_id);
+      };
+      texture_version(s.texture);
+      if (s.surface) {
+        texture_version(s.surface->normal_texture);
+        texture_version(s.surface->roughness_texture);
       }
     }
     std::vector<float> mats;
@@ -760,6 +770,7 @@ struct TinyPathTracer::Impl {
     std::vector<int> tris;
     std::vector<int> leaves;
     std::vector<int> index_buffer;
+    std::vector<float> extra;
     int nodes = 0;
     for (size_t i = 0; i < sc.shapes.size(); ++i) {
       const TinyPathTracerShapeDesc& d = sc.shapes[i];
@@ -774,6 +785,31 @@ struct TinyPathTracer::Impl {
       s.coat = d.material == TINY_MATERIAL_LAMBERTIAN ? d.coat : 0.f;
       s.coat_fuzz = d.coat_fuzz;
       s.coat_grazing = d.coat_grazing;
+      s.normal_texture = s.roughness_texture = s.tangent_offset = -1;
+      s.roughness = -1.f;
+      if (d.surface) {
+        const auto& m = *d.surface;
+        if (m.normal_texture >= int(sc.textures.size()) || m.roughness_texture >= int(sc.textures.size()))
+          throw std::out_of_range("Surface texture index");
+        s.normal_texture = m.normal_texture;
+        s.normal_scale = m.normal_scale;
+        s.roughness_texture = m.roughness_texture;
+        s.roughness = m.roughness;
+        s.anisotropy = m.anisotropy;
+        s.tangent_cos = std::cos(m.rotation);
+        s.tangent_sin = std::sin(m.rotation);
+        s.single_sided_emission = m.single_sided_emission;
+        std::copy_n(m.absorption, 3, s.absorption);
+        if (!m.tangents.empty()) {
+          if (m.tangents.size() != size_t(d.num_vertices) * 4)
+            throw std::invalid_argument("Tangent count must match vertex count");
+          s.tangent_offset = int(extra.size());
+          extra.insert(extra.end(), m.tangents.begin(), m.tangents.end());
+        }
+        s.film_offset = int(extra.size());
+        s.film_size = int(m.film.size() / 3);
+        extra.insert(extra.end(), m.film.begin(), m.film.end());
+      }
       if (d.num_instances <= 0) continue;  // nothing draws it: no BVH, no texture
       if (d.sphere) {
         s.kind = 1;
@@ -805,6 +841,7 @@ struct TinyPathTracer::Impl {
     total_tris = int(tris.size() / 3);
     total_nodes = nodes;
     num_leaves = int(leaves.size());
+    upload(surface_data, extra.data(), extra.size() * sizeof(float));
     upload(tri_vertices, tris.data(), tris.size() * 4);
     upload(blas_leaves, leaves.data(), leaves.size() * 4);
     const size_t n_nodes = size_t(std::max(nodes, 1));
@@ -833,7 +870,10 @@ struct TinyPathTracer::Impl {
     std::vector<PtTexture> tex_table(std::max<size_t>(sc.textures.size(), 1), PtTexture{0, 0, 0, 1});
     std::vector<char> used(sc.textures.size(), 0);
     for (const auto& s : shapes) {
-      if (s.kind >= 0 && s.texture >= 0 && s.texture < int(used.size())) used[s.texture] = 1;
+      if (s.kind >= 0) {
+        for (int index : {s.texture, s.normal_texture, s.roughness_texture})
+          if (index >= 0) used[index] = 1;
+      }
     }
     struct Wanted {
       size_t i;
@@ -1319,11 +1359,11 @@ struct TinyPathTracer::Impl {
 
   // the settings that change the traced image (not the exposure, the
   // tonemapping or the view, which come after the averaging)
-  static std::array<float, 20> knobs(const TinyPathTracer& t) {
+  static std::array<float, 21> knobs(const TinyPathTracer& t) {
     return {t.denoise ? 1.f : 0.f, t.firefly_clamp, t.taa_blend, t.taa_clamp, t.taau_sharpness, t.taau_floor,
             t.history_frames, t.spec_history_frames, float(t.specular_bounces), float(t.denoise_passes),
             t.sun_scale, t.sky_scale, t.lamp_scale, t.converge ? 1.f : 0.f, t.converge_after, t.scale,
-            t.history_clamp, float(t.moving_history), float(t.coat_samples)};
+            t.history_clamp, float(t.moving_history), float(t.coat_samples), float(t.taa), t.environment_rotation};
   }
 
   void trace(PtScene& scene, PtScene* wscene, const TinyPathTracerScene& sc, int width, int height, int output_width,
@@ -1399,7 +1439,7 @@ struct TinyPathTracer::Impl {
       }
       last_trace = now;
       have_last_trace = true;
-      const std::array<float, 20> k = knobs(settings);
+      const auto k = knobs(settings);
       const bool knobs_changed = !have_knobs || k != last_knobs;
       last_knobs = k;
       have_knobs = true;
@@ -1414,8 +1454,9 @@ struct TinyPathTracer::Impl {
                              ? int(std::ceil(std::max(settings.converge_after, 0.f) / std::max(frame_period, 1e-4)))
                              : -1;
     }
-    f.jitter_x = halton(frame_idx % 16 + 1, 2);
-    f.jitter_y = halton(frame_idx % 16 + 1, 3);
+    f.taa = settings.taa;
+    f.jitter_x = f.taa ? halton(frame_idx % 16 + 1, 2) : 0.5f;
+    f.jitter_y = f.taa ? halton(frame_idx % 16 + 1, 3) : 0.5f;
     const long long pixels = (long long)w * h;
     const int tile = sharc_tile(w, h, out_w);
     const int tw = (w + tile - 1) / tile, th = (h + tile - 1) / tile;
@@ -1425,6 +1466,8 @@ struct TinyPathTracer::Impl {
     f.tile_y0 = 0;
     f.tile_y1 = th;
     PtLights L = lights;
+    L.env_scale = settings.sky_scale;
+    L.env_rotation = settings.environment_rotation / 360.f;
     for (int a = 0; a < 3; ++a) {
       L.sun_radiance[a] *= settings.sun_scale;
       L.sun_disk[a] *= settings.sun_scale;
@@ -1441,6 +1484,8 @@ struct TinyPathTracer::Impl {
       std::vector<PtLook> looks = light_sets;
       for (PtLook& look : looks) {
         PtLights& l = look.lights;
+        l.env_scale = L.env_scale;
+        l.env_rotation = L.env_rotation;
         for (int a = 0; a < 3; ++a) {
           l.sun_radiance[a] *= settings.sun_scale;
           l.sun_disk[a] *= settings.sun_scale;
@@ -1682,6 +1727,8 @@ struct TinyPathTracer::Impl {
     mirror_buffer(wk.blas_leaves, blas_leaves);
     mirror_buffer(wk.texels, texels);
     mirror_buffer(wk.textures, textures);
+    if (env_buf.bytes) mirror_buffer(wk.env_buf, env_buf);
+    if (surface_data.bytes) mirror_buffer(wk.surface_data, surface_data);
     if (tri_light_ids.bytes) mirror_buffer(wk.tri_light_ids, tri_light_ids);
     const size_t n_nodes = size_t(std::max(total_nodes, 1));
     const CudaDriver& d = *wk.driver;
@@ -1750,6 +1797,8 @@ struct TinyPathTracer::Impl {
     scene.texels = texels.as<unsigned>();
     scene.textures = textures.as<PtTexture>();
     scene.srgb_lut = srgb_lut.as<float>();
+    scene.environments = env_buf.as<float>();
+    scene.surface_data = surface_data.as<float>();
     scene.num_instances = num_instances;
     scene.eps_abs = 1e-4f;
     scene.eps_rel = 2e-6f;
@@ -1844,6 +1893,10 @@ struct TinyPathTracer::Impl {
     const int width = std::max(1, int(std::lround(vp[2] * scale)));
     const int height = std::max(1, int(std::lround(vp[3] * scale)));
     update_lights(sc.up_axis);
+    if (environment_pixels.size() * sizeof(float) > env_buf.bytes) {
+      upload(env_buf, environment_pixels.data(), environment_pixels.size() * sizeof(float));
+      ++static_version;
+    }
     const bool rebuilt = update_scene(sc, io);
     setup_worker(settings.second_device);
     track_moving = settings.moving_history > 0;
@@ -1852,6 +1905,10 @@ struct TinyPathTracer::Impl {
     if (tiled) set_tiles(*vt, vp[2], vp[3], vp[0], vp[1]);
 
     const size_t inst_bytes = size_t(num_instances) * 16;
+    // CUDA reads the instance arrays as float4. A headless mesh has 9 floats
+    // per vertex, so its end need not be 16-byte aligned. GL supplies its own offset.
+    const long long inst_offset = io ? sc.vertex_bytes : (sc.vertex_bytes + 15) & ~15LL;
+    const size_t buffer_bytes = size_t(inst_offset) + 4 * inst_bytes;
     CUdeviceptr base = 0;
     size_t size = 0;
     bool vertices_dirty = io || rebuilt || sc.vertex_version != vertex_version;
@@ -1861,7 +1918,7 @@ struct TinyPathTracer::Impl {
     } else {
       // Meshes stay resident. Only the four instance arrays need refreshing
       // when articulated objects move. No window or graphics buffer exists.
-      size = size_t(sc.vertex_bytes) + 4 * inst_bytes;
+      size = buffer_bytes;
       if (size > vbo_copy.bytes) vertices_dirty = instances_dirty = true;
       vbo_copy.reserve(*driver, size);
       base = vbo_copy.ptr;
@@ -1873,20 +1930,20 @@ struct TinyPathTracer::Impl {
       vertex_version = sc.vertex_version;
       instance_version = sc.instance_version;
       if (instances_dirty && inst_bytes) {
-        driver->check(driver->cuMemcpyHtoDAsync(base + sc.vertex_bytes, sc.instances, 4 * inst_bytes, stream),
+        driver->check(driver->cuMemcpyHtoDAsync(base + inst_offset, sc.instances, 4 * inst_bytes, stream),
                       "cuMemcpyHtoD(instances)");
       }
     }
     Impl* wk = tiled ? nullptr : worker.get();
     try {
-      if (size_t(sc.vertex_bytes) + 4 * inst_bytes > size) {
+      if (buffer_bytes > size) {
         throw std::runtime_error("the renderer's vertex buffer is smaller than its instances need");
       }
       // (the vertices in use: the buffer has room for more)
       long long used = 0;
       for (const auto& d : sc.shapes) used = std::max(used, (long long)(d.vertex_offset + d.num_vertices) * 36);
       used = std::min(used, (long long)sc.vertex_bytes);
-      hash_scene(base, used, sc.vertex_bytes, inst_bytes, vertices_dirty, instances_dirty);
+      hash_scene(base, used, inst_offset, inst_bytes, vertices_dirty, instances_dirty);
       bool refit = vertices_dirty;
       PtScene wscene{};
       if (wk) {
@@ -1899,26 +1956,25 @@ struct TinyPathTracer::Impl {
           worker_cache_epoch = cache_epoch;
         }
         if (worker_static_version != static_version) mirror_static();
-        const size_t need = size_t(sc.vertex_bytes) + 4 * inst_bytes;
         const CUdeviceptr before = wk->vbo_copy.ptr;
-        wk->vbo_copy.reserve(*wk->driver, need);
+        wk->vbo_copy.reserve(*wk->driver, buffer_bytes);
         refit = (io ? vertices_changed() : vertices_dirty) || wk->vbo_copy.ptr != before || !wk->blas_built;
         if (refit) peer_copy(wk->vbo_copy.ptr, *wk->driver, base, *driver, size_t(used));
-        peer_copy(wk->vbo_copy.ptr + CUdeviceptr(sc.vertex_bytes), *wk->driver, base + CUdeviceptr(sc.vertex_bytes),
+        peer_copy(wk->vbo_copy.ptr + CUdeviceptr(inst_offset), *wk->driver, base + CUdeviceptr(inst_offset),
                   *driver, 4 * inst_bytes);
         record(ev_scene);
         wk->wait(ev_scene);
-        wscene = wk->prepare_scene(wk->vbo_copy.ptr, sc.vertex_bytes, refit);
+        wscene = wk->prepare_scene(wk->vbo_copy.ptr, inst_offset, refit);
       } else {
         vertex_hash_known = false;
       }
-      PtScene scene = prepare_scene(base, sc.vertex_bytes, refit);
+      PtScene scene = prepare_scene(base, inst_offset, refit);
       trace(scene, wk ? &wscene : nullptr, sc, width, height, vp[2], vp[3], settings.tonemap, settings.exposure,
             settings.denoise,
             settings.firefly_clamp, settings);
-      finish_instances(base, sc.vertex_bytes);
+      finish_instances(base, inst_offset);
       if (wk) {
-        wk->finish_instances(wk->vbo_copy.ptr, sc.vertex_bytes);
+        wk->finish_instances(wk->vbo_copy.ptr, inst_offset);
         wk->record(wk->ev_end);
       }
     } catch (...) {
@@ -1986,6 +2042,24 @@ void TinyPathTracer::set_sky(const ::TINY::TinyVector3f& zenith, const ::TINY::T
   copy3(impl_->lights.sky_zenith, zenith);
   copy3(impl_->lights.sky_horizon, horizon);
   copy3(impl_->lights.sky_ground, ground);
+  impl_->lights.environment = {};
+  impl_->reset();
+}
+
+int TinyPathTracer::register_environment(const float* rgb, int width, int height) {
+  auto& m = *impl_;
+  const size_t count = size_t(width) * height;
+  if (!rgb || width < 1 || height < 1 || count + m.environment_pixels.size() / 3 > 0x7fffffff)
+    throw std::invalid_argument("Invalid environment dimensions");
+  m.environments.push_back({int(m.environment_pixels.size() / 3), width, height, 1});
+  m.environment_pixels.insert(m.environment_pixels.end(), rgb, rgb + 3 * count);
+  return int(m.environments.size()) - 1;
+}
+
+void TinyPathTracer::set_environment(int index) {
+  const PtTexture& env = impl_->environments.at(index);
+  impl_->custom_lights();
+  impl_->lights.environment = env;
   impl_->reset();
 }
 

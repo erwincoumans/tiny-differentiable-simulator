@@ -124,10 +124,11 @@ Both use the same camera, OBJ loader, materials, lighting, denoiser and kernels.
 Use `pytinypathtracer` for a compute node. No OpenGL, EGL, display server,
 graphics context or graphics development headers are required. Pick a visible
 CUDA device with `--cuda-device`. With one GPU assigned to a job, the index
-inside the job is normally 0. The following command uses bundled models.
+inside the job is normally 0. This example downloads Cornell Box 2026 on first
+use. A standard installation includes Pillow and OpenEXR.
 
 ```sh
-python python/examples/pathtracer_demo.py cornell_vehicles --headless 32 --cuda-device 0 --save frame.png
+python python/examples/pathtracer_demo.py cornell2026 --headless 32 --cuda-device 0 --save frame.png
 ```
 
 With the source checkout, build just the Python renderer with a C++17
@@ -197,21 +198,51 @@ app.renderer.set_shape_material(sphere, p.MATERIAL_GLASS, 1.5)
 app.renderer.path_tracer.set_lamp(corner, edge_u, edge_v, radiance)
 ```
 
-To try it on Linux with an NVIDIA GPU, from a wheel that `./build_manylinux_wheels.sh` builds:
+To try it on Linux with an NVIDIA GPU, install from PyPI or use a wheel built by `./build_manylinux_wheels.sh`.
 
 ```sh
-pip install "pytinydiffsim-<version>-cp313-...whl[cuda,examples]"   # cuda: NVRTC, if no CUDA toolkit
-tinyopengl3-pathtracer              # casual-effects.com models (downloaded on first use) and a menu
+pip install pytinydiffsim
+tinyopengl3-pathtracer              # Cornell Box 2026 and a menu of scenes
+tinyopengl3-tour tour.mp4           # offline 4K60 recording with FFmpeg
 pytinydiffsim-examples              # all of python/examples: python -m pytinydiffsim_examples.<name>
 ```
 
 `examples/opengl_pathtracer_cornell.cpp` is a C++ example, without Python.
 `python/examples/pathtracer_demo.py` is a viewer with free flight
-(WASD/QE, mouse) and a menu of scenes: models from Morgan McGuire's Computer
-Graphics Archive (the cube, the Cornell box, Crytek Sponza, the Mori knob, the
-fireplace room, the living room, Amazon Lumberyard's Bistro), downloaded on
-first use into `~/.cache/tinyopengl3/casual-effects` (Bistro: 1.4 GB), and the
-Cornell box with vehicles from `data/cornell`.
+(WASD/QE, mouse) and a menu of ten scenes. It includes the procedural hotel,
+atrium and chess set, Cornell Box 2026 and six models from Morgan McGuire's
+Computer Graphics Archive. The archive models download on first use into
+`~/.cache/tinyopengl3/casual-effects`. Bistro is 1.4 GB.
+
+The viewer starts at the front camera of
+[Jakub Boksansky's Cornell Box 2026](https://boksajak.github.io/blog/CornellBox2026)
+(CC0). The first run downloads the glTF and studio EXR to
+`~/.cache/tinyopengl3/casual-effects/cornell2026`. Set `TINY_CASUAL_EFFECTS_DIR`
+to change the parent cache directory. Subsequent runs work offline.
+Press **8** to return to Cornell 2026 or **1** for the classic Cornell box.
+The studio EXR lights the scene alongside the pendant. The demo reads tangent-space
+normal maps, roughness maps, glass absorption and the titanium's anisotropic GGX
+reflections with a constant-thickness iridescent coating.
+
+Press **F** for the next glTF camera, **R** to return to it and **Y** to toggle
+temporal anti-aliasing. Use **WASD** and **Q/E** to fly and left-drag to look around.
+**T** switches between half, three-quarter and full tracing resolution.
+The viewer pauses tracing after 60 seconds without a view change. Use
+`--idle SECONDS` to set the delay or `--idle 0` to keep tracing continuously.
+The `--compare` option caches the selected 1920×1080 reference under
+`cornell2026/references` and reports RGB mean absolute error and PSNR on the
+displayed bytes. Choose `front`, `wide`, `detail` or `caustics` with `--camera`.
+
+```sh
+python python/examples/pathtracer_demo.py cornell2026 --camera detail --scale 1 --headless 192 --compare --save detail.png
+python python/examples/pathtracer_demo.py cornell2026 --width 3840 --height 2160 --scale 1 --headless 512 --save front-4k.png
+```
+
+Record a 76-second tour with `tinyopengl3-tour tour.mp4` or run
+`python python/examples/pathtracer_tour.py tour.mp4` from source. The camera
+rests for 10 seconds at each of the four glTF views. The recording needs FFmpeg
+on your PATH. It uses H.264 NVENC by default. Use `--encoder libx264` for CPU
+encoding or `--devices 0 1` to render different parts on two CUDA devices.
 
 Without a CUDA toolkit, `pip install nvidia-cuda-nvrtc-cu12` (the `cuda`
 extra) provides NVRTC, which pytinyopengl3 then finds by itself. When NVRTC

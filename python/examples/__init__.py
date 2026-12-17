@@ -2,7 +2,8 @@
 
     python -m pytinydiffsim_examples                       # the examples, and what each needs
     python -m pytinydiffsim_examples.pathtracer_demo       # one of them
-    tinyopengl3-pathtracer                                 # the path tracer's viewer (casual-effects.com models)
+    tinyopengl3-pathtracer                                 # Cornell Box 2026 and the other scenes
+    tinyopengl3-tour tour.mp4                              # record the 4K Cornell camera tour with FFmpeg
 
 They also run as scripts from a checkout (cd python/examples; python render_gl.py). Data files come from the
 checkout's data folder or, installed, from pytinydiffsim_data (tds_data.py).

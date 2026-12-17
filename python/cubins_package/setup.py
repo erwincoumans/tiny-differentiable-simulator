@@ -19,6 +19,7 @@ setup(
     long_description="The CUDA kernels of pytinyopengl3's path tracer (pytinydiffsim), compiled ahead of time for "
                      "each GPU architecture of CUDA 13 (cubins), which pytinyopengl3 loads instead of compiling "
                      "them with NVRTC. They need an NVIDIA driver for CUDA 13 or later.",
+    long_description_content_type="text/plain",
     url="https://github.com/google-research/tiny-differentiable-simulator",
     author="Eric Heiden, David Millard, Erwin Coumans",
     license="Apache License 2.0",

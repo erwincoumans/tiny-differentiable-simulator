@@ -30,6 +30,12 @@ struct PtShape {
   float coat;
   float coat_fuzz;
   float coat_grazing;  // its reflectance at grazing angles (Schlick's F90)
+  int normal_texture, roughness_texture;
+  float normal_scale, roughness;  // negative roughness selects the original materials
+  int tangent_offset, film_offset, film_size;  // offsets in surface_data, in floats
+  float anisotropy, tangent_cos, tangent_sin;
+  float absorption[3];
+  int single_sided_emission;
 };
 
 struct PtTexture {
@@ -63,6 +69,8 @@ struct PtScene {
   const unsigned int* texels;
   const PtTexture* textures;
   const float* srgb_lut;
+  const float* environments;
+  const float* surface_data;
   const float* tri_lights;
   const float* tri_light_cdf;
   int num_instances;
@@ -81,6 +89,9 @@ struct PtLights {
   float sky_zenith[3];
   float sky_horizon[3];
   float sky_ground[3];
+  PtTexture environment;
+  float env_rotation;
+  float env_scale;
   int sun_on;
   float sun_dir[3];
   float sun_cos;
@@ -143,6 +154,7 @@ struct PtFrame {
   // the SHARC tiles' size: one cache path a tile, about kSharcPaths a frame
   int sharc_tile;
   // TinyPathTracer's settings (see tiny_path_tracer.h)
+  int taa;
   float taa_blend;       // the share of a new frame in TAA's history, when still
   float taa_clamp;       // TAA's clamp: mean +- this many sigmas of the 3x3 neighbourhood
   float taau_sharpness;  // temporal upscaling's Gaussian, in output pixels

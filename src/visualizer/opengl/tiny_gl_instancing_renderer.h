@@ -49,6 +49,7 @@ enum {
 
 class TinyPathTracer;
 struct TinyPathTracerScene;
+struct TinyPathTracerSurface;
 
 class TinyGLInstancingRenderer : public TinyShapeRenderer {
   std::vector<struct b3GraphicsInstance*> m_graphicsInstances;
@@ -293,6 +294,7 @@ class TinyGLInstancingRenderer : public TinyShapeRenderer {
   // angles (1 for a smooth dielectric; less: subtler), and the fuzz of its
   // reflections (as metal's)
   void set_shape_coat(int shapeIndex, float reflectance, float fuzz, float grazing = 1.f);
+  void set_shape_surface(int shapeIndex, const TinyPathTracerSurface& surface);
   // traces the shape as pytinyopengl3's unit sphere (radius 0.5) instead of
   // its triangles; register_graphics_unit_sphere_shape() sets it
   void set_shape_sphere(int shapeIndex, bool sphere);

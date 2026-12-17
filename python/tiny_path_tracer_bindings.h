@@ -165,6 +165,13 @@ if not _os.environ.get("TDS_NVRTC_LIBRARY"):
                      "low-discrepancy sequence over the frames")
       .def_readwrite("sun_scale", &TinyPathTracer::sun_scale)
       .def_readwrite("sky_scale", &TinyPathTracer::sky_scale)
+      .def_readwrite("taa", &TinyPathTracer::taa)
+      .def_readwrite("environment_rotation", &TinyPathTracer::environment_rotation)
+      .def("register_environment", [](TinyPathTracer& t, py::array_t<float, py::array::c_style | py::array::forcecast> rgb) {
+        if (rgb.ndim() != 3 || rgb.shape(2) != 3) throw std::invalid_argument("Expected H x W x 3 linear RGB");
+        return t.register_environment(rgb.data(), int(rgb.shape(1)), int(rgb.shape(0)));
+      }, "Register a linear RGB lat-long map, top row first. Returns its index.")
+      .def("set_environment", &TinyPathTracer::set_environment)
       .def_readwrite("lamp_scale", &TinyPathTracer::lamp_scale)
       .def_readwrite("view", &TinyPathTracer::view, "VIEW_IMAGE, or a buffer: VIEW_ALBEDO, VIEW_NORMAL, ...")
       .def_property_readonly("cuda_device", &TinyPathTracer::cuda_device)
@@ -271,6 +278,34 @@ void bind_path_tracer_renderer(py::class_<Renderer>& renderer_type) {
          py::arg("emission") = std::array<float, 3>{0.f, 0.f, 0.f},
          "the path tracer's material of a shape: MATERIAL_LAMBERTIAN, _METAL (param: fuzz), _GLASS (param: index "
          "of refraction) or _EMISSIVE (emission: radiance)")
+    .def("set_shape_surface", [](Renderer& r, int shape, int normal, float scale, int map, float roughness,
+                                py::object tangents, float anisotropy, float rotation, py::object film,
+                                std::array<float, 3> absorption, bool single_sided_emission) {
+        TinyPathTracerSurface m;
+        m.normal_texture = normal;
+        m.normal_scale = scale;
+        m.roughness_texture = map;
+        m.roughness = roughness;
+        m.anisotropy = anisotropy;
+        m.rotation = rotation;
+        std::copy(absorption.begin(), absorption.end(), m.absorption);
+        m.single_sided_emission = single_sided_emission;
+        auto read = [](py::object obj, int cols, std::vector<float>& dst) {
+          if (obj.is_none()) return;
+          auto a = py::array_t<float, py::array::c_style | py::array::forcecast>::ensure(obj);
+          if (!a || a.ndim() != 2 || a.shape(1) != cols || a.shape(0) < 1)
+            throw std::invalid_argument("Expected N x 4 tangents or N x 3 film reflectance");
+          dst.assign(a.data(), a.data() + a.size());
+        };
+        read(tangents, 4, m.tangents);
+        read(film, 3, m.film);
+        if ((normal >= 0 || anisotropy != 0.f) && m.tangents.empty())
+          throw std::invalid_argument("Normal maps and anisotropy require tangents");
+        r.set_shape_surface(shape, m);
+      }, py::arg("shape"), py::arg("normal_texture") = -1, py::arg("normal_scale") = 1.f,
+         py::arg("roughness_texture") = -1, py::arg("roughness") = 1.f, py::arg("tangents") = py::none(),
+         py::arg("anisotropy") = 0.f, py::arg("rotation") = 0.f, py::arg("film") = py::none(),
+         py::arg("absorption") = std::array<float, 3>{}, py::arg("single_sided_emission") = false)
     .def("set_shape_coat", &Renderer::set_shape_coat, py::arg("shape"), py::arg("reflectance"),
          py::arg("fuzz") = 0.f, py::arg("grazing") = 1.f,
          "a glossy coat on a MATERIAL_LAMBERTIAN shape, for the path tracer (varnish, lacquer, a dielectric's own "

@@ -87,6 +87,14 @@ void TinyHeadlessRenderer::set_shape_material(int shape, int material, float par
   d.param = param;
   for (int i = 0; i < 3; ++i) d.emission[i] = emission[i];
 }
+void TinyHeadlessRenderer::set_shape_surface(int shape, const TinyPathTracerSurface& surface) {
+  auto& d = scene_.shapes.at(shape);
+  if (!surface.tangents.empty() && surface.tangents.size() != size_t(d.num_vertices) * 4)
+    throw std::invalid_argument("Expected one tangent per vertex");
+  d.surface = std::make_shared<TinyPathTracerSurface>(surface);
+  ++d.surface_version;
+}
+
 void TinyHeadlessRenderer::set_shape_coat(int shape, float reflectance, float fuzz, float grazing) {
   auto& d = scene_.shapes.at(shape);
   d.coat = reflectance;

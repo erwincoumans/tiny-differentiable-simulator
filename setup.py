@@ -363,8 +363,8 @@ if os.environ.get("TDS_HEADLESS_ONLY") == "1":
 else:
     extensions.extend([pytinyopengl3_ext, headless_ext])
 
-VERSION = '0.9.18'
-install_requires = ['numpy']
+VERSION = '0.9.19'
+install_requires = ['numpy', 'pillow', 'OpenEXR>=3.3']
 # The path tracer's cubins (see above): the release wheels require them ($PYTINYDIFFSIM_REQUIRE_CUBINS), and so do
 # builds from the sdist (which has a PKG-INFO), whose kernels are those of its version's cubins. Not on macOS, which
 # has no CUDA.
@@ -393,8 +393,14 @@ setup(
     version=VERSION,
     description=
     'Tiny Differentiable Physics Library for Robotics Simulation and Reinforcement Learning',
-    long_description=
-    'Tiny Differentiable Physics Library for Robotics Simulation and Reinforcement Learning',
+    long_description=(
+        "Tiny Differentiable Physics Library for Robotics Simulation and Reinforcement Learning.\n\n"
+        "Run tinyopengl3-pathtracer on an NVIDIA GPU to explore Cornell Box 2026. "
+        "The viewer downloads the glTF and HDR environment on first use and caches them for offline use. "
+        "Run tinyopengl3-tour tour.mp4 to record the four-camera 4K tour with FFmpeg.\n\n"
+        "Cornell Box 2026 by Jakub Boksansky (CC0)\nhttps://boksajak.github.io/blog/CornellBox2026"
+    ),
+    long_description_content_type="text/plain",
     url='https://github.com/google-research/tiny-differentiable-simulator',
     author='Eric Heiden, David Millard, Erwin Coumans',
     author_email='erwincoumans@google.com',
@@ -424,8 +430,10 @@ setup(
     py_modules=['pytinyopengl3_imgui', 'pytinyopengl3_nvrtc'],
     # cuda: NVRTC for pytinyopengl3's path tracer where no CUDA toolkit is installed (it also needs an NVIDIA
     # driver); the build itself needs no CUDA
+    # Keep the examples extra for existing install commands. The default
+    # Cornell Box 2026 viewer needs Pillow and OpenEXR on a plain install.
     extras_require={'imgui': ['imgui>=2.0,<3', 'PyOpenGL>=3.1'], 'cuda': ['nvidia-cuda-nvrtc-cu12'],
-                    'examples': ['pillow']},
+                    'examples': []},
     packages=[x for x in find_packages('python', exclude=['examples', 'examples.*'])] +
              ['pytinydiffsim_data', 'pytinydiffsim_examples'],
     package_data={'pytinydiffsim_data': need_files,
@@ -433,5 +441,6 @@ setup(
                                              'whole_body_control/*.pt']},
     entry_points={'console_scripts': [
         'tinyopengl3-pathtracer = pytinydiffsim_examples.pathtracer_demo:main',
+        'tinyopengl3-tour = pytinydiffsim_examples.pathtracer_tour:main',
         'pytinydiffsim-examples = pytinydiffsim_examples.__main__:main',
     ]})

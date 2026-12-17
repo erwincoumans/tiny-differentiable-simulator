@@ -71,6 +71,7 @@ struct caster2 {
 #endif  // B3_USE_GLFW
 #include "tiny_gl_instancing_renderer.h"
 #include "tiny_path_tracer.h"
+#include <stdexcept>
 
 #include <stdio.h>
 #include <string.h>
@@ -179,6 +180,8 @@ struct b3GraphicsInstance {
   float m_ptParam;
   float m_ptEmission[3];
   float m_ptCoat, m_ptCoatFuzz, m_ptCoatGrazing;
+  std::shared_ptr<const TinyPathTracerSurface> m_ptSurface;
+  int m_ptSurfaceVersion{0};
   bool m_ptSphere;
 
   b3GraphicsInstance()
@@ -3399,6 +3402,14 @@ void TinyGLInstancingRenderer::set_shape_coat(int shapeIndex, float reflectance,
   m_graphicsInstances[shapeIndex]->m_ptCoatGrazing = grazing;
 }
 
+void TinyGLInstancingRenderer::set_shape_surface(int shapeIndex, const TinyPathTracerSurface& surface) {
+  auto* g = m_graphicsInstances.at(shapeIndex);
+  if (!surface.tangents.empty() && surface.tangents.size() != size_t(g->m_numVertices) * 4)
+    throw std::invalid_argument("Expected one tangent per vertex");
+  g->m_ptSurface = std::make_shared<TinyPathTracerSurface>(surface);
+  ++g->m_ptSurfaceVersion;
+}
+
 void TinyGLInstancingRenderer::set_shape_sphere(int shapeIndex, bool sphere) {
   if (shapeIndex < 0 || shapeIndex >= int(m_graphicsInstances.size())) return;
   m_graphicsInstances[shapeIndex]->m_ptSphere = sphere;
@@ -3433,6 +3444,8 @@ void TinyGLInstancingRenderer::get_path_tracer_scene(TinyPathTracerScene& scene)
     d.coat = g->m_ptCoat;
     d.coat_fuzz = g->m_ptCoatFuzz;
     d.coat_grazing = g->m_ptCoatGrazing;
+    d.surface = g->m_ptSurface;
+    d.surface_version = g->m_ptSurfaceVersion;
   }
   scene.textures.resize(m_data->m_textureHandles.size());
   for (size_t i = 0; i < m_data->m_textureHandles.size(); ++i) {

@@ -4,9 +4,9 @@ import ast
 import os
 import sys
 
-# beyond pytinydiffsim, pytinyopengl3 and numpy (pip install "pytinydiffsim[examples]" adds Pillow)
+# Dependencies beyond the default installation
 NEEDS = {"meshcat": "meshcat", "pybullet": "pybullet", "pybullet_data": "pybullet", "pybullet_utils": "pybullet",
-         "torch": "torch", "warp": "warp-lang", "imgui": "imgui", "PIL": "pillow", "OpenGL": "PyOpenGL"}
+         "torch": "torch", "warp": "warp-lang", "imgui": "imgui", "OpenGL": "PyOpenGL"}
 
 
 def describe(path):
@@ -41,7 +41,7 @@ def main():
         doc, needs = describe(os.path.join(here, f))
         extra = f"   (needs {', '.join(needs)})" if needs else ""
         print(f"  {name:32s} {doc[:70]}{extra}")
-    print("\nThe path tracer: tinyopengl3-pathtracer (pathtracer_demo)")
+    print("\nRun tinyopengl3-pathtracer for the viewer or tinyopengl3-tour tour.mp4 to record with FFmpeg.")
     return 0
 
 

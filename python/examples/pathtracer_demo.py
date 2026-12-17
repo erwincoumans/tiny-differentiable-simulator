@@ -1,16 +1,18 @@
-"""Path-traced models from Morgan McGuire's Computer Graphics Archive (https://casual-effects.com/data).
+"""Explore Cornell Box 2026, procedural scenes and Morgan McGuire's Computer Graphics Archive.
 
 TinyPathTracer renders the archive models with pytinypathtracer headless or pytinyopengl3 in a window.
-Archive downloads are cached in $TINY_CASUAL_EFFECTS_DIR or ~/.cache/tinyopengl3/casual-effects.
+Downloads are cached in $TINY_CASUAL_EFFECTS_DIR or ~/.cache/tinyopengl3/casual-effects.
 The built-in atrium and hotel generate their geometry, material textures and lights locally; their textures are
 kept in $TINY_SCENE_CACHE or ~/.cache/tinyopengl3/scenes (made again when atrium_textures changes).
 
-    python pathtracer_demo.py                   # a window: the Cornell box, then the others from its panel (H)
+    python pathtracer_demo.py                   # Cornell Box 2026, then the others from its panel (H)
     python pathtracer_demo.py atrium            # the built-in marble atrium, framed at 16:9
     python pathtracer_demo.py hotel             # polished marble and a crystal sphere in the hotel lobby
     python pathtracer_demo.py sponza            # start with Crytek Sponza (78 MB download)
     python pathtracer_demo.py chess             # warp-optix's example_pathtracing scene (also key 0)
     python pathtracer_demo.py cornell --variant CornellBox-Original
+    python pathtracer_demo.py cornell2026      # Jakub Boksansky's slatted pendant scene (also key 8)
+    python pathtracer_demo.py cornell2026 --camera wide --scale 1 --headless 192 --save wide.png --compare
     python pathtracer_demo.py chess --headless 64 --cuda-device 1 --save chess.png
 
 Controls: H shows the panel (ImGui): the settings (the averaging, denoiser, anti-aliasing, lights, the buffers
@@ -19,6 +21,7 @@ Free flight: W / S forward and back, A / D left and right, Q / E down and up (Sh
 around, right-drag pans (the wheel does nothing). V: denoiser on/off; T: trace at 0.5 (the default), 0.75 or 1
 of the window's resolution; G: one GPU or two; - / =: exposure; R: reset the camera; C: print the camera (as a
 model's camera entry, to paste into MODELS); P: save a PNG.
+Y toggles temporal anti-aliasing. F cycles the four Cornell 2026 reference cameras.
 
 With the camera and the scene still, the frames are averaged after half a second: the image settles and stops
 changing (TAA alone keeps some noise moving: small lights shimmer). Moving anything starts it over.
@@ -111,14 +114,13 @@ MODELS = {
         sun=dict(direction=(-0.5, 0.7, -0.5), radiance=(3.0, 2.85, 2.6), angle=0.6),
         sky=((0.9, 1.2, 1.7), (1.3, 1.4, 1.5), (0.45, 0.42, 0.4)),
         tonemap="aces", exposure=1.1),
-    # not from the archive: this repository's data/cornell (examples/opengl_pathtracer_cornell.cpp's scene)
-    "cornell_vehicles": dict(
-        local="cornell", build="cornell_vehicles",
-        credit="Cornell box with a car (Ignition Labs, CC BY 3.0), a drone (NateGazzard, CC BY 3.0) and a "
-               "spaceship (Quaternius, CC0): data/cornell/README.md",
-        camera=dict(target=(2.78, 2.78, 2.78), distance=10.78, yaw=0.0, pitch=0.0, fov=40.0),
-        lamp=((3.43, 5.54, 3.32), (-1.30, 0.0, 0.0), (0.0, 0.0, -1.05), (15.0, 15.0, 15.0)),
-        sky=None, tonemap="clamp", exposure=1.0),
+    "cornell2026": dict(
+        build="cornell2026", credit="Cornell Box 2026, Jakub Boksansky (Cornell University original), CC0",
+        url="https://boksajak.github.io/files/cornell_box_2026",
+        files=("Cornell_Box_2026_Slatted_Pendant.gltf", "Cornell_Striped_Studio_4K.exr"),
+        # One display transform for all four published views.
+        tonemap="clamp", exposure=0.48, contrast=1.18, saturation=0.85,
+        settings=dict(specular_bounces=14, denoise_passes=2, firefly_clamp=20, taa_blend=0.14)),
     "atrium": dict(
         build="atrium", credit="Procedural marble atrium, reconstructed from the reference image",
         camera=dict(target=(6.89365, 4.03107, -11.94016), distance=14, yaw=150, pitch=10, fov=58.7155),
@@ -139,18 +141,6 @@ MODELS = {
 }
 
 
-def data_dir():
-    """This repository's data folder, or the copy pip installs with pytinydiffsim (pytinydiffsim_data)."""
-    repo = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "data"))
-    if os.path.isdir(os.path.join(repo, "cornell")):
-        return repo
-    try:
-        import pytinydiffsim_data
-        return list(pytinydiffsim_data.__path__)[0]
-    except ImportError:
-        return repo
-
-
 # -- downloads ------------------------------------------------------------------------------------------------
 
 
@@ -165,7 +155,10 @@ def scene_cache_dir():
 
 
 def downloaded(name):
-    return "build" in MODELS[name] or "local" in MODELS[name] or os.path.exists(os.path.join(cache_dir(), name, ".complete"))
+    model = MODELS[name]
+    if "files" in model:
+        return all(os.path.isfile(os.path.join(cache_dir(), name, f)) for f in model["files"])
+    return "build" in model or os.path.exists(os.path.join(cache_dir(), name, ".complete"))
 
 
 def read_local_entry(zip_path, info):
@@ -217,13 +210,18 @@ def extract(zip_path, dest):
 def fetch(name):
     """The model's directory, downloaded and unpacked unless it already is."""
     model = MODELS[name]
-    if "local" in model:
-        return os.path.join(data_dir(), model["local"])
     dest = os.path.join(cache_dir(), name)
     if downloaded(name):
         return dest
     os.makedirs(cache_dir(), exist_ok=True)
     print(f"downloading {name} ({model['credit']})")
+    if "files" in model:
+        os.makedirs(dest, exist_ok=True)
+        for filename in model["files"]:
+            path = os.path.join(dest, filename)
+            if not os.path.isfile(path):
+                download_file(f"{model['url']}/{filename}", path)
+        return dest
     if os.path.exists(dest):
         shutil.rmtree(dest)
     zips = model["zip"] if isinstance(model["zip"], list) else [model["zip"]]
@@ -235,11 +233,11 @@ def fetch(name):
     return dest
 
 
-def download_zip(url, zip_path, dest):
+def download_file(url, path):
     print(f"  {url}")
     #   The server refuses requests without an Accept header.
     request = urllib.request.Request(url, headers={"User-Agent": "tinyopengl3-example", "Accept": "*/*"})
-    with urllib.request.urlopen(request) as response, open(zip_path + ".part", "wb") as out:
+    with urllib.request.urlopen(request) as response, open(path + ".part", "wb") as out:
         total = int(response.headers.get("Content-Length") or 0)
         got, last = 0, 0.0
         while True:
@@ -253,7 +251,13 @@ def download_zip(url, zip_path, dest):
                 last = time.time()
     if total >= 1 << 20:
         print()
-    os.replace(zip_path + ".part", zip_path)
+    if total and got != total:
+        raise IOError(f"{url}: expected {total} bytes, received {got}")
+    os.replace(path + ".part", path)
+
+
+def download_zip(url, zip_path, dest):
+    download_file(url, zip_path)
     os.makedirs(dest, exist_ok=True)
     extract(zip_path, dest)
     os.remove(zip_path)
@@ -684,13 +688,189 @@ def build_atrium(p, app, hotel=False, offset=(0.0, 0.0, 0.0)):
     return built
 
 
+CORNELL_VIEWS = ("front", "wide", "detail", "caustics")
+
+
+def compare_cornell(view, pixels):
+    """Compare the displayed RGB bytes at the published resolution, without resampling."""
+    import numpy as np
+    from PIL import Image
+
+    folder = os.path.join(cache_dir(), "cornell2026", "references")
+    filename = f"render_{view}.png"
+    path = os.path.join(folder, filename)
+    if not os.path.isfile(path):
+        os.makedirs(folder, exist_ok=True)
+        download_file(f"{MODELS['cornell2026']['url']}/{filename}", path)
+    with Image.open(path) as image:
+        reference = np.asarray(image.convert("RGB"), dtype=np.float32)
+    if pixels.shape != reference.shape:
+        raise ValueError(f"Expected {reference.shape} RGB pixels for {path}, got {pixels.shape}")
+    error = pixels - reference
+    mse = np.mean(error**2, dtype=np.float64)
+    psnr = 10 * math.log10(255**2 / mse) if mse else math.inf
+    print(f"{view} vs {path}\n  RGB MAE {np.abs(error).mean():.2f} / 255, PSNR {psnr:.2f} dB")
+
+
+def cornell_cameras(scene):
+    """The four published views are root nodes with column-major glTF transforms, looking along local -Z."""
+    cameras = {}
+    for node in scene["nodes"]:
+        if "camera" not in node or not node["name"].startswith("camera_"):
+            continue
+        m = node["matrix"]
+        x, y, z = (-v for v in m[8:11])
+        fov = scene["cameras"][node["camera"]]["perspective"]["yfov"]
+        distance = 4.0 if node["name"] == "camera_front" else 1.0
+        cameras[node["name"][7:]] = dict(target=[m[i+12] - distance * m[i+8] for i in range(3)],
+                                          distance=distance, yaw=math.degrees(math.atan2(x, z)),
+                                          pitch=math.degrees(math.asin(y)), fov=math.degrees(fov))
+    return cameras
+
+
+def film_reflectance(f0, film):
+    """Tabulate the constant-thickness coating vs. the cosine of the microfacet incidence angle.
+
+    Belcour and Barla (2017), using the two interference orders and the Fourier
+    fit of the color matching functions from KHR_materials_iridescence.
+    https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_materials_iridescence
+    """
+    import numpy as np
+
+    n = film["iridescenceIor"]
+    thickness = film["iridescenceThicknessMaximum"]  # no thickness map
+    cosine = np.linspace(0, 1, 256)[:, None]
+    transmitted = np.sqrt(1 - (1 - cosine**2) / n**2)
+    base = np.asarray(f0)
+    metal_ior = (1 + np.sqrt(base)) / (1 - np.sqrt(np.minimum(base, 0.99999)))
+
+    def fresnel(a, b, c):
+        normal = ((a - b) / (a + b))**2
+        return normal + (1 - normal) * (1 - c)**5
+
+    outer = fresnel(1, n, cosine)
+    inner = fresnel(n, metal_ior, transmitted)
+    product = np.clip(outer * inner, 0, 0.99999)
+    returned = inner * (1 - outer)**2 / (1 - product)
+    rgb = outer + returned
+    # Gaussian lobes of X, Y, Z and a second X lobe, in inverse metres.
+    amplitude = np.array([5.4856, 4.4201, 5.2481, .97470]) * 1e-13
+    frequency = np.array([1.681, 1.7953, 2.2084, 2.2399]) * 1e6
+    variance = np.array([4.3278, 9.3046, 6.6121, 4.5282]) * 1e9
+    weights = amplitude * np.sqrt(2 * np.pi * variance) / 1.0685e-7
+    to_rgb = np.array([[3.24045, -0.96927, 0.05564], [-1.53714, 1.87601, -0.20403],
+                       [-0.49853, 0.04156, 1.05723]])
+    for order in (1, 2):
+        phase = order * 4 * np.pi * n * thickness * 1e-9 * transmitted
+        waves = weights * np.exp(-variance * phase**2) * np.cos(frequency * phase)
+        waves[:, 0] += waves[:, 3]
+        sign = np.where(metal_ior >= n, -1., 1.)
+        rgb += 2 * (returned + outer - 1) * (sign * np.sqrt(product))**order * (waves[:, :3] @ to_rgb)
+    uncoated = base + (1 - base) * (1 - cosine)**5
+    return np.clip(uncoated + film["iridescenceFactor"] * (rgb - uncoated), 0, 1).astype("f")
+
+
+def build_cornell2026(p, renderer, offset, scene):
+    """Load the slatted pendant glTF. Its meshes are root nodes with position and rotation,
+    and its attributes, indices and PNGs are packed in one embedded buffer."""
+    import base64
+    import io
+    import numpy as np
+    from PIL import Image
+
+    uri = scene.pop("buffers")[0]["uri"]
+    data = memoryview(base64.b64decode(uri.split(",", 1)[1]))
+    del uri
+
+    def view(index):
+        v = scene["bufferViews"][index]
+        start = v.get("byteOffset", 0)
+        return data[start:start + v["byteLength"]]
+
+    def array(index):
+        a = scene["accessors"][index]
+        dtype = {5126: "<f4", 5125: "<u4", 5123: "<u2"}[a["componentType"]]
+        return np.frombuffer(view(a["bufferView"]), dtype, offset=a.get("byteOffset", 0)).reshape(a["count"], -1)
+
+    textures = {}
+
+    def texture(info):
+        if not info:
+            return -1
+        source = scene["textures"][info["index"]]["source"]
+        if source not in textures:
+            image = Image.open(io.BytesIO(view(scene["images"][source]["bufferView"]))).convert("RGB")
+            # glTF's v=0 already addresses the top row.
+            textures[source] = renderer.register_texture(np.asarray(image), image.width, image.height, False)
+        return textures[source]
+
+    def upload(primitive):
+        attrs = primitive["attributes"]
+        positions = array(attrs["POSITION"])
+        vertices = np.empty((len(positions), 9), dtype=np.float32)
+        vertices[:, :3], vertices[:, 3] = positions, 1
+        vertices[:, 4:7], vertices[:, 7:] = array(attrs["NORMAL"]), array(attrs["TEXCOORD_0"])
+        indices = array(primitive["indices"]).astype(np.int32).ravel()
+
+        material = scene["materials"][primitive["material"]]
+        ext = material.get("extensions", {})
+        pbr = material["pbrMetallicRoughness"]
+        color = srgb(pbr["baseColorFactor"][:3])
+        tex = texture(pbr.get("baseColorTexture"))
+        shape = renderer.register_shape(vertices, indices, tex, True)
+        roughness = pbr["roughnessFactor"]
+        normal = material.get("normalTexture", {})
+        aniso = ext.get("KHR_materials_anisotropy", {})
+        surface = dict(normal_texture=texture(normal), normal_scale=normal.get("scale", 1),
+                       roughness_texture=texture(pbr.get("metallicRoughnessTexture")), roughness=roughness)
+        if normal or aniso:
+            surface.update(tangents=array(attrs["TANGENT"]), anisotropy=aniso.get("anisotropyStrength", 0),
+                           rotation=aniso.get("anisotropyRotation", 0))
+        if "KHR_materials_iridescence" in ext:
+            surface["film"] = film_reflectance(pbr["baseColorFactor"][:3], ext["KHR_materials_iridescence"])
+        if "KHR_materials_volume" in ext:
+            volume = ext["KHR_materials_volume"]
+            surface["absorption"] = -np.log(volume["attenuationColor"]) / volume["attenuationDistance"]
+        fuzz = 2 * roughness ** 2
+        if "emissiveFactor" in material:
+            surface["single_sided_emission"] = not material.get("doubleSided", False)
+            strength = ext["KHR_materials_emissive_strength"]["emissiveStrength"]
+            emission = [c * strength for c in material["emissiveFactor"]]
+            renderer.set_shape_material(shape, p.MATERIAL_EMISSIVE, 0, emission)
+        elif "KHR_materials_transmission" in ext:
+            renderer.set_shape_material(shape, p.MATERIAL_GLASS, ext["KHR_materials_ior"]["ior"])
+        elif pbr["metallicFactor"] >= 0.5:
+            renderer.set_shape_material(shape, p.MATERIAL_METAL, fuzz)
+        else:
+            renderer.set_shape_material(shape, p.MATERIAL_LAMBERTIAN, 0)
+            if roughness < 0.5 or material["name"].startswith("Glazed_Ceramic"):
+                renderer.set_shape_coat(shape, 0.04, fuzz)
+        renderer.set_shape_surface(shape, **surface)
+        return shape, color
+
+    out = []
+    V, Q = p.TinyVector3f, p.TinyQuaternionf
+    for i in scene["scenes"][scene["scene"]]["nodes"]:
+        node = scene["nodes"][i]
+        if "mesh" in node:
+            pos = V(*[x + o for x, o in zip(node["translation"], offset)])
+            for primitive in scene["meshes"][node["mesh"]]["primitives"]:
+                shape, color = upload(primitive)
+                instance = renderer.register_graphics_instance(shape, pos, Q(*node["rotation"]), V(*color),
+                                                               V(1, 1, 1), 1.0, True)
+                out.append((None, instance, color))
+    return out
+
+
 class Viewer:
     """The window's scene: one model at a time. Each model is loaded once, its instances too; the others' are
     hidden (alpha 0, which neither the path tracer nor the rasterizer draws), so switching back is immediate.
     (renderer.remove_all_instances() would remove the shapes as well.)"""
 
-    def __init__(self, p, app, variant=None):
+    def __init__(self, p, app, variant=None, camera="front"):
         self.p, self.app, self.r, self.variant = p, app, app.renderer, variant
+        self.cornell_view = camera
+        self.restore_settings = {}
         self.loaded = {}    # model -> (its shapes, [(instance, color)])
         self.offsets = {}   # model -> where it is placed (added to its positions, lamp and camera; default: 0)
         self.name = None
@@ -705,6 +885,22 @@ class Viewer:
     def build_hotel(self):
         return build_atrium(self.p, self.app, hotel=True, offset=self.offset("hotel"))
 
+    def build_cornell2026(self):
+        import json
+        try:
+            import OpenEXR
+        except ImportError as exc:
+            raise SystemExit("Cornell 2026 needs OpenEXR. Run python -m pip install 'OpenEXR>=3.3'") from exc
+        name = "cornell2026"
+        directory = fetch(name)
+        gltf, exr = MODELS[name]["files"]
+        with open(os.path.join(directory, gltf), "rb") as f:
+            scene = json.load(f)
+        self.cornell_cameras = cornell_cameras(scene)
+        with OpenEXR.File(os.path.join(directory, exr)) as f:
+            self.studio = self.r.path_tracer.register_environment(f.channels()["RGB"].pixels)
+        return build_cornell2026(self.p, self.r, self.offset(name), scene)
+
     def build_chess(self):
         """warp-optix's chess set (pathtracer_chess.py): [(None, instance, color)]."""
         if __package__:     # (installed: pytinydiffsim_examples)
@@ -716,35 +912,6 @@ class Viewer:
         # (the wood's shine: its specular reflection, a coat, set_shape_coat; subtle: at grazing angles a quarter of
         # a dielectric's)
         return scene.upload(self.p, self.r, self.offset("chess"), coat_grazing=0.25)
-
-    def build_cornell_vehicles(self):
-        """The Cornell box (meters, y up), a glass sphere and three vehicles, as opengl_pathtracer_cornell.cpp
-        places them: [(shape, instance, color)]."""
-        p, r = self.p, self.r
-        V, Q = p.TinyVector3f, p.TinyQuaternionf
-        directory = fetch("cornell_vehicles")
-        o = self.offset("cornell_vehicles")
-        out = []
-        for s in p.load_obj(self.app, os.path.join(directory, "cornell_box.obj")):
-            out.append((s, r.register_graphics_instance(s.shape, V(*o), Q(0, 0, 0, 1), V(*s.color),
-                                                        V(1, 1, 1), 1.0, True), s.color))
-        out.append(cornell_glass_sphere(p, self.app, (1.9 + o[0], .9 + o[1], 1.9 + o[2]), 1.8))
-        car = 220.0 / 489.44
-        for obj, scale, yaw_deg, centre, at in [
-                ("Lamborghini_Aventador.obj", car, 215.0, (-19.54, 58.82, -27.05), (430.0, 117.55 * car / 2, 128.0)),
-                ("Drone.obj", 177.6, 205.0, (0.0, -0.06, -0.13), (153.0, 278.0, 305.0)),
-                ("spaceship.obj", 170.0 / 73.37, 20.0, (0.0, 6.701, -6.153), (440.0, 466.0, 300.0))]:
-            # the model's centre (model units) at `at` (Cornell units: 555 to the box), turned about y
-            yaw, k = math.radians(yaw_deg), scale * 0.01
-            cx, cy, cz = (c * k for c in centre)
-            pos = (at[0] * 0.01 - cx * math.cos(yaw) - cz * math.sin(yaw), at[1] * 0.01 - cy,
-                   at[2] * 0.01 + cx * math.sin(yaw) - cz * math.cos(yaw))
-            q = Q(0, math.sin(yaw / 2), 0, math.cos(yaw / 2))
-            for s in p.load_obj(self.app, os.path.join(directory, obj)):
-                out.append((s, r.register_graphics_instance(s.shape, V(*[a + b for a, b in zip(pos, o)]), q,
-                                                            V(*s.color), V(k, k, k), 1.0,
-                                                            True), s.color))
-        return out
 
     def obj_file(self, name):
         obj = (self.variant + ".obj") if (self.variant and name == "cornell") else MODELS[name]["obj"]
@@ -784,6 +951,12 @@ class Viewer:
         shapes = self.loaded[name][0]
 
         tracer = r.path_tracer
+        for key, value in self.restore_settings.items():
+            setattr(tracer, key, value)
+        self.restore_settings.clear()
+        for key, value in model.get("settings", {}).items():
+            self.restore_settings[key] = getattr(tracer, key)
+            setattr(tracer, key, value)
         tonemaps = dict(aces=p.TONEMAP_ACES, reinhard=getattr(p, "TONEMAP_REINHARD", p.TONEMAP_ACES))
         tracer.tonemap = tonemaps.get(model.get("tonemap"), p.TONEMAP_CLAMP)
         tracer.exposure = model.get("exposure", 1.0)
@@ -793,7 +966,10 @@ class Viewer:
         if "sun_and_sky" in model:
             tracer.set_default_lights(**model["sun_and_sky"])
         else:
-            tracer.set_sky(*(model.get("sky") or ((0, 0, 0),) * 3))
+            if name == "cornell2026":
+                tracer.set_environment(self.studio)
+            else:
+                tracer.set_sky(*(model.get("sky") or ((0, 0, 0),) * 3))
             sun = model.get("sun")
             if sun and "disk_scale" in sun:
                 tracer.set_sun(sun["direction"], sun["radiance"], sun.get("angle", 1.5), sun["disk_scale"])
@@ -827,15 +1003,16 @@ class Viewer:
         else:
             tracer.disable_background()
         tracer.reset()
-        camera = model["camera"]
         self.name = name
-        self.camera = dict(camera, target=[t + o for t, o in zip(camera["target"], self.offset(name))])
         self.reset_camera()
 
     def reset_camera(self):
-        camera, cam = self.camera, self.p.TinyCamera()
+        camera = self.cornell_cameras[self.cornell_view] if self.name == "cornell2026" else MODELS[self.name]["camera"]
+        target = [t + o for t, o in zip(camera["target"], self.offset(self.name))]
+        self.camera = dict(camera, target=target)
+        cam = self.p.TinyCamera()
         cam.set_camera_up_axis(1)
-        cam.set_camera_target_position(*camera["target"])
+        cam.set_camera_target_position(*target)
         cam.set_camera_distance(camera["distance"])
         cam.set_camera_yaw(camera["yaw"])
         cam.set_camera_pitch(camera["pitch"])
@@ -988,6 +1165,8 @@ C\tprint the camera (a model's camera entry)
 
 ## Path tracer
 V\tdenoiser on or off
+Y\ttemporal anti-aliasing on or off
+F\tcycle Cornell 2026 reference cameras
 T\ttrace at 0.5 (the default), 0.75 or 1 of the window's resolution
 G\tone GPU or two
 - / =\texposure
@@ -1025,8 +1204,15 @@ def splash(app, text, frames=4):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("model", nargs="?", choices=list(MODELS), default="cornell", help="the first model shown")
+    parser.add_argument("model", nargs="?", choices=list(MODELS), help="the first model shown (default cornell2026)")
     parser.add_argument("--variant", help="cornell: another of the zip's OBJ files, such as CornellBox-Original")
+    parser.add_argument("--camera", choices=CORNELL_VIEWS, default="front",
+                        help="cornell2026: choose a camera from the glTF")
+    parser.add_argument("--compare", action="store_true",
+                        help="compare a headless 1920x1080 cornell2026 render with the author's PNG")
+    parser.add_argument("--no-taa", action="store_true", help="disable temporal AA and camera jitter (Y)")
+    parser.add_argument("--environment-rotation", type=float, default=0, help="rotate the HDR sky in degrees")
+    parser.add_argument("--sky-scale", type=float, default=1, help="scale the sky's radiance")
     parser.add_argument("--width", type=int)
     parser.add_argument("--height", type=int)
     parser.add_argument("--headless", type=int, default=0, metavar="FRAMES",
@@ -1047,23 +1233,33 @@ def main():
                        help="synchronize to the display, at its refresh rate (such as 60 FPS); without it, as fast "
                             "as it traces")
     vsync.add_argument("--no-vsync", dest="vsync", action="store_false", help=argparse.SUPPRESS)  # the default
-    parser.add_argument("--idle", type=float, default=3.0, metavar="SECONDS",
-                        help="in a window: once the view (camera, scene, window, settings) has not changed for this "
-                             "long, stop tracing and wait for input, keeping the image (0: always trace)")
-    parser.add_argument("--scale", type=float, default=0.5,
+    parser.add_argument("--idle", type=float, default=60.0, metavar="SECONDS",
+                        help="pause tracing when the view stays unchanged for this many seconds in a window "
+                             "(default %(default)g). Use 0 to keep tracing continuously.")
+    parser.add_argument("--scale", type=float,
                         help="the fraction of the window's resolution traced, upscaled over time to the window's "
-                             "(default 0.5; T: 0.5, 0.75, 1)")
+                             "(default 0.5, or 1 with --compare)")
     parser.add_argument("--list", action="store_true", help="list the models and their credits")
     args = parser.parse_args()
+    if args.model is None:
+        args.model = "cornell" if args.variant else "cornell2026"
+    if args.scale is None:
+        args.scale = 1.0 if args.compare else 0.5
+    size = (1280, 720) if args.model in ("atrium", "hotel", "chess") else (1024, 768)
+    if args.model == "cornell2026":
+        size = (1920, 1080)
     if args.width is None:
-        args.width = 1280 if args.model in ("atrium", "hotel", "chess") else 1024
+        args.width = size[0]
     if args.height is None:
-        args.height = 720 if args.model in ("atrium", "hotel", "chess") else 768
+        args.height = size[1]
+    if args.compare and (args.model != "cornell2026" or args.headless <= 0 or args.raster
+                         or (args.width, args.height) != (1920, 1080)):
+        parser.error("--compare requires cornell2026 --headless FRAMES at 1920x1080 with path tracing")
     if args.list:
         for name, model in MODELS.items():
-            where = "built in"
-            if "local" in model or "path" in model:
-                where = "data/" + model["local"] if "local" in model else f"{ARCHIVE}/{model['path']}/{model['zip']}"
+            where = model.get("url", "built in")
+            if "path" in model:
+                where = f"{ARCHIVE}/{model['path']}/{model['zip']}"
             print(f"{name:16} {where}\n                 {model['credit']}")
         return
 
@@ -1096,7 +1292,7 @@ def main():
         splash(app, "Please wait a little while loading assets")
     if not args.raster and not cuda_only:
         app.renderer.enable_path_tracer(True, args.cuda_device)
-    viewer = Viewer(p, app, args.variant)
+    viewer = Viewer(p, app, args.variant, args.camera)
     viewer.show(args.model)
     tracer = app.renderer.path_tracer
     second = args.second_gpu
@@ -1104,6 +1300,9 @@ def main():
         second = 1 - args.cuda_device if (not args.headless and args.cuda_device in (0, 1)) else -1
     tracer.second_device = second  # tried at the first frame; one GPU if it is not there
     tracer.scale = args.scale
+    tracer.taa = not args.no_taa
+    tracer.environment_rotation = args.environment_rotation
+    tracer.sky_scale = args.sky_scale
 
     def frame():
         app.renderer.update_camera(1)
@@ -1115,7 +1314,7 @@ def main():
         if not args.raster and not app.renderer.path_tracing:
             raise SystemExit(f"path tracing failed: {tracer.last_error}")
 
-    def save(path):
+    def save(path, pixels=None):
         from PIL import Image
         if args.raster:
             import numpy as np
@@ -1123,7 +1322,9 @@ def main():
             h = app.window.get_height()
             Image.fromarray(px.reshape(h, -1, 4)[::-1, :, :3]).save(path)
         else:
-            Image.fromarray(tracer.read_pixels()[..., :3]).save(path)
+            if pixels is None:
+                pixels = tracer.read_pixels()[..., :3]
+            Image.fromarray(pixels).save(path)
         print(f"saved {path}")
 
     if args.headless:
@@ -1134,7 +1335,7 @@ def main():
                 finish()
                 t0, n0 = time.perf_counter(), i
             frame()
-            if i == args.headless - 1 and args.save:
+            if args.raster and i == args.headless - 1 and args.save:
                 save(args.save)
             if not cuda_only:
                 app.swap_buffer()
@@ -1142,6 +1343,12 @@ def main():
         if t0 is not None and args.headless > n0 and not args.raster:
             print(f"{(time.perf_counter() - t0) / (args.headless - n0) * 1000:.2f} ms/frame at "
                   f"{tracer.width}x{tracer.height}, traced at {tracer.trace_width}x{tracer.trace_height}")
+        if cuda_only and (args.save or args.compare):
+            pixels = tracer.read_pixels()[..., :3]
+            if args.save:
+                save(args.save, pixels)
+            if args.compare:
+                compare_cornell(args.camera, pixels)
         return
 
     names = list(MODELS)
@@ -1171,6 +1378,15 @@ def main():
                 state["switch"] = names[int(ch) - 1]
             elif ch == "v":
                 tracer.denoise = not tracer.denoise
+            elif ch == "y":
+                tracer.taa = not tracer.taa
+            elif ch == "f" and viewer.name == "cornell2026":
+                next_view = (CORNELL_VIEWS.index(viewer.cornell_view) + 1) % len(CORNELL_VIEWS)
+                viewer.cornell_view = CORNELL_VIEWS[next_view]
+                viewer.reset_camera()
+                fly.reset(viewer.camera)
+                tracer.reset()
+                print(f"Cornell 2026 camera: {viewer.cornell_view}", flush=True)
             elif ch == "t":
                 tracer.scale = {0.5: 0.75, 0.75: 1.0}.get(tracer.scale, 0.5)
             elif ch == "g":
@@ -1255,8 +1471,9 @@ def main():
                 state["save"] = False
                 save(os.path.abspath(f"{viewer.name}_{int(time.time())}.png"))
             if panel:
-                panel.set_status(f"scene: {viewer.name}")
-                panel.set_choices("scenes", [f"{(k + 1) % 10}  {n}" + ("" if n in viewer.loaded or downloaded(n)
+                camera = f" / {viewer.cornell_view}" if viewer.name == "cornell2026" else ""
+                panel.set_status(f"scene: {viewer.name}{camera}")
+                panel.set_choices("scenes", [f"{(k + 1) % 10 if k < 10 else ' '}  {n}" + ("" if n in viewer.loaded or downloaded(n)
                                                                       else "   (downloads)")
                                              for k, n in enumerate(names)], names.index(viewer.name))
                 panel.draw()

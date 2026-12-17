@@ -25,6 +25,7 @@ class TinyHeadlessRenderer final : public TinyShapeRenderer {
                             bool flip_y = true, bool alpha_holes = true) override;
   void set_shape_material(int shape, int material, float param, const Vec& emission) override;
   void set_shape_coat(int shape, float reflectance, float fuzz, float grazing = 1.f);
+  void set_shape_surface(int shape, const TinyPathTracerSurface& surface);
   void set_shape_sphere(int shape, bool sphere) { scene_.shapes.at(shape).sphere = sphere; }
 
   int register_graphics_instance(int shape, const Vec& position, const Quat& orientation,
