@@ -33,7 +33,9 @@ from . import urdf as urdf_utils
 from .world import World
 
 # changes when the generated sources change for the same world
-BAKE_VERSION = 3
+# (4: a joint limit keeps its implicit inertia while past the limit, its force
+# clamped at zero, world_model.hpp)
+BAKE_VERSION = 4
 
 
 def _native():
