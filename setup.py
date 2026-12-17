@@ -363,7 +363,7 @@ if os.environ.get("TDS_HEADLESS_ONLY") == "1":
 else:
     extensions.extend([pytinyopengl3_ext, headless_ext])
 
-VERSION = '0.9.16'
+VERSION = '0.9.17'
 install_requires = ['numpy']
 # The path tracer's cubins (see above): the release wheels require them ($PYTINYDIFFSIM_REQUIRE_CUBINS), and so do
 # builds from the sdist (which has a PKG-INFO), whose kernels are those of its version's cubins. Not on macOS, which
