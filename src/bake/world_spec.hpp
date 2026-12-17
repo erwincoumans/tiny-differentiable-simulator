@@ -71,6 +71,7 @@ struct WorldSpec {
     double cfm{1e-5};
     // projected Gauss-Seidel iterations
     int iterations{50};
+    bool nesterov{false};  // projected momentum with adaptive restart
     // separate kernels for the contact setup, the solver iterations and the
     // integration, see WorldModel
     bool split{true};
@@ -302,6 +303,10 @@ struct WorldSpec {
       spec.contact.erp = c.value("erp", spec.contact.erp);
       spec.contact.cfm = c.value("cfm", spec.contact.cfm);
       spec.contact.iterations = c.value("iterations", spec.contact.iterations);
+      spec.contact.nesterov = c.value("nesterov", false);
+      if (spec.contact.nesterov && spec.solver != "tds") {
+        throw std::invalid_argument("contact.nesterov requires solver \"tds\"");
+      }
       spec.contact.split = c.value("split", spec.contact.split);
     }
     if (j.contains("ground")) {

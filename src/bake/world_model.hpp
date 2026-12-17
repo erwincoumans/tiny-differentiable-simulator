@@ -594,6 +594,46 @@ class WorldModel {
     }
   }
 
+  // Project the extrapolated impulses before each PGS sweep, following Yuval Tassa's
+  // MuJoCo implementation (https://github.com/google-deepmind/mujoco/commit/c499f7f2).
+  // Momentum comes from Nesterov (1983), https://www.mathnet.ru/eng/dan/v269/i3/p543.
+  // Mazhar, Heyn, Negrut and Tasora (2015), https://doi.org/10.1145/2735627,
+  // applied momentum and restart to frictional contact using projected gradient
+  // descent (APGD). Here the existing PGS sweep supplies the correction.
+  //
+  // State = [current impulses, previous impulses, sweeps since restart].
+  // One restart decision per world. Use AD conditionals so a baked kernel
+  // can restart at run time, independently of the state used for tracing.
+  void nesterov_iteration(const Scalar* mlcp, const Scalar* x, Scalar* next) const {
+    const int m = 3 * num_contacts;
+    const Scalar zero = Algebra::zero(), one = Algebra::one();
+    const Scalar k = x[2 * m];
+    const Scalar beta = Algebra::max(zero, (k - one) / (k + one + one));
+    std::vector<Scalar> y(m);
+    for (int i = 0; i < m; ++i) {
+      const Scalar v = x[i] + beta * (x[i] - x[m + i]);
+      Scalar projected;
+      if (i < num_contacts) {
+        projected = Algebra::min(Algebra::max(v, zero), Algebra::fraction(100000, 1));
+      } else {
+        const int j = i % num_contacts;
+        const Scalar bound = Algebra::from_double(contact_friction_[j]) * y[j];
+        projected = Algebra::min(Algebra::max(v, -bound), bound);
+      }
+      y[i] = where_lt(zero, beta, projected, x[i]);
+    }
+    pgs_iteration(mlcp, y.data(), next);
+    // Adapt O'Donoghue and Candes, "Adaptive Restart for Accelerated Gradient
+    // Schemes" (https://doi.org/10.1007/s10208-013-9150-3), per world.
+    // Restart if the sweep's correction opposes the projected extrapolation.
+    Scalar dot = zero;
+    for (int i = 0; i < m; ++i) {
+      dot += (next[i] - y[i]) * (y[i] - x[i]);
+      next[m + i] = x[i];
+    }
+    next[2 * m] = where_lt(dot, zero, zero, k + one);
+  }
+
   // The contact setup of a time step, see the split time step above.
   void contact(const Scalar* state, const Scalar* control, Scalar* velocity,
                Scalar* mlcp, Scalar* jacobian, Scalar* factor,
@@ -658,9 +698,18 @@ class WorldModel {
         distance(num_contacts), lambda(m), lambda_next(m);
     contact(state, control, velocity.data(), mlcp.data(), jacobian.data(),
             factor.data(), distance.data());
-    for (int r = 0; r < m; ++r) lambda[r] = Algebra::zero();
+    const bool momentum = spec.contact.nesterov && m && iterations > 2;
+    if (momentum) {
+      lambda.resize(2 * m + 1);
+      lambda_next.resize(2 * m + 1);
+    }
+    for (auto& v : lambda) v = Algebra::zero();
     for (int it = 0; it < iterations; ++it) {
-      pgs_iteration(mlcp.data(), lambda.data(), lambda_next.data());
+      if (momentum) {
+        nesterov_iteration(mlcp.data(), lambda.data(), lambda_next.data());
+      } else {
+        pgs_iteration(mlcp.data(), lambda.data(), lambda_next.data());
+      }
       std::swap(lambda, lambda_next);
     }
     integrate(state, velocity.data(), jacobian.data(), factor.data(),

@@ -143,6 +143,7 @@ class BakedWorld:
     self.dt = self.layout["dt"]
     self.substeps = self.layout["substeps"]
     self.iterations = self.layout["iterations"]
+    self.nesterov = self.layout.get("nesterov", False)
     self.split = self.layout["split"]
     # "tds", or "external": the contacts are solved by another engine
     self.solver = self.layout.get("solver", "tds")
@@ -216,6 +217,8 @@ class BakedWorld:
     if self.solver == "external":
       lines[0] = ("world %r: dt %g s, %d substeps, external contacts" %
                   (self.name, self.dt, self.substeps))
+    if self.nesterov:
+      lines.append("  PGS with Nesterov momentum and adaptive restart")
     lines.append("  state %d, control %d, %d visual shapes, %d links" %
                  (self.state_dim, self.control_dim, self.num_visuals,
                   self.num_links))

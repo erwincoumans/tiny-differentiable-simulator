@@ -177,6 +177,15 @@ class KernelCodegen {
                     const TraceFunction& f) {
     for (const auto& array : inputs) check_array(array);
     for (const auto& array : outputs) check_array(array);
+    trace_function(name, inputs, outputs, input_values, f);
+  }
+
+ private:
+  void trace_function(const std::string& name,
+                      const std::vector<KernelArray>& inputs,
+                      const std::vector<KernelArray>& outputs,
+                      const std::vector<double>& input_values,
+                      const TraceFunction& f) {
     const int input_dim = total_dim(inputs);
     const int output_dim = total_dim(outputs);
     if (static_cast<int>(input_values.size()) != input_dim) {
@@ -238,20 +247,26 @@ class KernelCodegen {
     functions_.push_back(function);
   }
 
+ public:
   // Adds a loop function: its single output is evaluated from the inputs in
   // a loop of iterations (a run time argument of the kernels, see
   // KernelBatch::launch), where the input array loop_input, of the size of
   // the output, is the initial value in the first iteration and the previous
   // output afterwards. Such as the iterations of a projected Gauss-Seidel
   // solver. Only the code of one iteration is generated, and only for the
-  // run time sources (write_runtime_sources).
+  // run time sources (write_runtime_sources). The last private_dim entries
+  // of both loop arrays, if any, are zero-initialized per launch and carried
+  // in scratch only. They never change the caller's input/output layout.
   void add_loop_function(const std::string& name,
                          const std::vector<KernelArray>& inputs,
                          const KernelArray& output,
                          const std::string& loop_input,
                          int default_iterations,
                          const std::vector<double>& input_values,
-                         const TraceFunction& f) {
+                         const TraceFunction& f, int private_dim = 0) {
+    if (private_dim < 0 || (private_dim && private_dim >= output.dim)) {
+      throw std::invalid_argument("invalid private loop state size");
+    }
     bool found = false;
     for (const auto& array : inputs) {
       if (array.name == loop_input) {
@@ -267,9 +282,21 @@ class KernelCodegen {
       throw std::runtime_error("KernelCodegen: function \"" + name +
                                "\" has no input \"" + loop_input + "\".");
     }
-    add_function(name, inputs, {output}, input_values, f);
+    for (const auto& array : inputs) {
+      check_array({array.name, array.dim - (array.name == loop_input ? private_dim : 0)});
+    }
+    check_array({output.name, output.dim - private_dim});
+    trace_function(name, inputs, {output}, input_values, f);
     functions_.back().loop_input = loop_input;
     functions_.back().default_iterations = default_iterations;
+    if (private_dim) {
+      auto& loop = functions_.back();
+      loop.private_dim = private_dim;
+      for (auto& input : loop.inputs) {
+        if (input.name == loop_input) input.dim -= private_dim;
+      }
+      loop.outputs[0].dim -= private_dim;
+    }
   }
 
   // Writes the generated files to the directory.
@@ -498,6 +525,7 @@ class KernelCodegen {
     // see add_loop_function
     std::string loop_input;
     int default_iterations{1};
+    int private_dim{0};
   };
 
   // A part of the generated code of a function, see Options::max_segment_kb.
@@ -761,7 +789,10 @@ class KernelCodegen {
     for (const auto& segment : segments) {
       dim = std::max({dim, segment.live_in.size(), segment.live_out.size()});
     }
-    if (!f.loop_input.empty()) {
+    if (f.private_dim) {
+      // Two full states. Loop functions never split into segments.
+      dim = 2 * (f.outputs[0].dim + f.private_dim);
+    } else if (!f.loop_input.empty()) {
       dim = std::max(dim, static_cast<size_t>(f.outputs[0].dim));
     }
     return static_cast<int>(dim);
@@ -799,6 +830,21 @@ class KernelCodegen {
       }
     }
     const std::string& y = outputs[0];
+    if (f.private_dim) {
+      const int n = f.outputs[0].dim, size = n + f.private_dim;
+      code << indent << type << "* tds_x = " << scratch << ";\n"
+           << indent << type << "* tds_y = tds_x + " << size << " * stride;\n"
+           << indent << "for (int j = 0; j < " << size << "; ++j)\n"
+           << indent << "  tds_x[j * stride] = j < " << n << " ? (" << x0
+           << ")[j * stride] : 0;\n"
+           << indent << "for (int it = 0; it < iterations; ++it) {\n"
+           << indent << "  " << call(in, {"tds_y"}) << "\n"
+           << indent << "  " << type << "* tmp = tds_x; tds_x = tds_y; tds_y = tmp;\n"
+           << indent << "}\n"
+           << indent << "for (int j = 0; j < " << n << "; ++j)\n"
+           << indent << "  (" << y << ")[j * stride] = tds_x[j * stride];\n";
+      return code.str();
+    }
     code << indent << "for (int tds_it = 0; tds_it < iterations; ++tds_it) {\n";
     code << indent << "  const " << type << "* tds_x = tds_it == 0 ? " << x0
          << " : ((iterations - tds_it) % 2 == 0 ? " << y << " : " << scratch

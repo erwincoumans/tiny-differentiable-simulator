@@ -58,6 +58,7 @@ A tds_bake world (JSON):
     "friction": 0.75,                 default friction coefficient
     "restitution": 0.0,
     "iterations": 20,                 contact solver (PGS) iterations
+    "nesterov": false,                projected momentum with adaptive restart
     "erp": 0.2, "cfm": 1e-5,          penetration correction, regularization
     "split": true                     separate solver kernel (faster to bake)
   },
@@ -150,6 +151,7 @@ _DEFAULT_CONTACT = {
     "friction": 0.75,
     "restitution": 0.0,
     "iterations": 20,
+    "nesterov": False,
     "erp": 0.2,
     "cfm": 1e-5,
     "split": True,
@@ -249,7 +251,8 @@ class World:
                ground=True,
                up_axis="z",
                solver="tds",
-               soft=None):
+               soft=None,
+               nesterov=False):
     if up_axis not in UP_AXES:
       raise ValueError('up_axis must be "z" or "y", not %r' % (up_axis,))
     if solver not in SOLVERS:
@@ -270,6 +273,12 @@ class World:
                         erp=float(erp),
                         cfm=float(cfm),
                         split=bool(split_solver))
+    if not isinstance(nesterov, bool):
+      raise ValueError("contact.nesterov must be a boolean")
+    if nesterov:
+      if solver != "tds":
+        raise ValueError('contact.nesterov requires solver "tds"')
+      self.contact["nesterov"] = True
     self.ground = {"height": 0.0, "friction": None} if ground else None
     self.soft = dict(_DEFAULT_SOFT)
     unknown = set(soft or {}) - set(_DEFAULT_SOFT)
@@ -534,6 +543,7 @@ class World:
                 friction=contact["friction"],
                 restitution=contact["restitution"],
                 iterations=contact["iterations"],
+                nesterov=contact["nesterov"],
                 erp=contact["erp"],
                 cfm=contact["cfm"],
                 split_solver=contact["split"],

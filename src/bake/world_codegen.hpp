@@ -75,6 +75,7 @@ nlohmann::json world_layout(const WorldModel<Algebra>& model) {
                       {"post_stabilization", f.post_stabilization}};
   }
   layout["iterations"] = model.spec.contact.iterations;
+  if (model.spec.contact.nesterov) layout["nesterov"] = true;
   layout["dt"] = model.spec.dt;
   layout["substeps"] = model.spec.substeps;
   layout["default_state"] = model.default_state();
@@ -392,12 +393,17 @@ inline nlohmann::json generate_world_kernels(
           model.contact(&x[0], &x[ns], &y[0], &y[nv], &y[nv + nm],
                         &y[nv + nm + nj], &y[nv + nm + nj + nf]);
         });
+    const int history = spec.contact.nesterov ? m + 1 : 0;
     codegen.add_loop_function(
-        "pgs", {{"mlcp", nm}, {"lambda_init", m}}, {"lambda", m},
-        "lambda_init", spec.contact.iterations, concat(mlcp, lambda),
+        "pgs", {{"mlcp", nm}, {"lambda_init", m + history}}, {"lambda", m + history},
+        "lambda_init", spec.contact.iterations, concat(mlcp, std::vector<double>(m + history, 0.)),
         [&](const X& x, X& y) {
-          model.pgs_iteration(&x[0], &x[nm], &y[0]);
-        });
+          if (history) {
+            model.nesterov_iteration(&x[0], &x[nm], &y[0]);
+          } else {
+            model.pgs_iteration(&x[0], &x[nm], &y[0]);
+          }
+        }, history);
     codegen.add_function(
         "integrate",
         {{"state", ns},

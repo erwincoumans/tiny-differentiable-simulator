@@ -31,6 +31,10 @@ def _load_world(path):
 
 def _baked(args, compile=True):
   world, directory = _load_world(args.world)
+  if args.nesterov:
+    if directory is not None or world.solver != "tds":
+      sys.exit('--nesterov requires a world or example with solver "tds"')
+    world.contact["nesterov"] = True
   if directory is not None:
     return baking.load(directory)
   backends = args.backend if compile else []
@@ -126,6 +130,8 @@ def main(argv=None):
     p = sub.add_parser(name, help=help)
     p.add_argument("world", help="world JSON file, example name, or the "
                    "directory of a baked world")
+    p.add_argument("--nesterov", action="store_true",
+                   help="bake projected momentum for the tds contact solver")
     if compile:
       p.add_argument("--backend", nargs="+", default=["cuda"],
                      choices=["cuda", "openmp", "serial"])
