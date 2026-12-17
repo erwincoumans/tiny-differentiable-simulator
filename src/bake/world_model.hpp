@@ -2994,27 +2994,30 @@ class WorldModel {
       }
       const auto& limit = b.limits[i];
       if (limit[2] > 0 || limit[3] > 0) {
-        // Joint limits: when the position after the step, q' = q + dt qd,
-        // would pass a limit, a spring of stiffness k and a damper d push
-        // the joint back, implicitly like the PD:
+        // Joint limits: while the position after the step, q' = q + dt qd,
+        // is past a limit, a spring of stiffness k and a damper d push the
+        // joint back, implicitly like the PD:
         //   tau = k (limit - q - dt qd) - d qd - (dt d + dt^2 k) qdd,
-        // only pushing (away from the limit), without the implicit inertia
-        // when it would pull. With a stiff spring the joint stops at the
-        // limit within the step.
+        // only pushing (away from the limit): the explicit part is clamped
+        // at zero when it would pull. The implicit inertia (dt d + dt^2 k)
+        // stays while q' is past the limit, also when the force is clamped:
+        // dropping it then lets the joints coupled to this one through the
+        // mass matrix push it back in, and when dt^2 k exceeds a joint's
+        // effective inertia (a stiff limit at a large step) the springs of
+        // neighbouring joints take turns from step to step and hold each
+        // other past their limits. With a stiff spring the joint stops at
+        // the limit within the step.
         const Scalar lower = Algebra::from_double(limit[0]);
         const Scalar upper = Algebra::from_double(limit[1]);
         const Scalar k = Algebra::from_double(limit[2]);
         const Scalar d = Algebra::from_double(limit[3]);
         const Scalar next = q + dt * qd;
-        const Scalar push_down = k * (upper - next) - d * qd;  // past upper
-        const Scalar push_up = k * (lower - next) - d * qd;    // past lower
         const Scalar zero = Algebra::zero();
         const Scalar inertia = dt * d + dt * dt * k;
-        const Scalar past_upper = where_gt(next, upper, Algebra::one(), zero);
-        const Scalar past_lower = where_lt(next, lower, Algebra::one(), zero);
-        const Scalar down = past_upper * where_lt(push_down, zero, Algebra::one(), zero);
-        const Scalar up = past_lower * where_gt(push_up, zero, Algebra::one(), zero);
-        force += down * push_down + up * push_up;
+        const Scalar down = where_gt(next, upper, Algebra::one(), zero);  // past upper
+        const Scalar up = where_lt(next, lower, Algebra::one(), zero);    // past lower
+        force += down * Algebra::min(k * (upper - next) - d * qd, zero) +
+                 up * Algebra::max(k * (lower - next) - d * qd, zero);
         link.armature += (down + up) * inertia;
       }
       mb.tau_[link.qd_index - tau_offset] = force;
