@@ -8,8 +8,10 @@
 #include "visualizer/cuda/tiny_path_tracer.h"
 #include "visualizer/tiny_camera.h"
 #include "visualizer/tiny_obj_shapes.h"
+#ifndef __APPLE__
 #include "utils/kernel_cuda_driver.hpp"
 #include "utils/kernel_nvrtc.hpp"
+#endif
 
 namespace py = pybind11;
 
@@ -49,6 +51,17 @@ if not _os.environ.get("TDS_NVRTC_LIBRARY"):
   } catch (...) {
   }
 
+#ifdef __APPLE__
+  m.def("nvrtc_error", []() -> std::string { return std::string(); },
+        "an empty string on macOS (Metal compiles path tracer kernels natively)");
+  m.def("nvrtc_library", []() -> std::string { return std::string("Metal"); },
+        "the Metal runtime on macOS");
+  m.def("path_tracer_cubin", [](int /*cuda_device*/, int /*compute_capability*/) -> std::string {
+          return std::string("metal");
+        },
+        py::arg("cuda_device") = 0, py::arg("compute_capability") = 0,
+        "returns 'metal' on macOS where Metal compiles shaders natively");
+#else
   m.def("nvrtc_error", []() -> std::string {
           try {
             tds::Nvrtc::get();
@@ -81,6 +94,7 @@ if not _os.environ.get("TDS_NVRTC_LIBRARY"):
         "GPU of this compute capability, such as 120 for sm_120): its path in the pytinydiffsim-cubins package, "
         "which the wheels require (or its name, if built in). An empty string if there is none: the path tracer "
         "then compiles its kernels with NVRTC");
+#endif
 
   py::class_<TinyCamera>(m, "TinyCamera", py::module_local(local))
     .def(py::init<>())

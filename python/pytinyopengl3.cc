@@ -445,6 +445,20 @@ PYBIND11_MODULE(pytinyopengl3, m) {
            py::arg("text"), py::arg("x"), py::arg("y"), py::arg("size") = 0.3f,
            py::arg("color") = std::array<float, 4>{1.f, 1.f, 1.f, 1.f},
            "2D text over the frame: x, y in pixels from the top left, a font of 64 * size pixels")
+      .def("draw_rect",
+           [](TinyOpenGL3App& app, float x0, float y0, float x1, float y1, std::array<float, 4> color) {
+               if (app.m_primRenderer) {
+                   glDisable(GL_DEPTH_TEST);
+                   glEnable(GL_BLEND);
+                   glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+                   app.m_primRenderer->draw_rect(x0, y0, x1, y1, color.data());
+                   glDisable(GL_BLEND);
+                   glEnable(GL_DEPTH_TEST);
+               }
+           },
+           py::arg("x0"), py::arg("y0"), py::arg("x1"), py::arg("y1"),
+           py::arg("color") = std::array<float, 4>{1.f, 1.f, 1.f, 1.f},
+           "2D filled rectangle in window pixels from top-left")
       .def_readwrite("renderer",&TinyOpenGL3App::m_renderer)
       .def_readwrite("window",&TinyOpenGL3App::m_window)
       ;

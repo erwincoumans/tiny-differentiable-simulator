@@ -276,6 +276,8 @@ struct InternalDataRenderer : public GLInstanceRendererInternalData {
   int m_shadowMapHeight;
   float m_shadowMapWorldSize;
   bool m_updateShadowMap;
+  unsigned long long m_vertexVersion;
+  unsigned long long m_instanceVersion;
 
   InternalDataRenderer()
       : m_activeCamera(&m_defaultCamera1),
@@ -285,7 +287,9 @@ struct InternalDataRenderer : public GLInstanceRendererInternalData {
         m_shadowMapWidth(8192),
         m_shadowMapHeight(8192),
         m_shadowMapWorldSize(25),
-        m_updateShadowMap(true)
+        m_updateShadowMap(true),
+        m_vertexVersion(1),
+        m_instanceVersion(1)
 
   {
     m_lightPos = TinyVector3f(-50, 30, 40);
@@ -710,6 +714,7 @@ void TinyGLInstancingRenderer::write_single_instance_transform_to_gpu(
   orientations[objectIndex * 4 + 3] = orientation[3];
 
   glUnmapBuffer(GL_ARRAY_BUFFER);
+  ++m_data->m_instanceVersion;
   // glFlush();
 }
 
@@ -771,6 +776,7 @@ void TinyGLInstancingRenderer::write_transforms() {
                       m_data->m_totalNumInstances * sizeof(float) * 4,
                       &m_data->m_instance_scale_ptr[0]);
     }
+    ++m_data->m_instanceVersion;
   }
 #else
 
@@ -1215,6 +1221,7 @@ void TinyGLInstancingRenderer::update_shape(int shapeIndex,
   glBufferSubData(GL_ARRAY_BUFFER,
                   vertexStrideInBytes * gfxObj->m_vertexArrayOffset, sz,
                   vertices);
+  ++m_data->m_vertexVersion;
 #endif
 }
 
@@ -1298,6 +1305,7 @@ int TinyGLInstancingRenderer::register_shape(const float* vertices,
   glBufferSubData(GL_ARRAY_BUFFER,
                   vertexStrideInBytes * gfxObj->m_vertexArrayOffset, sz,
                   vertices);
+  ++m_data->m_vertexVersion;
 #endif
 
   glGenBuffers(1, &gfxObj->m_index_vbo);
@@ -3418,6 +3426,8 @@ void TinyGLInstancingRenderer::set_shape_sphere(int shapeIndex, bool sphere) {
 void TinyGLInstancingRenderer::get_path_tracer_scene(TinyPathTracerScene& scene) const {
   scene.vbo = m_data->m_vbo;
   scene.vertex_bytes = m_data->m_maxShapeCapacityInBytes;
+  scene.vertex_version = m_data->m_vertexVersion;
+  scene.instance_version = m_data->m_instanceVersion;
   scene.total_instances = m_data->m_totalNumInstances;
   const TinyCamera* cam = get_active_camera();
   scene.up_axis = cam ? cam->get_camera_up_axis() : m_upAxis;

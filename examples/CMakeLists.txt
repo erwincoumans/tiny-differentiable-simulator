@@ -205,6 +205,17 @@ target_link_libraries(environment_eval  tinyxml2 opengl_window ${CMAKE_DL_LIBS})
 target_include_directories(environment_eval PRIVATE ../third_party/tinyobjloader)
 target_include_directories(environment_eval PRIVATE ../third_party ../src)
 
+IF(APPLE)
+  add_executable(metal_spinning_box metal_spinning_box.mm)
+  target_compile_options(metal_spinning_box PRIVATE -fobjc-arc)
+  target_link_libraries(metal_spinning_box
+      "-framework Cocoa"
+      "-framework Metal"
+      "-framework MetalKit"
+      "-framework QuartzCore")
+ENDIF()
+
+
 
 
 

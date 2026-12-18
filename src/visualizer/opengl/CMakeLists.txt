@@ -2,7 +2,13 @@ project(opengl_window)
 
 # External viewers, including Metamorphysics, add this directory directly.
 if(NOT TARGET cuda_tinypathtracer)
-  add_subdirectory(../cuda cuda)
+  if(APPLE)
+    enable_language(OBJC OBJCXX)
+    add_subdirectory(../metal metal)
+    add_library(cuda_tinypathtracer ALIAS metal_tinypathtracer)
+  else()
+    add_subdirectory(../cuda cuda)
+  endif()
 endif()
 
 FILE(GLOB OpenGLWindow_HDRS "*.h" )

@@ -188,10 +188,13 @@ def read_local_entry(zip_path, info):
     return data
 
 
-def extract(zip_path, dest):
+def extract(zip_path, dest, on_progress=None, label=""):
     root = os.path.realpath(dest)
     with zipfile.ZipFile(zip_path) as z:
-        for info in z.infolist():
+        infos = z.infolist()
+        total = max(1, len(infos))
+        last = 0.0
+        for idx, info in enumerate(infos, 1):
             target = os.path.realpath(os.path.join(dest, info.filename))
             if not target.startswith(root + os.sep):
                 raise zipfile.BadZipFile(f"{info.filename}: outside the destination")
@@ -205,9 +208,14 @@ def extract(zip_path, dest):
             os.makedirs(os.path.dirname(target), exist_ok=True)
             with open(target, "wb") as f:
                 f.write(data)
+            if on_progress and (idx == total or time.monotonic() - last > 0.1):
+                last = time.monotonic()
+                frac = idx / total
+                on_progress(label or f"Extracting {os.path.basename(zip_path)}",
+                            f"{idx} / {total} files ({frac * 100:.0f}%)", frac)
 
 
-def fetch(name):
+def fetch(name, on_progress=None):
     """The model's directory, downloaded and unpacked unless it already is."""
     model = MODELS[name]
     dest = os.path.join(cache_dir(), name)
@@ -217,38 +225,56 @@ def fetch(name):
     print(f"downloading {name} ({model['credit']})")
     if "files" in model:
         os.makedirs(dest, exist_ok=True)
-        for filename in model["files"]:
+        files = model["files"]
+        for k, filename in enumerate(files, 1):
             path = os.path.join(dest, filename)
             if not os.path.isfile(path):
-                download_file(f"{model['url']}/{filename}", path)
+                label = f"Downloading {name} ({k}/{len(files)}): {filename}"
+                download_file(f"{model['url']}/{filename}", path, on_progress=on_progress, label=label)
         return dest
     if os.path.exists(dest):
         shutil.rmtree(dest)
     zips = model["zip"] if isinstance(model["zip"], list) else [model["zip"]]
-    for z in zips:
+    for k, z in enumerate(zips, 1):
         # one zip: unpacked into the model's folder; several: each into a folder named after it
+        part = f" ({k}/{len(zips)})" if len(zips) > 1 else ""
         download_zip(f"{ARCHIVE}/{model['path']}/{z}", os.path.join(cache_dir(), name + "-" + os.path.basename(z)),
-                     dest if len(zips) == 1 else os.path.join(dest, z[:-4] if z.endswith(".zip") else z))
+                     dest if len(zips) == 1 else os.path.join(dest, z[:-4] if z.endswith(".zip") else z),
+                     on_progress=on_progress,
+                     dl_label=f"Downloading {name}{part}: {os.path.basename(z)}",
+                     ex_label=f"Extracting {name}{part}: {os.path.basename(z)}")
     open(os.path.join(dest, ".complete"), "w").close()
     return dest
 
 
-def download_file(url, path):
+def download_file(url, path, on_progress=None, label=""):
     print(f"  {url}")
+    if on_progress:
+        on_progress(label or f"Downloading {os.path.basename(path)}", "Connecting...", None)
     #   The server refuses requests without an Accept header.
     request = urllib.request.Request(url, headers={"User-Agent": "tinyopengl3-example", "Accept": "*/*"})
     with urllib.request.urlopen(request) as response, open(path + ".part", "wb") as out:
         total = int(response.headers.get("Content-Length") or 0)
-        got, last = 0, 0.0
+        got, last_print, last_ui = 0, 0.0, 0.0
         while True:
-            chunk = response.read(1 << 20)
+            chunk = response.read(1 << 18)
             if not chunk:
                 break
             out.write(chunk)
             got += len(chunk)
-            if total >= 1 << 20 and time.time() - last > 0.5:
+            now = time.monotonic()
+            if total >= 1 << 20 and now - last_print > 0.5:
                 print(f"\r  {got >> 20} / {total >> 20} MB", end="", flush=True)
-                last = time.time()
+                last_print = now
+            if on_progress and now - last_ui > 0.08:
+                last_ui = now
+                if total > 0:
+                    frac = min(1.0, got / total)
+                    detail = f"{got / (1 << 20):.1f} / {total / (1 << 20):.1f} MB ({frac * 100:.0f}%)"
+                else:
+                    frac = None
+                    detail = f"{got / (1 << 20):.1f} MB"
+                on_progress(label or f"Downloading {os.path.basename(path)}", detail, frac)
     if total >= 1 << 20:
         print()
     if total and got != total:
@@ -256,10 +282,10 @@ def download_file(url, path):
     os.replace(path + ".part", path)
 
 
-def download_zip(url, zip_path, dest):
-    download_file(url, zip_path)
+def download_zip(url, zip_path, dest, on_progress=None, dl_label="", ex_label=""):
+    download_file(url, zip_path, on_progress=on_progress, label=dl_label)
     os.makedirs(dest, exist_ok=True)
-    extract(zip_path, dest)
+    extract(zip_path, dest, on_progress=on_progress, label=ex_label)
     os.remove(zip_path)
 
 
@@ -867,8 +893,9 @@ class Viewer:
     hidden (alpha 0, which neither the path tracer nor the rasterizer draws), so switching back is immediate.
     (renderer.remove_all_instances() would remove the shapes as well.)"""
 
-    def __init__(self, p, app, variant=None, camera="front"):
+    def __init__(self, p, app, variant=None, camera="front", on_progress=None):
         self.p, self.app, self.r, self.variant = p, app, app.renderer, variant
+        self.on_progress = on_progress
         self.cornell_view = camera
         self.restore_settings = {}
         self.loaded = {}    # model -> (its shapes, [(instance, color)])
@@ -892,7 +919,9 @@ class Viewer:
         except ImportError as exc:
             raise SystemExit("Cornell 2026 needs OpenEXR. Run python -m pip install 'OpenEXR>=3.3'") from exc
         name = "cornell2026"
-        directory = fetch(name)
+        directory = fetch(name, on_progress=self.on_progress)
+        if self.on_progress:
+            self.on_progress(f"Loading {name}", "Parsing glTF and HDR environment...", None)
         gltf, exr = MODELS[name]["files"]
         with open(os.path.join(directory, gltf), "rb") as f:
             scene = json.load(f)
@@ -915,7 +944,7 @@ class Viewer:
 
     def obj_file(self, name):
         obj = (self.variant + ".obj") if (self.variant and name == "cornell") else MODELS[name]["obj"]
-        return os.path.join(fetch(name), obj)
+        return os.path.join(fetch(name, on_progress=self.on_progress), obj)
 
     def show(self, name):
         p, r = self.p, self.r
@@ -923,13 +952,18 @@ class Viewer:
         V, Q = p.TinyVector3f, p.TinyQuaternionf
         if name not in self.loaded and "build" in model:
             t0 = time.time()
+            if self.on_progress:
+                self.on_progress(f"Loading {name}", "Building scene geometry...", None)
             built = getattr(self, "build_" + model["build"])()
             self.loaded[name] = ([s for s, _, _ in built if s is not None], [(i, c) for _, i, c in built])
             print(f"{name}: {len(built)} instances in {time.time() - t0:.1f} s")
         if name not in self.loaded:
             t0 = time.time()
+            obj_path = self.obj_file(name)
+            if self.on_progress:
+                self.on_progress(f"Loading {name}", "Parsing OBJ meshes and textures...", None)
             # a downloaded model's parsed shapes are kept next to it: the next runs read them, not the OBJ
-            shapes = p.load_obj(self.app, self.obj_file(name), cache_dir=cache_dir() if "zip" in model else "")
+            shapes = p.load_obj(self.app, obj_path, cache_dir=cache_dir() if "zip" in model else "")
             print(f"{name}: {len(shapes)} shapes in {time.time() - t0:.1f} s")
             kinds = {"lambertian": p.MATERIAL_LAMBERTIAN, "metal": p.MATERIAL_METAL, "glass": p.MATERIAL_GLASS}
             instances = []
@@ -1188,18 +1222,45 @@ def message(app, text):
     app.draw_text(text, 12, h // 2, 0.4, [1.0, 1.0, 1.0, 1.0])
 
 
+def draw_progress(app, title, heading, detail="", fraction=None):
+    """Draw a centered loading card with a progress bar and pump window events."""
+    if app.window.requested_exit():
+        raise KeyboardInterrupt("Window closed during loading")
+    app.set_background_color(0.10, 0.11, 0.14)
+    w, h = max(320, app.window.get_width()), max(200, app.window.get_height())
+    card_w = min(560, max(300, int(w * 0.55)))
+    card_h = 132
+    x0 = (w - card_w) * 0.5
+    y0 = (h - card_h) * 0.5
+    bar_x0, bar_x1 = x0 + 24, x0 + card_w - 24
+    bar_y0, bar_y1 = y0 + 62, y0 + 82
+    if hasattr(app, "draw_rect"):
+        app.draw_rect(x0 - 2, y0 - 2, x0 + card_w + 2, y0 + card_h + 2, [0.28, 0.32, 0.40, 1.0])
+        app.draw_rect(x0, y0, x0 + card_w, y0 + card_h, [0.14, 0.16, 0.21, 0.96])
+        app.draw_rect(bar_x0, bar_y0, bar_x1, bar_y1, [0.22, 0.25, 0.32, 1.0])
+        bar_w = bar_x1 - bar_x0
+        if fraction is not None:
+            fill = max(0.0, min(1.0, float(fraction)))
+            if fill > 0.0:
+                app.draw_rect(bar_x0, bar_y0, bar_x0 + bar_w * fill, bar_y1, [0.26, 0.60, 0.96, 1.0])
+        else:
+            phase = (time.monotonic() * 0.65) % 1.0
+            seg = bar_w * 0.28
+            sx0 = bar_x0 + phase * (bar_w - seg)
+            app.draw_rect(sx0, bar_y0, sx0 + seg, bar_y1, [0.26, 0.60, 0.96, 1.0])
+    app.draw_text(heading, int(bar_x0), int(y0 + 22), 0.34, [0.95, 0.97, 1.0, 1.0])
+    if detail:
+        app.draw_text(detail, int(bar_x0), int(bar_y1 + 14), 0.28, [0.72, 0.78, 0.88, 1.0])
+    pct = f" ({fraction * 100:.0f}%)" if fraction is not None else ""
+    app.window.set_window_title(f"{title}  |  {heading}{pct}")
+    app.swap_buffer()
+    app.set_background_color(0.95, 0.95, 0.95)
+
+
 def splash(app, text, frames=4):
-    """A white window with `text`, shown until the first frame: while the first model loads (a first run may
-    download it) and the path tracer starts. Otherwise the window stays black, as if the demo had hung.
-    A few frames, as the window may not be mapped (or its first buffers shown) at the first swap."""
-    app.set_background_color(1.0, 1.0, 1.0)    # swap_buffer clears the next frame to it
-    w, h = app.window.get_width(), app.window.get_height()
-    size = 0.5
-    x = max(12, (w - int(len(text) * 64 * size * 0.32)) // 2)    # about centered: no text measure in the bindings
+    """A loading screen shown until the first frame."""
     for _ in range(frames):
-        app.draw_text(text, x, h // 2, size, [0.1, 0.1, 0.1, 1.0])
-        app.swap_buffer()
-    app.set_background_color(0.95, 0.95, 0.95)    # TinyOpenGL3App's own, for --raster
+        draw_progress(app, "TinyPathTracer", text, "", None)
 
 
 def main():
@@ -1290,9 +1351,12 @@ def main():
         if not app.set_vsync(args.vsync):
             print(f"could not turn vsync {'on' if args.vsync else 'off'} (the driver's setting applies)")
         splash(app, "Please wait a little while loading assets")
+    on_progress = None
+    if not args.headless:
+        on_progress = lambda heading, detail="", frac=None: draw_progress(app, title, heading, detail, frac)
     if not args.raster and not cuda_only:
         app.renderer.enable_path_tracer(True, args.cuda_device)
-    viewer = Viewer(p, app, args.variant, args.camera)
+    viewer = Viewer(p, app, args.variant, args.camera, on_progress=on_progress)
     viewer.show(args.model)
     tracer = app.renderer.path_tracer
     second = args.second_gpu
@@ -1461,10 +1525,15 @@ def main():
                     state["switch"] = names[k]
             name, state["switch"] = state["switch"], None
             if name and name != viewer.name:
-                message(app, f"loading {name}{'' if downloaded(name) else ' (downloading it first)'} ...")
-                app.swap_buffer()
+                if on_progress:
+                    on_progress(f"Loading {name}",
+                                "" if downloaded(name) else "Preparing download...", None)
+                else:
+                    message(app, f"loading {name}{'' if downloaded(name) else ' (downloading it first)'} ...")
+                    app.swap_buffer()
                 viewer.show(name)
                 fly.reset(viewer.camera)
+                window.set_window_title(title + hint)
             fly.update()
             frame()
             if state["save"]:

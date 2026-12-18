@@ -235,6 +235,6 @@ IF (WIN32)
   TARGET_LINK_LIBRARIES(pytinyopengl3 ${PYTHON_LIBRARIES} Opengl32)
   
 ELSEIF (APPLE)
-  SET_TARGET_PROPERTIES(pytinyopengl3 PROPERTIES LINK_FLAGS "-undefined dynamic_lookup")
+  SET_TARGET_PROPERTIES(pytinyopengl3 PROPERTIES SUFFIX ".so" LINK_FLAGS "-undefined dynamic_lookup")
 ENDIF ()
 

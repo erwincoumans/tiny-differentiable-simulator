@@ -67,6 +67,8 @@ def parallelCCompile(self,
         if _platform == "darwin":
             if src.endswith('.cpp') or src.endswith('.cc'):
                 newcc_args = cc_args + ["-mmacosx-version-min=10.15", "-std=c++17", "-stdlib=libc++"]
+            elif src.endswith('.mm'):
+                newcc_args = cc_args + ["-mmacosx-version-min=10.15", "-std=c++17", "-stdlib=libc++", "-fobjc-arc"]
         self._compile(obj, src, ext, newcc_args, extra_postargs, pp_opts)
 
     # convert to list, imap is evaluated on-demand
@@ -76,8 +78,11 @@ def parallelCCompile(self,
 
 
 import distutils.ccompiler
+import distutils.unixccompiler
 
 distutils.ccompiler.CCompiler.compile = parallelCCompile
+if '.mm' not in distutils.unixccompiler.UnixCCompiler.src_extensions:
+    distutils.unixccompiler.UnixCCompiler.src_extensions.append('.mm')
 
 # see http://stackoverflow.com/a/8719066/295157
 import os
@@ -116,7 +121,7 @@ else:
 sources = ["third_party/tinyxml2/tinyxml2.cpp"]
 
 path_tracer_sources = [
-    "src/visualizer/cuda/tiny_path_tracer.cpp",
+    "src/visualizer/metal/tiny_path_tracer.mm" if _platform == "darwin" else "src/visualizer/cuda/tiny_path_tracer.cpp",
     "src/visualizer/tiny_camera.cpp",
     "src/visualizer/tiny_obj_shapes.cpp",
     "third_party/stb_image/stb_image.cpp",
@@ -190,7 +195,7 @@ elif _platform == "win32":
     
 elif _platform == "darwin":
     print("darwin!")
-    os.environ['LDFLAGS'] = '-framework Cocoa -mmacosx-version-min=10.15 -stdlib=libc++ -framework OpenGL'
+    os.environ['LDFLAGS'] = '-framework Cocoa -mmacosx-version-min=10.15 -stdlib=libc++ -framework OpenGL -framework Metal -framework Foundation'
     CXX_FLAGS += '-DB3_NO_PYTHON_FRAMEWORK '
     CXX_FLAGS += '-DHAS_SOCKLEN_T '
     CXX_FLAGS += '-D_DARWIN '
@@ -236,6 +241,7 @@ CXX_FLAGS_TDS = CXX_FLAGS + '-DENABLE_TEST_ENVS ' + '-DNOMINMAX '
 # the times of their sources
 header_depends = (glob("src/**/*.hpp", recursive=True) +
                   glob("src/**/*.h", recursive=True) +
+                  glob("src/**/*.mm", recursive=True) +
                   glob("examples/environments/*.h") +
                   glob("examples/kernels/*/generated/*.h"))
 

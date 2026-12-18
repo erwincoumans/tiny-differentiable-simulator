@@ -59,14 +59,14 @@ namespace TINY
       }
 
         TinyMatrix6x3& operator-=(const TinyMatrix6x3& mat) {
-            m_top -= mat.m_topLeftMat;
-            m_bottom -= mat.m_bottomLeftMat;
+            m_top -= mat.m_top;
+            m_bottom -= mat.m_bottom;
             return *this;
         }
 
         TinyMatrix6x3& operator+=(const TinyMatrix6x3& mat) {
-            m_top += mat.m_topLeftMat;
-            m_bottom += mat.m_bottomLeftMat;
+            m_top += mat.m_top;
+            m_bottom += mat.m_bottom;
             return *this;
         }
 

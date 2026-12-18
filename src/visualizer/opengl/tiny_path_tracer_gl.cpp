@@ -1,4 +1,7 @@
 // Interactive TinyPathTracer adapter. All graphics access stays here.
+#ifdef __APPLE__
+#include "../metal/tiny_path_tracer_gl.cpp"
+#else
 #include "tiny_gl_instancing_renderer.h"
 #include "tiny_opengl_include.h"
 #include "../cuda/tiny_path_tracer_interop.h"
@@ -346,3 +349,4 @@ bool TinyPathTracer::render_tiled(TinyGLInstancingRenderer& renderer, const std:
   fprintf(stderr, "TinyPathTracer: %s\nTinyPathTracer: rasterizing instead.\n", last_error().c_str());
   return false;
 }
+#endif  // !__APPLE__
