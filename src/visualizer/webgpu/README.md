@@ -56,11 +56,15 @@ it (as do `?dpr=` and `?scale=` in the URL). When the view stays still the image
 leaving the GPU alone until the camera moves.
 
 ## Chrome on Linux
-Chrome on Linux gives WebGPU a software renderer (SwiftShader, on the CPU) unless it runs on Vulkan; the page then
-says so instead of starting (add `?cpu=1` to run it anyway, very slowly). Start Chrome with WebGPU and its own
-drawing on Vulkan (with Vulkan alone, the image stays blank):
+Chrome on Linux runs WebGPU on Vulkan, which it turns on by default only for some GPUs: Intel Gen12+, and NVIDIA
+with a 2024 or newer driver on **Wayland**. Elsewhere (NVIDIA on X11, for one) WebGPU finds no GPU: recent Chrome
+then has no adapter at all (older Chrome gave a software renderer, SwiftShader, on the CPU), and the page says so
+instead of starting. Set these four to *Enabled* in `chrome://flags` and restart Chrome:
+`#enable-unsafe-webgpu`, `#enable-vulkan`, `#vulkan-from-angle`, `#default-angle-vulkan`.
+Or start Chrome with WebGPU and its own drawing on Vulkan (with Vulkan alone, the image stays blank):
 ```bash
 google-chrome --enable-unsafe-webgpu --use-angle=vulkan \
     --enable-features=Vulkan,VulkanFromANGLE,DefaultANGLEVulkan
 ```
-`chrome://gpu` shows whether WebGPU is *Hardware accelerated*.
+`chrome://gpu` shows whether WebGPU is *Hardware accelerated*. Where Chrome does give the CPU renderer, `?cpu=1` in
+the URL runs on it anyway (very slowly).

@@ -152,26 +152,38 @@ export class WebGPUPathTracer {
     if (!navigator.gpu) {
       throw new Error('WebGPU is not supported in this browser. Try Chrome 113+ or Safari 18+.');
     }
+    // Chrome on Linux runs WebGPU on Vulkan, which it turns on by default only for some GPUs (Intel Gen12+, and
+    // NVIDIA with a 2024 or newer driver on Wayland: not NVIDIA on X11). Elsewhere it has only its CPU renderer
+    // (SwiftShader), which recent Chrome blocklists (crbug.com/40057808), so requestAdapter gives null; older
+    // Chrome gave SwiftShader.
+    const linuxHowTo =
+      'On Linux, Chrome turns WebGPU on by default only for some GPUs (Intel, and NVIDIA on Wayland). Elsewhere ' +
+      '(NVIDIA on X11, for one), set these four to Enabled in chrome://flags and restart Chrome:\n\n' +
+      '  #enable-unsafe-webgpu  #enable-vulkan\n' +
+      '  #vulkan-from-angle     #default-angle-vulkan\n\n' +
+      'or start Chrome with WebGPU on Vulkan, and Chrome\'s own drawing on Vulkan too (else the image stays ' +
+      'blank):\n\n' +
+      '  google-chrome --enable-unsafe-webgpu --use-angle=vulkan \\\n' +
+      '      --enable-features=Vulkan,VulkanFromANGLE,DefaultANGLEVulkan\n\n' +
+      'chrome://gpu shows whether WebGPU is "Hardware accelerated".';
+    const onLinux = /Linux/.test(navigator.userAgent) && !/Android/.test(navigator.userAgent);
     const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
     if (!adapter) {
-      throw new Error('Failed to acquire a WebGPU GPU adapter.');
+      throw new Error(onLinux
+        ? `This browser found no GPU for WebGPU.\n\n${linuxHowTo}`
+        : 'This browser found no GPU for WebGPU: chrome://gpu (in Chrome) shows why.');
     }
-    // A software adapter (Chrome's SwiftShader, on the CPU): Chrome on Linux gives one when its WebGPU has no
-    // hardware Vulkan. The path tracer would take minutes to compile and run at a few frames a second on every
-    // CPU core (the computer then hardly responds): say how to get the GPU instead (?cpu=1 runs it anyway).
+    // A software adapter (Chrome's SwiftShader, on the CPU). The path tracer would take minutes to compile and
+    // run at a few frames a second on every CPU core (the computer then hardly responds): say how to get the GPU
+    // instead (?cpu=1 runs it anyway).
     const info = adapter.info || {};
     const software = info.isFallbackAdapter || adapter.isFallbackAdapter ||
       /swiftshader|llvmpipe|software/i.test(`${info.vendor} ${info.architecture} ${info.description}`);
     if (software && new URLSearchParams(window.location.search).get('cpu') !== '1') {
       throw new Error(
         'WebGPU runs on the CPU here (a software renderer), not on the GPU: the path tracer would be far too slow ' +
-        'and keep the whole computer busy.\n\n' +
-        'On Linux, start Chrome with WebGPU on Vulkan, and Chrome\'s own drawing on Vulkan too (else the image ' +
-        'stays blank):\n\n' +
-        '  google-chrome --enable-unsafe-webgpu --use-angle=vulkan \\\n' +
-        '      --enable-features=Vulkan,VulkanFromANGLE,DefaultANGLEVulkan\n\n' +
-        'chrome://gpu shows whether WebGPU is "Hardware accelerated". Add ?cpu=1 to the URL to run it on the ' +
-        'CPU anyway.');
+        'and keep the whole computer busy.\n\n' + (onLinux ? `${linuxHowTo}\n\n` : '') +
+        'Add ?cpu=1 to the URL to run it on the CPU anyway.');
     }
     // the adapter's own limits: a 4K output traced at full resolution needs buffers of 1.6 GB (see resize)
     const maxBuf = adapter.limits.maxBufferSize;
