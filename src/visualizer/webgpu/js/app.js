@@ -344,7 +344,7 @@ async function main() {
   selRes.addEventListener('change', () => {
     resChoice = selRes.value;
     try { localStorage.setItem('tds_resolution', resChoice); } catch {}
-    if (resChoice === 'auto') { calibrated = false; autoDpr = autoMax; resizeViewport(); calibrateResolution(); }
+    if (resChoice === 'auto') { autoDpr = autoMax; resizeViewport(); calibrateResolution(); }
     else { calib = null; resizeViewport(); }
   });
 
@@ -353,14 +353,16 @@ async function main() {
   // (onSubmittedWorkDone), so its time is the GPU's, not the display's refresh rate. From the median time, the
   // best resolution and trace scale whose predicted time fits the frame budget are chosen (the cost goes with the
   // pixels: the resolution squared times the traced fraction squared, plus the post-processing at the output's
-  // resolution), and timed in turn: kept if they fit (with 15% to spare), else the next cheaper ones are tried, for
+  // resolution), and timed in turn: kept if they fit (10% over at most), else the next cheaper ones are tried, for
   // at most MAX_ROUNDS. The choice is kept for this GPU between visits ("Re-measure performance" times it again);
   // the Resolution menu and the Scale slider override it, as do ?dpr= and ?scale=.
   const WARMUP = 20;
   const MEASURE_FRAMES = 24;
   const MEASURE_SECONDS = 1.5;
   const MAX_ROUNDS = 3;
-  const BUDGET_MS = touchPhone ? 20 : 12;
+  // the GPU's time a frame: on desktops well under a 60 Hz display's 16.7 ms (60 FPS, with room for the browser's
+  // compositing), on phones about 30-50 FPS (heat, battery)
+  const BUDGET_MS = touchPhone ? 20 : 11;
   const autoTop = touchPhone ? 1.0 : Math.min(Math.max(1, window.devicePixelRatio || 1), 2);
   const toast = document.getElementById('toast');
   let toastTimer = 0;
@@ -372,11 +374,12 @@ async function main() {
   };
   const qualityText = (d, sc) => `resolution ${Math.round(d * 100)}% \u00b7 trace ${sc.toFixed(2)}x`;
   let calib = null;
-  let calibrated = false;
-  // the choice, kept for this GPU (and kind of screen) between visits: measured once, not at every visit
-  const perfKey = () => {
+  // the choice for each scene (their costs differ a lot: the Cornell box, the Bistro), kept for this GPU (and kind
+  // of screen) between visits: each scene is timed the first time it shows, not at every visit
+  const perfKey = (sceneId = currentSceneId) => {
     const i = pt.adapter?.info || {};
-    return `tds_perf_v1|${i.vendor}|${i.architecture}|${i.device}|${i.description}|${touchPhone ? 'phone' : autoTop}`;
+    return `tds_perf_v2|${sceneId}|${i.vendor}|${i.architecture}|${i.device}|${i.description}|` +
+      (touchPhone ? 'phone' : autoTop);
   };
   function applyQuality(d, sc) {
     autoDpr = d;
@@ -393,13 +396,12 @@ async function main() {
       startMeasure(calib.round);
       return;
     }
-    if (resChoice !== 'auto' || (calibrated && !force)) { calib = null; return; }
-    calibrated = true;
+    if (resChoice !== 'auto') { calib = null; return; }
     if (!force) {
       try {
         const kept = JSON.parse(localStorage.getItem(perfKey()) || 'null');
         if (kept && kept.d > 0 && kept.sc > 0) {
-          console.log(`[TinyPathTracer] quality for this GPU, measured before: ${qualityText(kept.d, kept.sc)}`);
+          console.log(`[TinyPathTracer] ${currentSceneId}: quality measured before: ${qualityText(kept.d, kept.sc)}`);
           applyQuality(kept.d, kept.sc);
           return;
         }
@@ -428,7 +430,8 @@ async function main() {
   function acceptQuality(d, sc, ms) {
     console.log(`[TinyPathTracer] auto quality: ${qualityText(d, sc)} (${ms.toFixed(2)} ms a frame on the GPU)`);
     try { localStorage.setItem(perfKey(), JSON.stringify({ d, sc, ms })); } catch {}
-    showToast(`Quality for this GPU: ${Math.round(d * 100)}% \u00b7 trace ${sc.toFixed(2)}x (${ms.toFixed(1)} ms). ` +
+    const label = MODELS.find((m) => m.id === currentSceneId)?.label || currentSceneId;
+    showToast(`${label}: ${Math.round(d * 100)}% \u00b7 trace ${sc.toFixed(2)}x for this GPU (${ms.toFixed(1)} ms). ` +
       'Change it in the \u2630 menu.', 5);
   }
   function finishMeasure() {
@@ -438,7 +441,7 @@ async function main() {
     const ms = samples[samples.length >> 1];
     const cost = (d, sc) => d * d * (0.3 + sc * sc);
     console.log(`[TinyPathTracer] round ${round}: ${ms.toFixed(2)} ms a frame on the GPU at ${qualityText(d0, s0)}`);
-    if (round > 0 && (ms <= BUDGET_MS * 1.15 || round >= MAX_ROUNDS)) {
+    if (round > 0 && (ms <= BUDGET_MS * 1.1 || round >= MAX_ROUNDS)) {
       acceptQuality(d0, s0, ms);     // checked: it fits (or the last try)
       return;
     }

@@ -47,9 +47,10 @@ Open **http://127.0.0.1:8765/** in Chrome or Safari.
 | Touch: drag / two-finger drag / pinch | Look / pan / move forward or back (the settings open as a bottom sheet: swipe it down, tap the image or press `✕` to close it) |
 
 ## Quality and Performance
-At the first visit the page times the GPU for a few seconds on the Cornell box (each frame waits for the previous
-one, so the GPU's time is measured, not the display's refresh rate) and picks the resolution and trace scale that
-fit about 12 ms a frame (20 ms on phones); it then checks that choice, and keeps it for this GPU between visits.
+The first time a scene shows, the page times the GPU for a few seconds (each frame waits for the previous one, so
+the GPU's time is measured, not the display's refresh rate) and picks the best resolution and trace scale that keep
+it at about 11 ms a frame, for 60 FPS (20 ms on phones); it then checks that choice, and keeps it for this scene and
+GPU between visits.
 **Re-measure performance** in the settings times it again; the **Resolution** menu and the **Scale** slider override
 it (as do `?dpr=` and `?scale=` in the URL). When the view stays still the image converges and tracing pauses,
 leaving the GPU alone until the camera moves.
