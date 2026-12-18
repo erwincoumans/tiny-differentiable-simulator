@@ -108,6 +108,13 @@ struct DeviceBuffer {
 
 void tiny_path_tracer_set_cubin_dir(const std::string& /*dir*/) {}
 std::string tiny_path_tracer_shipped_cubin(int /*compute_capability*/) { return "metal"; }
+std::vector<std::string> tiny_path_tracer_cubin_names(int /*compute_capability*/) { return {}; }
+std::string tiny_path_tracer_cubin_cache_dir() { return ""; }
+// Metal compiles the kernels at every start (init() prints this first)
+static const char* const kMetalCompileMessage = "TinyPathTracer: Metal compiling the kernels";
+std::string tiny_path_tracer_compile_message(int /*cuda_device*/, int /*compute_capability*/) {
+  return kMetalCompileMessage;
+}
 
 struct TinyPathTracer::Impl {
   int device{0};
@@ -352,6 +359,8 @@ struct TinyPathTracer::Impl {
         source += "\n";
       }
 
+      printf("%s\n", kMetalCompileMessage);
+      fflush(stdout);
       const auto t0 = std::chrono::steady_clock::now();
       MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
       if (@available(macOS 15.0, *)) {

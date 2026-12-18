@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>TinyPathTracer — WebGPU</title>
   <style>
     :root {
@@ -20,7 +20,10 @@
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
       font-size: 13px; user-select: none;
     }
-    #viewport { display: block; width: 100vw; height: 100vh; cursor: grab; }
+    #viewport {
+      display: block; width: 100vw; height: 100vh; height: 100dvh; cursor: grab;
+      touch-action: none;   /* touch drags turn the camera instead of scrolling or zooming the page */
+    }
     #viewport:active { cursor: grabbing; }
 
     #hud {
@@ -35,10 +38,21 @@
     #hud.hidden { display: none; }
     #hud:not(.hidden) ~ #hud-toggle-pill { display: none; }
 
+    .hud-grabber { display: none; }
     .hud-header {
-      display: flex; align-items: center; justify-content: space-between;
+      display: flex; align-items: center; gap: 8px;
       margin-bottom: 6px; padding-bottom: 6px; border-bottom: 1px solid var(--border);
     }
+    .hud-header .hud-badge { margin-right: auto; }
+    /* the panel's close button: a clear X, 44 px on touch screens (Apple's smallest touch target) */
+    .hud-close {
+      flex: none; width: 30px; height: 30px; margin: -4px -6px -4px 0; padding: 0;
+      display: flex; align-items: center; justify-content: center;
+      border-radius: 50%; border: none; background: rgba(255, 255, 255, 0.10);
+      color: var(--text); font-size: 20px; line-height: 1; cursor: pointer;
+    }
+    .hud-close:hover { background: rgba(255, 255, 255, 0.2); }
+    .help-touch { display: none; }
     .hud-title { font-weight: 600; font-size: 14px; }
     .hud-badge {
       font-size: 10px; font-weight: 600; text-transform: uppercase;
@@ -101,13 +115,95 @@
       font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, monospace; font-size: 10px;
     }
 
+    /* the menu button (when the panel is closed): a small round hamburger in the corner, out of the image's way */
     #hud-toggle-pill {
-      position: fixed; bottom: 12px; left: 12px;
-      background: var(--panel); border: 1px solid var(--border);
-      color: var(--muted); border-radius: 6px; padding: 4px 9px;
-      font-size: 11px; cursor: pointer; backdrop-filter: blur(8px);
+      position: fixed; top: 12px; left: 12px; width: 36px; height: 36px; padding: 0;
+      display: flex; align-items: center; justify-content: center;
+      background: rgba(15, 18, 25, 0.55); border: 1px solid var(--border); border-radius: 50%;
+      color: var(--text); cursor: pointer; opacity: 0.8;
+      backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
     }
-    #hud-toggle-pill:hover { color: var(--text); }
+    #hud-toggle-pill:hover { opacity: 1; background: var(--panel); }
+    /* without input for a few seconds the menu button fades out, as a video player's controls (clean screenshots
+       and recordings); moving the mouse or touching the screen brings it back */
+    #hud-toggle-pill { transition: opacity 0.4s ease; }
+    body.idle #hud-toggle-pill { opacity: 0; pointer-events: none; }
+    body.idle #viewport { cursor: none; }
+    #hud-toggle-pill svg { width: 18px; height: 18px; }
+    /* the previous / next scene buttons, at the screen's edges, as discreet as the menu button */
+    .scene-nav {
+      position: fixed; top: 50%; transform: translateY(-50%); width: 36px; height: 36px; padding: 0;
+      display: flex; align-items: center; justify-content: center;
+      background: rgba(15, 18, 25, 0.55); border: 1px solid var(--border); border-radius: 50%;
+      color: var(--text); cursor: pointer; opacity: 0.8; transition: opacity 0.4s ease;
+      backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+    }
+    .scene-nav:hover { opacity: 1; background: var(--panel); }
+    .scene-nav svg { width: 18px; height: 18px; }
+    .scene-nav.prev { left: 12px; }
+    .scene-nav.next { right: 12px; }
+    #hud:not(.hidden) ~ .scene-nav { display: none; }
+    body.idle .scene-nav { opacity: 0; pointer-events: none; }
+
+    /* Phones (and small touch screens): the panel is a bottom sheet, as on iOS: full width, a grabber to swipe it
+       down, a 44 px close button, closed at start (the render first); a big Settings button opens it again. */
+    @media (max-width: 640px), (pointer: coarse) and (max-width: 1024px) {
+      #hud {
+        top: auto; left: 0; right: 0; bottom: 0; width: auto;
+        max-height: 50vh; max-height: 50dvh;
+        border-radius: 16px 16px 0 0; border-bottom: none;
+        padding: 0 16px calc(14px + env(safe-area-inset-bottom));
+        padding-left: calc(16px + env(safe-area-inset-left));
+        padding-right: calc(16px + env(safe-area-inset-right));
+        font-size: 15px; overscroll-behavior: contain;
+        transition: transform 0.25s cubic-bezier(0.2, 0.8, 0.2, 1);
+        z-index: 15;
+      }
+      #hud.dragging { transition: none; }
+      .hud-grabber {
+        display: block; position: sticky; top: 0; z-index: 1;
+        padding: 8px 0 4px; margin: 0 -16px; touch-action: none; cursor: grab;
+        background: linear-gradient(var(--panel), var(--panel));
+      }
+      .hud-grabber::before {
+        content: ""; display: block; width: 40px; height: 5px; margin: 0 auto;
+        border-radius: 3px; background: rgba(255, 255, 255, 0.38);
+      }
+      .hud-header { touch-action: none; padding-top: 2px; }
+      .hud-title { font-size: 17px; }
+      .hud-close { width: 44px; height: 44px; margin: -6px -8px -6px 0; font-size: 26px; }
+      .stats { font-size: 12px; }
+      select, button { font-size: 16px; }   /* 16 px: iOS Safari zooms into smaller form fields on focus */
+      select { padding: 8px 10px; min-height: 40px; }
+      button { min-height: 44px; }
+      .toggles label { font-size: 15px; min-height: 36px; }
+      .toggles input { width: 20px; height: 20px; }
+      input[type="range"] { min-height: 32px; }
+      .val { width: 48px; font-size: 13px; }
+      .help { font-size: 13px; }
+      .help-keys { display: none; }
+      .help-touch { display: block; }
+      #hud-toggle-pill {
+        top: calc(10px + env(safe-area-inset-top)); left: calc(10px + env(safe-area-inset-left));
+        width: 44px; height: 44px; min-height: 44px;   /* Apple's smallest touch target, but light to the eye */
+      }
+      #hud-toggle-pill svg { width: 20px; height: 20px; }
+      #toast { top: calc(62px + env(safe-area-inset-top)); }   /* below the menu button */
+      .scene-nav { width: 44px; height: 44px; }
+      .scene-nav.prev { left: calc(8px + env(safe-area-inset-left)); }
+      .scene-nav.next { right: calc(8px + env(safe-area-inset-right)); }
+    }
+
+    /* a short note at the top (such as the performance measurement at startup), over the image, not in the way */
+    #toast {
+      position: fixed; top: calc(12px + env(safe-area-inset-top)); left: 50%; transform: translateX(-50%);
+      max-width: min(520px, calc(100vw - 24px)); padding: 8px 14px; border-radius: 10px;
+      background: var(--panel); border: 1px solid var(--border); color: var(--text);
+      backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+      font-size: 13px; text-align: center; pointer-events: none; z-index: 22;
+      opacity: 0; transition: opacity 0.3s ease;
+    }
+    #toast.visible { opacity: 1; }
 
     #loading-overlay {
       position: fixed; inset: 0; display: none; align-items: center; justify-content: center;
@@ -158,10 +254,13 @@
 <body>
   <canvas id="viewport"></canvas>
 
-  <div id="hud">
+  <div id="hud" role="dialog" aria-label="Settings">
+    <div class="hud-grabber" aria-hidden="true"></div>
     <div class="hud-header">
       <span class="hud-title">TinyPathTracer</span>
       <span class="hud-badge">WebGPU</span>
+      <button id="hud-close" class="hud-close" type="button" aria-label="Close settings"
+              title="Close (H or Esc)">&times;</button>
     </div>
 
     <div class="stats">
@@ -191,6 +290,11 @@
     <div class="row">
       <label for="sel-tonemap">Tonemap</label>
       <select id="sel-tonemap"></select>
+    </div>
+
+    <div class="row">
+      <label for="sel-res">Resolution</label>
+      <select id="sel-res" title="The image's pixels per screen point: lower is faster (Auto lowers it while frames are slow)"></select>
     </div>
 
     <div class="row">
@@ -225,18 +329,37 @@
       <button id="btn-png">Save PNG (P)</button>
       <button id="btn-reset">Reset Cam (R)</button>
       <button id="btn-cache">Clear Cache</button>
+      <button id="btn-measure" style="grid-column: 1 / -1"
+              title="Time this GPU again and choose the resolution and trace scale from it (Auto)">Re-measure performance</button>
     </div>
     <input id="file-input" type="file" accept=".zip,.glb,.gltf" style="display:none" />
 
-    <div class="help">
+    <div class="help help-keys">
       <kbd>WASD</kbd>/<kbd>QE</kbd> fly (<kbd>Shift</kbd> fast) &middot; Left-drag look &middot; Right-drag pan &middot;
       <kbd>1-9</kbd>/<kbd>N</kbd>/<kbd>B</kbd> scenes &middot; <kbd>F</kbd> Cornell 2026 cams &middot;
       <kbd>V</kbd> denoise &middot; <kbd>Y</kbd> TAA &middot; <kbd>T</kbd> scale &middot; <kbd>-/=</kbd> exposure &middot;
-      <kbd>P</kbd> PNG &middot; <kbd>H</kbd> panel
+      <kbd>P</kbd> PNG &middot; <kbd>H</kbd>/<kbd>Esc</kbd> panel &middot; double-click resets the view
+    </div>
+    <div class="help help-touch">
+      Drag to look around &middot; two-finger drag to pan &middot; pinch to move forward or back &middot;
+      double-tap to reset the view &middot; &lsaquo; &rsaquo; for the scenes &middot;
+      tap the image or swipe this panel down to close it
     </div>
   </div>
 
-  <div id="hud-toggle-pill" title="Toggle Panel (H)">Panel (H)</div>
+  <button id="hud-toggle-pill" type="button" title="Settings (H)" aria-label="Open settings">
+    <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 5h14M3 10h14M3 15h14" stroke="currentColor"
+      stroke-width="2" stroke-linecap="round" fill="none"/></svg>
+  </button>
+  <button id="scene-prev" class="scene-nav prev" type="button" title="Previous scene (B)" aria-label="Previous scene">
+    <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M12.5 4l-6 6 6 6" stroke="currentColor" stroke-width="2"
+      stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>
+  </button>
+  <button id="scene-next" class="scene-nav next" type="button" title="Next scene (N)" aria-label="Next scene">
+    <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M7.5 4l6 6-6 6" stroke="currentColor" stroke-width="2"
+      stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>
+  </button>
+  <div id="toast" role="status" aria-live="polite"></div>
   <div id="drop-overlay">Drop .zip, .glb, or .gltf archive to load &amp; cache</div>
 
   <div id="loading-overlay">

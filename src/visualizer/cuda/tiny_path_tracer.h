@@ -51,6 +51,23 @@ void tiny_path_tracer_set_cubin_dir(const std::string& dir);
 // with NVRTC.
 std::string tiny_path_tracer_shipped_cubin(int compute_capability);
 
+// The names of the cubins of the kernels that a GPU of this compute capability
+// loads, the best first: its own architecture's, then those of the earlier
+// minor versions of its major version.
+std::vector<std::string> tiny_path_tracer_cubin_names(int compute_capability);
+
+// A folder in the path tracer's cache (TINY_PATH_TRACER_CACHE, else
+// ~/.cache/tinyopengl3) that it also looks in for cubins, after the cubin
+// folder: pytinyopengl3_nvrtc puts those it downloads from PyPI there (the
+// pytinydiffsim-cubins releases). Empty if there is no cache folder.
+std::string tiny_path_tracer_cubin_cache_dir();
+
+// The line the path tracer prints before it compiles its kernels with NVRTC on
+// this CUDA device of this compute capability, which it does at its first
+// frame: empty if it loads a cubin, compiled ahead of time or by NVRTC before
+// (or if NVRTC does not load). An application can show it while it waits.
+std::string tiny_path_tracer_compile_message(int cuda_device, int compute_capability);
+
 enum TinyPathTracerMaterial {
   TINY_MATERIAL_LAMBERTIAN = 0,
   TINY_MATERIAL_METAL = 1,

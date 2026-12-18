@@ -73,6 +73,45 @@ class CudaDriver {
     }
   }
 
+  // The CUDA devices (ordinals) that run the OpenGL context current on the
+  // calling thread: the GPU a window is displayed by. CUDA's interop with the
+  // context is direct there; from another GPU every frame goes through it
+  // (30 times slower, say). Empty if there is none: no current context, no
+  // CUDA, or a context on a GPU that is not NVIDIA's. Creates no CUDA context.
+  static std::vector<int> gl_devices() {
+    static DynamicLibrary library;  // (kept open: the driver is initialized)
+    static std::mutex mutex;
+    std::lock_guard<std::mutex> lock(mutex);
+#ifdef _WIN32
+    const std::vector<std::string> names = {"nvcuda.dll"};
+#else
+    const std::vector<std::string> names = {"libcuda.so.1", "libcuda.so"};
+#endif
+    CUresult (*init)(unsigned) = nullptr;
+    CUresult (*device_count)(int*) = nullptr;
+    CUresult (*device_get)(CUdevice*, int) = nullptr;
+    CUresult (*gl_get_devices)(unsigned*, CUdevice*, unsigned, int) = nullptr;
+    if (!library.is_open() && !library.open(names)) return {};
+    if (!library.load(init, "cuInit") || !library.load(device_count, "cuDeviceGetCount") ||
+        !library.load(device_get, "cuDeviceGet") || !library.load(gl_get_devices, "cuGLGetDevices_v2")) {
+      return {};
+    }
+    int count = 0;
+    if (init(0) != 0 || device_count(&count) != 0 || count <= 0) return {};
+    std::vector<CUdevice> found(count);
+    unsigned n = 0;
+    const int all = 1;  // CU_GL_DEVICE_LIST_ALL
+    if (gl_get_devices(&n, found.data(), unsigned(count), all) != 0) return {};
+    std::vector<int> ordinals;
+    for (unsigned i = 0; i < n && i < unsigned(count); ++i) {
+      for (int ordinal = 0; ordinal < count; ++ordinal) {
+        CUdevice d = 0;
+        if (device_get(&d, ordinal) == 0 && d == found[i]) ordinals.push_back(ordinal);
+      }
+    }
+    return ordinals;
+  }
+
   int device_ordinal() const { return device_ordinal_; }
   CUcontext context() const { return context_; }
   CUdevice device() const { return device_; }

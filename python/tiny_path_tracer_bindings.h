@@ -61,6 +61,18 @@ if not _os.environ.get("TDS_NVRTC_LIBRARY"):
         },
         py::arg("cuda_device") = 0, py::arg("compute_capability") = 0,
         "returns 'metal' on macOS where Metal compiles shaders natively");
+  m.def("path_tracer_cubin_names", [](int /*cuda_device*/, int /*compute_capability*/) {
+          return std::vector<std::string>();
+        },
+        py::arg("cuda_device") = 0, py::arg("compute_capability") = 0, "none on macOS (Metal)");
+  m.def("path_tracer_cubin_cache_dir", []() { return tiny_path_tracer_cubin_cache_dir(); },
+        "an empty string on macOS (Metal)");
+  m.def("cuda_gl_devices", []() { return std::vector<int>(); }, "none on macOS (Metal)");
+  m.def("path_tracer_compile_message", [](int cuda_device, int compute_capability) {
+          return tiny_path_tracer_compile_message(cuda_device, compute_capability);
+        },
+        py::arg("cuda_device") = 0, py::arg("compute_capability") = 0,
+        "what the path tracer prints before Metal compiles its kernels, at its first frame");
 #else
   m.def("nvrtc_error", []() -> std::string {
           try {
@@ -94,6 +106,41 @@ if not _os.environ.get("TDS_NVRTC_LIBRARY"):
         "GPU of this compute capability, such as 120 for sm_120): its path in the pytinydiffsim-cubins package, "
         "which the wheels require (or its name, if built in). An empty string if there is none: the path tracer "
         "then compiles its kernels with NVRTC");
+  m.def("path_tracer_cubin_names", [](int cuda_device, int compute_capability) -> std::vector<std::string> {
+          try {
+            if (compute_capability <= 0) {
+              compute_capability = tds::CudaDriver::get(cuda_device).compute_capability();
+            }
+            return tiny_path_tracer_cubin_names(compute_capability);
+          } catch (const std::exception&) {
+            return {};
+          }
+        },
+        py::arg("cuda_device") = 0, py::arg("compute_capability") = 0,
+        "the names of the cubins of these kernels that the path tracer loads on this CUDA device (or on a GPU of "
+        "this compute capability), the best first: pathtracer-<hash of the kernels' source>-sm_<arch>.cubin. "
+        "Empty if there is no CUDA");
+  m.def("path_tracer_cubin_cache_dir", []() { return tiny_path_tracer_cubin_cache_dir(); },
+        "the folder in the path tracer's cache that it also looks in for cubins, where pytinyopengl3_nvrtc "
+        "puts those it downloads from PyPI. An empty string if there is no cache folder");
+  m.def("cuda_gl_devices", []() { return tds::CudaDriver::gl_devices(); },
+        "the CUDA devices that run the current OpenGL context (a window's: the GPU that displays it). Path trace "
+        "on one of them: from another GPU, every frame goes through it (30 times slower, say). An empty list if "
+        "there is no context, no CUDA, or the context is not on an NVIDIA GPU");
+  m.def("path_tracer_compile_message", [](int cuda_device, int compute_capability) -> std::string {
+          try {
+            if (compute_capability <= 0) {
+              compute_capability = tds::CudaDriver::get(cuda_device).compute_capability();
+            }
+            return tiny_path_tracer_compile_message(cuda_device, compute_capability);
+          } catch (const std::exception&) {
+            return std::string();
+          }
+        },
+        py::arg("cuda_device") = 0, py::arg("compute_capability") = 0,
+        "the line the path tracer prints before it compiles its kernels with NVRTC on this CUDA device, which it "
+        "does at its first frame (about a minute): an empty string if it loads a cubin instead, compiled ahead of "
+        "time or by NVRTC before. Show it while waiting for the first frame");
 #endif
 
   py::class_<TinyCamera>(m, "TinyCamera", py::module_local(local))

@@ -161,6 +161,7 @@ async function main() {
   const selCornellCam = document.getElementById('sel-cornell-cam');
   const selView = document.getElementById('sel-view');
   const selTonemap = document.getElementById('sel-tonemap');
+  const selRes = document.getElementById('sel-res');
   const rngScale = document.getElementById('rng-scale');
   const rngExp = document.getElementById('rng-exp');
   const rngAtrous = document.getElementById('rng-atrous');
@@ -235,7 +236,7 @@ async function main() {
     selTonemap.appendChild(opt);
   });
 
-  const pt = await WebGPUPathTracer.create(canvas, './shaders');
+  const pt = await WebGPUPathTracer.create(canvas, './shaders', setProgress);
   pt.settings.renderScale = 0.5;
 
   const cam = new FlyCamera();
@@ -257,7 +258,22 @@ async function main() {
   if (params.has('camera') && CORNELL_VIEWS.includes(params.get('camera'))) {
     cornellCamName = params.get('camera');
   }
-  if (params.get('hud') === '0') hud.classList.add('hidden');
+  // Phones and small touch screens show the panel as a bottom sheet (index.html), closed at start: the image first
+  const sheetQuery = window.matchMedia('(max-width: 640px), (pointer: coarse) and (max-width: 1024px)');
+  // The panel starts closed (?hud=1 opens it): the image first, the menu button (index.html) in its corner
+  if (params.get('hud') !== '1') hud.classList.add('hidden');
+  // the menu button fades out after IDLE_UI_SECONDS without input (index.html: body.idle)
+  const IDLE_UI_SECONDS = 3;
+  let idleUiTimer = 0;
+  const uiActive = () => {
+    document.body.classList.remove('idle');
+    clearTimeout(idleUiTimer);
+    idleUiTimer = setTimeout(() => document.body.classList.add('idle'), IDLE_UI_SECONDS * 1000);
+  };
+  for (const ev of ['pointermove', 'pointerdown', 'keydown', 'wheel']) {
+    window.addEventListener(ev, uiActive, { capture: true, passive: true });
+  }
+  uiActive();
   if (params.get('animate') === '1') animating = true;
 
   function syncUiFromSettings() {
@@ -283,12 +299,172 @@ async function main() {
     }
   }
 
+  // Resolution: the output's pixels per CSS pixel (the panel's Resolution, kept between visits; ?dpr= sets it).
+  // Auto starts at most 1.5 on desktops and 1 on phones, whose screens have 3 (an iPhone's 1170x2532 would be 9
+  // times the pixels of its 390x844 CSS pixels), and lowers it while frames take long (see adaptResolution).
+  const touchPhone = window.matchMedia('(pointer: coarse)').matches && sheetQuery.matches;
+  const autoMax = touchPhone ? 1.0 : Math.min(window.devicePixelRatio || 1, 1.5);
+  const AUTO_MIN = 0.35;
+  const RES_CHOICES = [2, 1.5, 1, 0.75, 0.5, 0.35].filter((r) => r <= Math.max(1, window.devicePixelRatio || 1));
+  const dprParam = parseFloat(params.get('dpr'));
+  let resChoice = Number.isFinite(dprParam) ? String(Math.max(0.25, Math.min(3, dprParam))) : 'auto';
+  try { if (!Number.isFinite(dprParam)) resChoice = localStorage.getItem('tds_resolution') || 'auto'; } catch {}
+  let autoDpr = autoMax;
+  const currentDpr = () => (resChoice === 'auto' ? autoDpr : parseFloat(resChoice));
+  function fillResolutionMenu() {
+    const cw = window.innerWidth, ch = window.innerHeight;
+    const size = (r) => `${Math.round(cw * r)}x${Math.round(ch * r)}`;
+    selRes.innerHTML = '';
+    const auto = document.createElement('option');
+    auto.value = 'auto';
+    auto.textContent = `Auto (${size(autoDpr)})`;
+    selRes.appendChild(auto);
+    for (const r of RES_CHOICES) {
+      const opt = document.createElement('option');
+      opt.value = String(r);
+      opt.textContent = `${Math.round(r * 100)}% (${size(r)})`;
+      selRes.appendChild(opt);
+    }
+    if (![...selRes.options].some((o) => o.value === resChoice)) {
+      const opt = document.createElement('option');
+      opt.value = resChoice;
+      opt.textContent = `${Math.round(parseFloat(resChoice) * 100)}% (${size(parseFloat(resChoice))})`;
+      selRes.appendChild(opt);
+    }
+    selRes.value = resChoice;
+  }
   function resizeViewport() {
-    const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    const dpr = currentDpr();
     const ow = Math.max(64, Math.round(window.innerWidth * dpr));
     const oh = Math.max(64, Math.round(window.innerHeight * dpr));
     pt.resize(ow, oh);
     stRes.textContent = `${pt.width}x${pt.height}`;
+    fillResolutionMenu();
+  }
+  selRes.addEventListener('change', () => {
+    resChoice = selRes.value;
+    try { localStorage.setItem('tds_resolution', resChoice); } catch {}
+    if (resChoice === 'auto') { calibrated = false; autoDpr = autoMax; resizeViewport(); calibrateResolution(); }
+    else { calib = null; resizeViewport(); }
+  });
+
+  // Auto: the quality is chosen from a measurement at startup, on the first scene (the Cornell box), in rounds of
+  // at least MEASURE_SECONDS: after WARMUP frames, each frame waits for the GPU to finish the one before
+  // (onSubmittedWorkDone), so its time is the GPU's, not the display's refresh rate. From the median time, the
+  // best resolution and trace scale whose predicted time fits the frame budget are chosen (the cost goes with the
+  // pixels: the resolution squared times the traced fraction squared, plus the post-processing at the output's
+  // resolution), and timed in turn: kept if they fit (with 15% to spare), else the next cheaper ones are tried, for
+  // at most MAX_ROUNDS. The choice is kept for this GPU between visits ("Re-measure performance" times it again);
+  // the Resolution menu and the Scale slider override it, as do ?dpr= and ?scale=.
+  const WARMUP = 20;
+  const MEASURE_FRAMES = 24;
+  const MEASURE_SECONDS = 1.5;
+  const MAX_ROUNDS = 3;
+  const BUDGET_MS = touchPhone ? 20 : 12;
+  const autoTop = touchPhone ? 1.0 : Math.min(Math.max(1, window.devicePixelRatio || 1), 2);
+  const toast = document.getElementById('toast');
+  let toastTimer = 0;
+  const showToast = (text, seconds = 0) => {
+    toast.textContent = text;
+    toast.classList.add('visible');
+    clearTimeout(toastTimer);
+    if (seconds > 0) toastTimer = setTimeout(() => toast.classList.remove('visible'), seconds * 1000);
+  };
+  const qualityText = (d, sc) => `resolution ${Math.round(d * 100)}% \u00b7 trace ${sc.toFixed(2)}x`;
+  let calib = null;
+  let calibrated = false;
+  // the choice, kept for this GPU (and kind of screen) between visits: measured once, not at every visit
+  const perfKey = () => {
+    const i = pt.adapter?.info || {};
+    return `tds_perf_v1|${i.vendor}|${i.architecture}|${i.device}|${i.description}|${touchPhone ? 'phone' : autoTop}`;
+  };
+  function applyQuality(d, sc) {
+    autoDpr = d;
+    if (!params.has('scale')) pt.settings.renderScale = sc;
+    syncUiFromSettings();
+    resizeViewport();
+  }
+  function startMeasure(round) {
+    calib = { skip: WARMUP, samples: [], pending: false, dpr: autoDpr, scale: pt.settings.renderScale, round,
+      start: 0 };
+  }
+  function calibrateResolution(force = false) {
+    if (calib && !force) {      // a scene loaded while measuring: that round again, on it
+      startMeasure(calib.round);
+      return;
+    }
+    if (resChoice !== 'auto' || (calibrated && !force)) { calib = null; return; }
+    calibrated = true;
+    if (!force) {
+      try {
+        const kept = JSON.parse(localStorage.getItem(perfKey()) || 'null');
+        if (kept && kept.d > 0 && kept.sc > 0) {
+          console.log(`[TinyPathTracer] quality for this GPU, measured before: ${qualityText(kept.d, kept.sc)}`);
+          applyQuality(kept.d, kept.sc);
+          return;
+        }
+      } catch {}
+    }
+    showToast('Measuring performance...');
+    startMeasure(0);
+  }
+  function measureFrame() {
+    // after the frame is submitted: time it on the GPU (frames wait meanwhile, see frame())
+    if (!calib) return;
+    if (calib.skip > 0) { calib.skip--; return; }
+    if (!calib.start) calib.start = performance.now();
+    const t0 = performance.now();
+    const c = calib;
+    c.pending = true;
+    pt.device.queue.onSubmittedWorkDone().then(() => {
+      if (calib !== c) return;
+      c.samples.push(performance.now() - t0);
+      c.pending = false;
+      if (c.samples.length >= MEASURE_FRAMES && performance.now() - c.start >= MEASURE_SECONDS * 1000) {
+        finishMeasure();
+      }
+    });
+  }
+  function acceptQuality(d, sc, ms) {
+    console.log(`[TinyPathTracer] auto quality: ${qualityText(d, sc)} (${ms.toFixed(2)} ms a frame on the GPU)`);
+    try { localStorage.setItem(perfKey(), JSON.stringify({ d, sc, ms })); } catch {}
+    showToast(`Quality for this GPU: ${Math.round(d * 100)}% \u00b7 trace ${sc.toFixed(2)}x (${ms.toFixed(1)} ms). ` +
+      'Change it in the \u2630 menu.', 5);
+  }
+  function finishMeasure() {
+    const { samples, dpr: d0, scale: s0, round } = calib;
+    calib = null;
+    samples.sort((a, b) => a - b);
+    const ms = samples[samples.length >> 1];
+    const cost = (d, sc) => d * d * (0.3 + sc * sc);
+    console.log(`[TinyPathTracer] round ${round}: ${ms.toFixed(2)} ms a frame on the GPU at ${qualityText(d0, s0)}`);
+    if (round > 0 && (ms <= BUDGET_MS * 1.15 || round >= MAX_ROUNDS)) {
+      acceptQuality(d0, s0, ms);     // checked: it fits (or the last try)
+      return;
+    }
+    const fixedScale = params.has('scale');
+    const scales = fixedScale ? [s0] : [0.5, 0.75, 1.0];
+    const dprs = [...new Set([AUTO_MIN, 0.5, 0.75, 1, 1.25, 1.5, 2, autoTop])].filter((d) => d <= autoTop + 1e-6);
+    let best = null;
+    let cheapest = null;
+    for (const d of dprs) {
+      for (const sc of scales) {
+        // after the first round, only cheaper ones than those just timed (which did not fit)
+        if (round > 0 && cost(d, sc) >= cost(d0, s0) - 1e-9) continue;
+        const predicted = (ms * cost(d, sc)) / cost(d0, s0);
+        const quality = (d * sc) ** 2 + d * 1e-3;    // traced pixels first, then the output's
+        if (!cheapest || cost(d, sc) < cost(cheapest.d, cheapest.sc)) cheapest = { d, sc };
+        if (predicted <= BUDGET_MS && (!best || quality > best.quality)) best = { d, sc, quality };
+      }
+    }
+    best = best || cheapest;
+    if (!best || (best.d === d0 && best.sc === s0)) {
+      acceptQuality(d0, s0, ms);     // what was timed fits best
+      return;
+    }
+    applyQuality(best.d, best.sc);
+    showToast(`Measuring performance: trying ${qualityText(best.d, best.sc)}...`);
+    startMeasure(round + 1);
   }
 
   function applyScene(sceneDesc, id = null) {
@@ -310,12 +486,15 @@ async function main() {
     syncUiFromSettings();
     resizeViewport();
     setProgress(null);
+    calibrateResolution();
   }
 
+  let loadingSceneId = null;   // (the scene being loaded: the edge buttons step on from it)
   async function selectScene(id) {
     if (loadingLock) return;
     const model = MODELS.find((m) => m.id === id) || MODELS[0];
     loadingLock = true;
+    loadingSceneId = model.id;
     try {
       setProgress(`Loading ${model.label}`, 'Checking local browser cache...', 0.05);
       const desc = await loadModel(model, setProgress);
@@ -325,6 +504,7 @@ async function main() {
       showError(e);
     } finally {
       loadingLock = false;
+      loadingSceneId = null;
     }
   }
 
@@ -349,6 +529,7 @@ async function main() {
   selView.addEventListener('change', () => { pt.settings.view = parseInt(selView.value, 10); });
   selTonemap.addEventListener('change', () => { pt.settings.tonemap = parseInt(selTonemap.value, 10); });
   rngScale.addEventListener('input', () => {
+    if (calib) { calib = null; toast.classList.remove('visible'); }
     pt.settings.renderScale = parseFloat(rngScale.value);
     valScale.textContent = `${pt.settings.renderScale.toFixed(2)}x`;
     resizeViewport();
@@ -369,11 +550,60 @@ async function main() {
   chkAnimate.addEventListener('change', () => { animating = chkAnimate.checked; });
 
   document.getElementById('btn-reset').addEventListener('click', () => cam.reset());
+  document.getElementById('btn-measure').addEventListener('click', () => {
+    // from the defaults (Auto), timed again; the choice replaces the kept one
+    resChoice = 'auto';
+    try { localStorage.setItem('tds_resolution', 'auto'); } catch {}
+    autoDpr = autoMax;
+    if (!params.has('scale')) pt.settings.renderScale = 0.5;
+    syncUiFromSettings();
+    resizeViewport();
+    calibrateResolution(true);
+    if (sheetQuery.matches) setHud(false);    // (the image, unobstructed, while it measures)
+  });
   document.getElementById('btn-cache').addEventListener('click', async () => {
     await clearAssetCache();
     await refreshSceneDropdown(currentSceneId);
   });
-  document.getElementById('hud-toggle-pill').addEventListener('click', () => hud.classList.toggle('hidden'));
+  const setHud = (open) => {
+    hud.style.transform = '';
+    hud.classList.toggle('hidden', !open);
+  };
+  document.getElementById('hud-toggle-pill').addEventListener('click', () => setHud(true));
+  document.getElementById('hud-close').addEventListener('click', () => setHud(false));
+
+  // Swipe the sheet down by its grabber or header to close it (as iOS sheets): it follows the finger and closes
+  // past a third of its height or on a quick flick, else springs back.
+  let sheetDrag = null;
+  const sheetHandles = [hud.querySelector('.hud-grabber'), hud.querySelector('.hud-header')];
+  for (const el of sheetHandles) {
+    el.addEventListener('pointerdown', (e) => {
+      if (!sheetQuery.matches || e.target.closest('button')) return;
+      sheetDrag = { id: e.pointerId, y0: e.clientY, t0: performance.now(), dy: 0 };
+      el.setPointerCapture(e.pointerId);
+      hud.classList.add('dragging');
+    });
+    el.addEventListener('pointermove', (e) => {
+      if (!sheetDrag || e.pointerId !== sheetDrag.id) return;
+      sheetDrag.dy = Math.max(0, e.clientY - sheetDrag.y0);
+      hud.style.transform = `translateY(${sheetDrag.dy}px)`;
+    });
+    const end = (e) => {
+      if (!sheetDrag || e.pointerId !== sheetDrag.id) return;
+      const { dy, t0 } = sheetDrag;
+      sheetDrag = null;
+      hud.classList.remove('dragging');
+      const flick = dy / Math.max(1, performance.now() - t0) > 0.5;   // px per ms
+      if (dy > hud.offsetHeight / 3 || (flick && dy > 24)) {
+        hud.style.transform = `translateY(${hud.offsetHeight}px)`;
+        setTimeout(() => setHud(false), 200);
+      } else {
+        hud.style.transform = '';
+      }
+    };
+    el.addEventListener('pointerup', end);
+    el.addEventListener('pointercancel', end);
+  }
 
   async function savePng() {
     const { width, height, data } = await pt.readPixels();
@@ -421,16 +651,42 @@ async function main() {
     if (file) handleFile(file);
   });
 
+  // Mouse: left-drag looks around, right- or middle-drag pans. Touch: one finger looks around, two fingers pan
+  // (their midpoint) and pinch to move forward or back. A tap (no drag) on the image closes the bottom sheet.
   let dragMode = 0;
   let lastX = 0, lastY = 0;
+  const touches = new Map();   // pointerId -> {x, y}
+  let pinch = null;            // {mx, my, dist} of the two fingers
+  let tap = null;
+  const twoFingers = () => {
+    const [a, b] = [...touches.values()];
+    return { mx: (a.x + b.x) / 2, my: (a.y + b.y) / 2, dist: Math.hypot(a.x - b.x, a.y - b.y) };
+  };
   canvas.addEventListener('contextmenu', (e) => e.preventDefault());
   canvas.addEventListener('pointerdown', (e) => {
     canvas.setPointerCapture(e.pointerId);
+    tap = touches.size === 0 ? { x: e.clientX, y: e.clientY, t: performance.now() } : null;
+    if (e.pointerType === 'touch') {
+      touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (touches.size === 2) pinch = twoFingers();
+    }
     dragMode = (e.button === 2 || e.button === 1) ? 2 : 1;
     lastX = e.clientX;
     lastY = e.clientY;
   });
   canvas.addEventListener('pointermove', (e) => {
+    if (tap && Math.hypot(e.clientX - tap.x, e.clientY - tap.y) > 8) tap = null;
+    if (e.pointerType === 'touch' && touches.has(e.pointerId)) {
+      touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (touches.size >= 2) {
+        if (!pinch) pinch = twoFingers();
+        const now = twoFingers();
+        cam.pan(now.mx - pinch.mx, now.my - pinch.my);
+        cam.dolly((now.dist - pinch.dist) / 40);
+        pinch = now;
+        return;
+      }
+    }
     if (!dragMode) return;
     const dx = e.clientX - lastX;
     const dy = e.clientY - lastY;
@@ -439,16 +695,70 @@ async function main() {
     if (dragMode === 1) cam.rotate(dx, dy);
     else cam.pan(dx, dy);
   });
-  canvas.addEventListener('pointerup', () => { dragMode = 0; });
+  const pointerEnd = (e) => {
+    const wasTap = tap && e.type === 'pointerup' && performance.now() - tap.t < 350 && touches.size <= 1;
+    tap = null;
+    touches.delete(e.pointerId);
+    pinch = touches.size >= 2 ? twoFingers() : null;
+    if (touches.size === 1) {
+      // the finger left on the screen looks around from where it is (no jump)
+      const [rest] = touches.values();
+      lastX = rest.x;
+      lastY = rest.y;
+      dragMode = 1;
+    } else {
+      dragMode = 0;
+    }
+    if (wasTap && sheetQuery.matches && !hud.classList.contains('hidden')) setHud(false);
+    if (wasTap && e.pointerType !== 'mouse') {
+      // a double tap resets the view (as a double click, below)
+      const now = performance.now();
+      if (lastTap && now - lastTap.t < 300 && Math.hypot(e.clientX - lastTap.x, e.clientY - lastTap.y) < 30) {
+        cam.reset();
+        lastTap = null;
+      } else {
+        lastTap = { t: now, x: e.clientX, y: e.clientY };
+      }
+    }
+  };
+  let lastTap = null;
+  canvas.addEventListener('dblclick', () => cam.reset());
+  canvas.addEventListener('pointerup', pointerEnd);
+  canvas.addEventListener('pointercancel', pointerEnd);
   canvas.addEventListener('wheel', (e) => {
     e.preventDefault();
     cam.dolly(e.deltaY < 0 ? 1 : -1);
   }, { passive: false });
 
+  // The next or previous scene (the edge buttons, N / B), named in a note. One that must be downloaded first
+  // (not cached) says so and loads at a second press within 5 s, not at once: an accidental press on a phone would
+  // otherwise start a large download.
+  let pendingDownload = null;
+  async function stepScene(delta) {
+    if (loadingLock) return;    // (a scene is loading: one step at a time)
+    const cur = Math.max(0, MODELS.findIndex((m) => m.id === (loadingSceneId || currentSceneId)));
+    const m = MODELS[(cur + delta + MODELS.length) % MODELS.length];
+    if (m.urls.length > 0) {
+      const cached = await getCachedModelIds();
+      const again = pendingDownload && pendingDownload.id === m.id && performance.now() - pendingDownload.t < 5000;
+      if (!cached.has(m.id) && !again) {
+        pendingDownload = { id: m.id, t: performance.now() };
+        showToast(`${m.key}: ${m.label} needs a download: press ${delta > 0 ? '\u203a' : '\u2039'} again to load it`, 5);
+        return;
+      }
+    }
+    pendingDownload = null;
+    showToast(`${m.key}: ${m.label}`, 2);
+    selectScene(m.id);
+  }
+  document.getElementById('scene-prev').addEventListener('click', () => stepScene(-1));
+  document.getElementById('scene-next').addEventListener('click', () => stepScene(1));
+
   window.addEventListener('keydown', (e) => {
     if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
     cam.keys.add(e.code);
-    if (e.code === 'KeyH') hud.classList.toggle('hidden');
+    if (e.code === 'KeyH') setHud(hud.classList.contains('hidden'));
+    else if (e.code === 'Escape') setHud(false);
     else if (e.code === 'KeyR') cam.reset();
     else if (e.code === 'KeyV') { pt.settings.denoise = !pt.settings.denoise; pt.resetHistory(false); syncUiFromSettings(); }
     else if (e.code === 'KeyY') { pt.settings.taa = !pt.settings.taa; pt.resetHistory(false); syncUiFromSettings(); }
@@ -468,9 +778,7 @@ async function main() {
       pt.settings.exposure = Math.min(3.5, pt.settings.exposure * 1.15);
       syncUiFromSettings();
     } else if (e.code === 'KeyN' || e.code === 'KeyB') {
-      const curIdx = Math.max(0, MODELS.findIndex((m) => m.id === currentSceneId));
-      const delta = e.code === 'KeyN' ? 1 : -1;
-      selectScene(MODELS[(curIdx + delta + MODELS.length) % MODELS.length].id);
+      stepScene(e.code === 'KeyN' ? 1 : -1);
     } else if (e.code === 'KeyP') savePng();
     else if (e.code === 'Space') { e.preventDefault(); animating = !animating; syncUiFromSettings(); }
     else if (e.code.startsWith('Digit')) {
@@ -507,8 +815,22 @@ async function main() {
   let fpsAccum = 0;
   let fpsFrames = 0;
 
+  // Idling: once the view has been still for PAUSE_STILL_FRAMES frames (the image has converged), nothing is
+  // traced: the canvas keeps its last image and the GPU is left alone (as pathtracer_demo.py's --idle), until the
+  // camera moves or there is input (a key, a click, a setting, the window's size). Tracing on would keep the GPU
+  // busy for nothing, and on the GPU that drives the display that makes the whole desktop sluggish.
+  const PAUSE_STILL_FRAMES = 384;
+  let wakeFrames = 8;
+  let lastView = '';
+  const wake = () => { wakeFrames = 8; };
+  for (const ev of ['pointerdown', 'wheel', 'keydown', 'input', 'change', 'resize']) {
+    window.addEventListener(ev, wake, { capture: true, passive: true });
+  }
+  let paused = false;
+
   function frame(now) {
-    const dt = Math.min(0.1, Math.max(0.0001, (now - prevTime) * 0.001));
+    const rawDt = Math.max(0.0001, (now - prevTime) * 0.001);
+    const dt = Math.min(0.1, rawDt);
     prevTime = now;
 
     cam.step(dt);
@@ -520,7 +842,34 @@ async function main() {
       sceneMoved = true;
     }
 
-    pt.render(cam.toDescriptor(), sceneMoved);
+    const desc = cam.toDescriptor();
+    // A scene's field of view is vertical, for landscape windows: in portrait (a phone held upright) it goes to the
+    // width instead, so that the scene fits across (else an iPhone's 390x844 shows a narrow slice of it)
+    const aspect = canvas.clientWidth / Math.max(1, canvas.clientHeight);
+    if (aspect < 1) {
+      const half = (desc.fovY * Math.PI) / 360;
+      desc.fovY = Math.min(110, (360 / Math.PI) * Math.atan(Math.tan(half) / aspect));
+    }
+    const view = JSON.stringify(desc);
+    const moved = view !== lastView || sceneMoved;
+    lastView = view;
+    if (moved) wakeFrames = Math.max(wakeFrames, 1);
+    paused = !moved && wakeFrames === 0 && pt.stillFrames >= PAUSE_STILL_FRAMES && !calib;
+    if (paused) {
+      stFps.textContent = 'idle';
+      stMs.textContent = '--';
+      fpsAccum = 0;
+      fpsFrames = 0;
+      requestAnimationFrame(frame);
+      return;
+    }
+    if (calib?.pending) {    // measuring: the frame before is still on the GPU
+      requestAnimationFrame(frame);
+      return;
+    }
+    if (wakeFrames > 0) wakeFrames--;
+    pt.render(desc, sceneMoved);
+    measureFrame();
 
     fpsAccum += dt;
     fpsFrames++;

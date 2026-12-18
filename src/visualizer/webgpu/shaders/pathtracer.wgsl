@@ -618,6 +618,10 @@ fn specular_radiance(ro0: vec3<f32>, rd0: vec3<f32>, tp0: vec3<f32>, dist0: f32,
   return sum;
 }
 
+// The specular paths (a coat's reflections, metal, glass) are all traced at one call site of specular_radiance,
+// at the end, and the direct light's shadow rays at one call site too (see ShadowRays): GPU compilers inline each
+// call, with its ray traversals, and with a call site per case this shader took the browser's GPU driver minutes to
+// compile (on the first visit, uncached), long enough for the browser to give up on it.
 @compute @workgroup_size(128)
 fn pt_shade(@builtin(global_invocation_id) gid: vec3<u32>) {
   let i = i32(gid.x);
@@ -642,13 +646,37 @@ fn pt_shade(@builtin(global_invocation_id) gid: vec3<u32>) {
     return;
   }
 
+  // the specular paths traced at the end: jobs of job_kind
+  const JOB_COAT: i32 = 1;    // a coat's fuzzy reflections (jobs: its samples)
+  const JOB_PANE: i32 = 2;    // the reflection in a thin pane in front of a diffuse surface
+  const JOB_GLASS: i32 = 3;   // glass: its reflection and refraction, for each sample
+  const JOB_METAL: i32 = 4;   // metal: a sample each
+  var jobs: i32 = 0;
+  var job_kind: i32 = 0;
+  var spec_div: f32 = 1.0;
+  var diffuse = vec3<f32>(0.0);
+  var coat: f32 = 0.0;
+  var pos_off = pos;
+  var coat_refl = vec3<f32>(0.0);
+  var coat_o1: u32 = 0u;
+  var coat_o2: u32 = 0u;
+  var coat_fuzz: f32 = 0.0;
+  var coat_depth: f32 = 0.0;
+  var coat_ns: i32 = 1;
+  var pane_o = vec3<f32>(0.0);
+  var pane_d = vec3<f32>(0.0);
+  var pane_t: f32 = 0.0;
+  let eye = U.cam_eye_d.xyz;
+  let rd0 = safe_normalize(pos - eye);
+  let eps0 = offset_eps(pos);
+  let dist0 = length(pos - eye);
+
   if (mtype == MAT_LAMBERTIAN) {
     let ng0 = geometric_normal(i, n0);
-    let pos_off = pos + ng0 * offset_eps(pos);
+    pos_off = pos + ng0 * offset_eps(pos);
     var rxy = vec2<i32>(0, 0);
     let has_hist = frame_idx > 0 && reproject(inst0, pos, n0, &rxy);
     let spp = select(4, 1, has_hist);
-    var direct = vec3<f32>(0.0);
 
     let res_slot = 1 + (1 - U.pingpong.w);
     let r = load_res(res_slot, i);
@@ -661,6 +689,7 @@ fn pt_shade(@builtin(global_invocation_id) gid: vec3<u32>) {
       res_c = light_sample_f(r.light, r.light_u, r.light_v, pos_off, n0, &res_dir, &res_dist) * r.W;
     }
     let res_shadow = select(res_dist * 0.999, res_dist, has_lamp);
+    var rays = shadow_rays_none();
     if (U.sky_horizon_sunon.w > 0.5) {
       let pn = pixel_noise(px, py, frame_idx, 0);
       let sd = cone_dir(pn.x, pn.y, U.sun_dir_lampon.xyz, U.sky_ground_suncos.w);
@@ -671,17 +700,18 @@ fn pt_shade(@builtin(global_invocation_id) gid: vec3<u32>) {
       if (emitters && we > 0.0) {
         let wn = white_noise(px, py, frame_idx, 21);
         if (wn.x * (ws + we) < ws) {
-          if (!trace_shadow(pos_off, sd, 1e30)) { direct += cs * ((ws + we) / ws); }
-        } else if (!trace_shadow(pos_off, res_dir, res_shadow)) {
-          direct += res_c * ((ws + we) / we);
+          shadow_rays_add(&rays, sd, 1e30, cs * ((ws + we) / ws));
+        } else {
+          shadow_rays_add(&rays, res_dir, res_shadow, res_c * ((ws + we) / we));
         }
       } else {
-        if (ws > 0.0 && !trace_shadow(pos_off, sd, 1e30)) { direct += cs; }
-        if (we > 0.0 && !trace_shadow(pos_off, res_dir, res_shadow)) { direct += res_c; }
+        if (ws > 0.0) { shadow_rays_add(&rays, sd, 1e30, cs); }
+        if (we > 0.0) { shadow_rays_add(&rays, res_dir, res_shadow, res_c); }
       }
-    } else if (luminance(res_c) > 0.0 && !trace_shadow(pos_off, res_dir, res_shadow)) {
-      direct += res_c;
+    } else if (luminance(res_c) > 0.0) {
+      shadow_rays_add(&rays, res_dir, res_shadow, res_c);
     }
+    let direct = shadowed_sum(pos_off, rays);
 
     var gi_sum = vec3<f32>(0.0);
     let clamp_ind = U.grade.w;
@@ -724,56 +754,66 @@ fn pt_shade(@builtin(global_invocation_id) gid: vec3<u32>) {
       gi_sum += gi_c;
     }
 
-    let coat = g_ld_f32(g_coat_off(), i);
-    var coat_spec = vec3<f32>(0.0);
+    coat = g_ld_f32(g_coat_off(), i);
+    diffuse = (direct + gi_sum / f32(spp)) * (1.0 - coat);
     if (coat > 1e-4 && sh0.coat > 0.0) {
-      let rd = safe_normalize(pos - U.cam_eye_d.xyz);
-      let refl = rd - n0 * (2.0 * dot(rd, n0));
-      let ns = max(U.trace_params.w, 1);
-      let o1 = rand_pcg(u32(i) * 2u + 0x9e3779b9u);
-      let o2 = rand_pcg(u32(i) * 2u + 1u);
-      let fuzz = surface_fuzz(i, sh0.coat_fuzz);
-      let depth = g_ld_f32(g_depth_off(), i);
-      for (var k: i32 = 0; k < ns; k += 1) {
-        let u12 = r2_sample(u32(frame_idx) * u32(ns) + u32(k), o1, o2);
-        let z = 1.0 - 2.0 * u12.x;
-        let rr = sqrt(max(0.0, 1.0 - z * z));
-        let phi = 2.0 * PT_PI * u12.y;
-        var od = safe_normalize(refl + vec3<f32>(rr * cos(phi), rr * sin(phi), z) * fuzz);
-        if (dot(od, n0) <= 0.0) { od = refl; }
-        coat_spec += specular_radiance(pos_off, od, vec3<f32>(coat), depth, &rng, 1);
-      }
-      coat_spec /= f32(ns);
+      coat_refl = rd0 - n0 * (2.0 * dot(rd0, n0));
+      coat_ns = max(U.trace_params.w, 1);
+      coat_o1 = rand_pcg(u32(i) * 2u + 0x9e3779b9u);
+      coat_o2 = rand_pcg(u32(i) * 2u + 1u);
+      coat_fuzz = surface_fuzz(i, sh0.coat_fuzz);
+      coat_depth = g_ld_f32(g_depth_off(), i);
+      job_kind = JOB_COAT;
+      jobs = coat_ns;
+      spec_div = f32(coat_ns);
     } else if (coat > 1e-4) {
-      let eye = U.cam_eye_d.xyz;
       let rd = camera_ray_cur(f32(px) + U.jitter_proj.x, f32(py) + U.jitter_proj.y);
       let hp = trace_closest(eye, rd);
       if (hp.inst >= 0) {
         let pane = eval_surface(eye, rd, hp);
         if (thin_pane(pane)) {
           let front = select(-pane.ns, pane.ns, dot(rd, pane.ns) < 0.0);
-          let refl = rd - front * (2.0 * dot(rd, front));
-          coat_spec = specular_radiance(pane.p + front * offset_eps(pane.p), refl, vec3<f32>(coat), hp.t, &rng, 1);
+          pane_d = rd - front * (2.0 * dot(rd, front));
+          pane_o = pane.p + front * offset_eps(pane.p);
+          pane_t = hp.t;
+          job_kind = JOB_PANE;
+          jobs = 1;
         }
       }
     }
-    st_shade(i, (direct + gi_sum / f32(spp)) * (1.0 - coat), coat_spec);
-    return;
+  } else {
+    // metal and glass
+    let spp = select(1, 2, mtype == MAT_DIELECTRIC);
+    job_kind = select(JOB_METAL, JOB_GLASS, mtype == MAT_DIELECTRIC);
+    jobs = select(spp, 2 * spp, mtype == MAT_DIELECTRIC);
+    spec_div = f32(spp);
   }
 
-  // Metal and glass
-  let eye = U.cam_eye_d.xyz;
-  let rd0 = safe_normalize(pos - eye);
-  let eps0 = offset_eps(pos);
-  let dist0 = length(pos - eye);
   var spec = vec3<f32>(0.0);
-  let spp = select(1, 2, mtype == MAT_DIELECTRIC);
-  for (var k: i32 = 0; k < spp; k += 1) {
-    if (mtype == MAT_DIELECTRIC) {
+  for (var k: i32 = 0; k < jobs; k += 1) {
+    var ro = vec3<f32>(0.0);
+    var rd = vec3<f32>(0.0);
+    var tp = vec3<f32>(0.0);
+    var dist = dist0;
+    var splits: i32 = 1;
+    var go = true;
+    if (job_kind == JOB_COAT) {
+      let u12 = r2_sample(u32(frame_idx) * u32(coat_ns) + u32(k), coat_o1, coat_o2);
+      let z = 1.0 - 2.0 * u12.x;
+      let rr = sqrt(max(0.0, 1.0 - z * z));
+      let phi = 2.0 * PT_PI * u12.y;
+      var od = safe_normalize(coat_refl + vec3<f32>(rr * cos(phi), rr * sin(phi), z) * coat_fuzz);
+      if (dot(od, n0) <= 0.0) { od = coat_refl; }
+      ro = pos_off; rd = od; tp = vec3<f32>(coat); dist = coat_depth;
+    } else if (job_kind == JOB_PANE) {
+      ro = pane_o; rd = pane_d; tp = vec3<f32>(coat); dist = pane_t;
+    } else if (job_kind == JOB_GLASS) {
       let g = glass_split(rd0, n0, sh0.param);
-      spec += specular_radiance(pos + g.refl_nudge * eps0, g.refl, vec3<f32>(g.F), dist0, &rng, 0);
-      if (g.F < 1.0) {
-        spec += specular_radiance(pos + g.refr_nudge * eps0, g.refr, vec3<f32>(1.0 - g.F), dist0, &rng, 1);
+      if (k % 2 == 0) {
+        ro = pos + g.refl_nudge * eps0; rd = g.refl; tp = vec3<f32>(g.F); splits = 0;
+      } else {
+        go = g.F < 1.0;
+        ro = pos + g.refr_nudge * eps0; rd = g.refr; tp = vec3<f32>(1.0 - g.F);
       }
     } else {
       let alb4 = g_ld4(g_albedo_off(), i);
@@ -786,10 +826,10 @@ fn pt_shade(@builtin(global_invocation_id) gid: vec3<u32>) {
         let refl = rd0 - n0 * (2.0 * dot(rd0, n0));
         od = safe_normalize(refl + random_unit_vec(&rng) * sh0.param);
       }
-      if (dot(od, n0) > 0.0) {
-        spec += specular_radiance(pos + geometric_normal(i, n0) * eps0, od, weight, dist0, &rng, 1);
-      }
+      go = dot(od, n0) > 0.0;
+      ro = pos + geometric_normal(i, n0) * eps0; rd = od; tp = weight;
     }
+    if (go) { spec += specular_radiance(ro, rd, tp, dist, &rng, splits); }
   }
-  st_shade(i, vec3<f32>(0.0), spec / f32(spp));
+  st_shade(i, diffuse, spec / spec_div);
 }

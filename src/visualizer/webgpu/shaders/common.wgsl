@@ -941,50 +941,80 @@ fn light_sample_f(light: i32, u: f32, v: f32, pos: vec3<f32>, n: vec3<f32>,
   return s_vec3(t + 9u) * (cos_s * cos_l * s_f32(t + 12u) / (PT_PI * max(d2, 1e-12)));
 }
 
-fn sun_or_emitter(pos: vec3<f32>, n: vec3<f32>, sd: vec3<f32>, u0: f32, u1: f32, u2: f32, pick: f32) -> vec3<f32> {
-  var l_dir = vec3<f32>(0.0);
-  var ce = vec3<f32>(0.0);
-  var d: f32 = 0.0;
-  let emitter = sample_tri_light(u0, u1, u2, pos, n, &l_dir, &d, &ce);
-  let cos_s = dot(n, sd);
-  let cs = select(vec3<f32>(0.0), U.sun_rad_lamparea.xyz * cos_s, cos_s > 0.0);
-  let ws = luminance(cs);
-  let we = select(0.0, luminance(ce), emitter);
-  if (!(ws + we > 0.0)) { return vec3<f32>(0.0); }
-  if (pick * (ws + we) < ws) {
-    return select(cs * ((ws + we) / ws), vec3<f32>(0.0), trace_shadow(pos, sd, 1e30));
+// Shadow rays to test, at most two (a lamp's, and the sun's or an emitter's), each with what it adds unless
+// it is blocked. They are tested in one loop (shadowed_sum): GPU compilers inline a function at each of its call
+// sites, and the ray traversal is large, so pt_shade's compile time (in the browser's GPU driver, without a cache
+// on the first visit) grows with its call sites: with one per light it took the NVIDIA driver minutes.
+struct ShadowRays {
+  dir: array<vec3<f32>, 2>,
+  dist: array<f32, 2>,
+  c: array<vec3<f32>, 2>,
+  count: i32,
+}
+
+fn shadow_rays_none() -> ShadowRays {
+  var r: ShadowRays;
+  r.count = 0;
+  return r;
+}
+
+fn shadow_rays_add(r: ptr<function, ShadowRays>, dir: vec3<f32>, dist: f32, c: vec3<f32>) {
+  let k = (*r).count;
+  if (k >= 2) { return; }
+  (*r).dir[k] = dir;
+  (*r).dist[k] = dist;
+  (*r).c[k] = c;
+  (*r).count = k + 1;
+}
+
+fn shadowed_sum(pos: vec3<f32>, r: ShadowRays) -> vec3<f32> {
+  var out = vec3<f32>(0.0);
+  for (var k: i32 = 0; k < r.count; k += 1) {
+    if (!trace_shadow(pos, r.dir[k], r.dist[k])) { out += r.c[k]; }
   }
-  return select(ce * ((ws + we) / we), vec3<f32>(0.0), trace_shadow(pos, l_dir, d * 0.999));
+  return out;
 }
 
 fn direct_light(pos: vec3<f32>, n: vec3<f32>, rng: ptr<function, u32>) -> vec3<f32> {
-  var out = vec3<f32>(0.0);
+  var rays = shadow_rays_none();
   if (U.sun_dir_lampon.w > 0.5) {
     let lu = randf(rng); let lv = randf(rng);
     var l_dir = vec3<f32>(0.0); var l_dist: f32 = 0.0;
     let irr = eval_lamp_unoccluded(pos, n, lu, lv, &l_dir, &l_dist);
-    if (luminance(irr) > 0.0 && !trace_shadow(pos, l_dir, l_dist)) { out += irr; }
+    if (luminance(irr) > 0.0) { shadow_rays_add(&rays, l_dir, l_dist, irr); }
   }
   let has_tri = tri_lights_sampled();
   let has_sun = U.sky_horizon_sunon.w > 0.5;
   if (has_tri && has_sun) {
+    // the sun or an emitter, one of them, picked by their unoccluded contributions
     let u0 = randf(rng); let u1 = randf(rng); let u2 = randf(rng);
     let sd = sample_cone(rng, U.sun_dir_lampon.xyz, U.sky_ground_suncos.w);
-    return out + sun_or_emitter(pos, n, sd, u0, u1, u2, randf(rng));
-  }
-  if (has_tri) {
+    let pick = randf(rng);
+    var l_dir = vec3<f32>(0.0);
+    var ce = vec3<f32>(0.0);
+    var d: f32 = 0.0;
+    let emitter = sample_tri_light(u0, u1, u2, pos, n, &l_dir, &d, &ce);
+    let cos_s = dot(n, sd);
+    let cs = select(vec3<f32>(0.0), U.sun_rad_lamparea.xyz * cos_s, cos_s > 0.0);
+    let ws = luminance(cs);
+    let we = select(0.0, luminance(ce), emitter);
+    if (ws + we > 0.0) {
+      if (pick * (ws + we) < ws) {
+        shadow_rays_add(&rays, sd, 1e30, cs * ((ws + we) / ws));
+      } else {
+        shadow_rays_add(&rays, l_dir, d * 0.999, ce * ((ws + we) / we));
+      }
+    }
+  } else if (has_tri) {
     let u0 = randf(rng); let u1 = randf(rng); let u2 = randf(rng);
     var l_dir = vec3<f32>(0.0); var c = vec3<f32>(0.0); var d: f32 = 0.0;
-    if (sample_tri_light(u0, u1, u2, pos, n, &l_dir, &d, &c) && !trace_shadow(pos, l_dir, d * 0.999)) {
-      out += c;
-    }
-  }
-  if (has_sun) {
+    if (sample_tri_light(u0, u1, u2, pos, n, &l_dir, &d, &c)) { shadow_rays_add(&rays, l_dir, d * 0.999, c); }
+  } else if (has_sun) {
     let d = sample_cone(rng, U.sun_dir_lampon.xyz, U.sky_ground_suncos.w);
     let c = dot(n, d);
-    if (c > 0.0 && !trace_shadow(pos, d, 1e30)) { out += U.sun_rad_lamparea.xyz * c; }
+    if (c > 0.0) { shadow_rays_add(&rays, d, 1e30, U.sun_rad_lamparea.xyz * c); }
   }
-  return out;
+  return shadowed_sum(pos, rays);
 }
 
 // -- Glass -------------------------------------------------------------------

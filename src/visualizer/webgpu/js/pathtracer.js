@@ -146,13 +146,32 @@ export class WebGPUPathTracer {
     });
   }
 
-  static async create(canvas, shaderBaseUrl = './shaders') {
+  // onProgress(title, detail, fraction), if given, follows the shader pipelines' compilation (the first visit
+  // compiles them all, which can take a while; the browser caches them for later visits).
+  static async create(canvas, shaderBaseUrl = './shaders', onProgress = null) {
     if (!navigator.gpu) {
       throw new Error('WebGPU is not supported in this browser. Try Chrome 113+ or Safari 18+.');
     }
     const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
     if (!adapter) {
       throw new Error('Failed to acquire a WebGPU GPU adapter.');
+    }
+    // A software adapter (Chrome's SwiftShader, on the CPU): Chrome on Linux gives one when its WebGPU has no
+    // hardware Vulkan. The path tracer would take minutes to compile and run at a few frames a second on every
+    // CPU core (the computer then hardly responds): say how to get the GPU instead (?cpu=1 runs it anyway).
+    const info = adapter.info || {};
+    const software = info.isFallbackAdapter || adapter.isFallbackAdapter ||
+      /swiftshader|llvmpipe|software/i.test(`${info.vendor} ${info.architecture} ${info.description}`);
+    if (software && new URLSearchParams(window.location.search).get('cpu') !== '1') {
+      throw new Error(
+        'WebGPU runs on the CPU here (a software renderer), not on the GPU: the path tracer would be far too slow ' +
+        'and keep the whole computer busy.\n\n' +
+        'On Linux, start Chrome with WebGPU on Vulkan, and Chrome\'s own drawing on Vulkan too (else the image ' +
+        'stays blank):\n\n' +
+        '  google-chrome --enable-unsafe-webgpu --use-angle=vulkan \\\n' +
+        '      --enable-features=Vulkan,VulkanFromANGLE,DefaultANGLEVulkan\n\n' +
+        'chrome://gpu shows whether WebGPU is "Hardware accelerated". Add ?cpu=1 to the URL to run it on the ' +
+        'CPU anyway.');
     }
     const maxBuf = Math.min(adapter.limits.maxBufferSize, 512 * 1024 * 1024);
     const maxStorage = Math.min(adapter.limits.maxStorageBufferBindingSize, 512 * 1024 * 1024);
@@ -167,11 +186,11 @@ export class WebGPUPathTracer {
     context.configure({ device, format, alphaMode: 'opaque' });
 
     const pt = new WebGPUPathTracer(device, adapter, context, canvas, format);
-    await pt._initPipelines(shaderBaseUrl);
+    await pt._initPipelines(shaderBaseUrl, onProgress);
     return pt;
   }
 
-  async _initPipelines(baseUrl) {
+  async _initPipelines(baseUrl, onProgress = null) {
     const [commonSrc, ptSrc, ppSrc, presentSrc] = await Promise.all([
       loadText(`${baseUrl}/common.wgsl`),
       loadText(`${baseUrl}/pathtracer.wgsl`),
@@ -228,35 +247,68 @@ export class WebGPUPathTracer {
     const ppLayout = d.createPipelineLayout({ bindGroupLayouts: [this.sceneBGL, this.ppBGL] });
     const presentLayout = d.createPipelineLayout({ bindGroupLayouts: [this.presentBGL] });
 
-    const makeCompute = (layout, module, entryPoint) =>
-      d.createComputePipeline({ label: entryPoint, layout, compute: { module, entryPoint } });
+    // The pipelines are compiled asynchronously (createComputePipelineAsync): the browser compiles them in
+    // parallel, off the page's thread. Created synchronously, each blocks the GPU process until the driver has
+    // compiled it, which freezes the whole tab (no frames, no input) for as long as all of them take.
+    const computeEntries = {
+      gbuffer: [ptLayout, ptMod, 'pt_gbuffer'],
+      sharcUpdate: [ptLayout, ptMod, 'pt_sharc_update'],
+      sharcInsert: [ptLayout, ptMod, 'pt_sharc_insert'],
+      sharcResolve: [ptLayout, ptMod, 'pt_sharc_resolve'],
+      restirInitial: [ptLayout, ptMod, 'pt_restir_initial'],
+      restirReuse: [ptLayout, ptMod, 'pt_restir_reuse'],
+      shade: [ptLayout, ptMod, 'pt_shade'],
 
-    this.pipes = {
-      gbuffer: makeCompute(ptLayout, ptMod, 'pt_gbuffer'),
-      sharcUpdate: makeCompute(ptLayout, ptMod, 'pt_sharc_update'),
-      sharcInsert: makeCompute(ptLayout, ptMod, 'pt_sharc_insert'),
-      sharcResolve: makeCompute(ptLayout, ptMod, 'pt_sharc_resolve'),
-      restirInitial: makeCompute(ptLayout, ptMod, 'pt_restir_initial'),
-      restirReuse: makeCompute(ptLayout, ptMod, 'pt_restir_reuse'),
-      shade: makeCompute(ptLayout, ptMod, 'pt_shade'),
-
-      temporal: makeCompute(ppLayout, ppMod, 'pt_temporal'),
-      atrous: makeCompute(ppLayout, ppMod, 'pt_atrous'),
-      atrousSpec: makeCompute(ppLayout, ppMod, 'pt_atrous_spec'),
-      color: makeCompute(ppLayout, ppMod, 'pt_color'),
-      taa: makeCompute(ppLayout, ppMod, 'pt_taa'),
-      taau: makeCompute(ppLayout, ppMod, 'pt_taau'),
-      converge: makeCompute(ppLayout, ppMod, 'pt_converge'),
-      composite: makeCompute(ppLayout, ppMod, 'pt_composite'),
+      temporal: [ppLayout, ppMod, 'pt_temporal'],
+      atrous: [ppLayout, ppMod, 'pt_atrous'],
+      atrousSpec: [ppLayout, ppMod, 'pt_atrous_spec'],
+      color: [ppLayout, ppMod, 'pt_color'],
+      taa: [ppLayout, ppMod, 'pt_taa'],
+      taau: [ppLayout, ppMod, 'pt_taau'],
+      converge: [ppLayout, ppMod, 'pt_converge'],
+      composite: [ppLayout, ppMod, 'pt_composite'],
     };
-
-    this.presentPipe = d.createRenderPipeline({
-      label: 'presentPipe',
-      layout: presentLayout,
-      vertex: { module: presentMod, entryPoint: 'vs_present' },
-      fragment: { module: presentMod, entryPoint: 'fs_present', targets: [{ format: this.format }] },
-      primitive: { topology: 'triangle-list' },
-    });
+    const names = Object.keys(computeEntries);
+    const total = names.length + 1;
+    const t0 = performance.now();
+    let done = 0;
+    const pending = new Set([...names.map((n) => computeEntries[n][2]), 'present']);
+    const report = () => {
+      if (!onProgress) return;
+      const secs = ((performance.now() - t0) / 1000).toFixed(0);
+      const waiting = pending.size <= 3 ? `: ${[...pending].join(', ')}` : '';
+      onProgress('Compiling shaders', `${done} / ${total} pipelines, ${secs} s${waiting} (cached by the browser after ` +
+        'the first visit)', done / total);
+    };
+    report();
+    const ticker = onProgress ? setInterval(report, 500) : null;
+    const finished = (name) => (pipe) => {
+      done++;
+      pending.delete(name);
+      console.log(`[TinyPathTracer] pipeline ${name}: ${((performance.now() - t0) / 1000).toFixed(2)} s`);
+      report();
+      return pipe;
+    };
+    try {
+      const computePipes = Promise.all(names.map((name) => {
+        const [layout, module, entryPoint] = computeEntries[name];
+        return d.createComputePipelineAsync({ label: entryPoint, layout, compute: { module, entryPoint } })
+          .then(finished(entryPoint));
+      }));
+      const presentPipe = d.createRenderPipelineAsync({
+        label: 'presentPipe',
+        layout: presentLayout,
+        vertex: { module: presentMod, entryPoint: 'vs_present' },
+        fragment: { module: presentMod, entryPoint: 'fs_present', targets: [{ format: this.format }] },
+        primitive: { topology: 'triangle-list' },
+      }).then(finished('present'));
+      const built = await computePipes;
+      this.pipes = Object.fromEntries(names.map((name, i) => [name, built[i]]));
+      this.presentPipe = await presentPipe;
+    } finally {
+      if (ticker) clearInterval(ticker);
+    }
+    console.log(`[TinyPathTracer] compiled ${total} pipelines in ${((performance.now() - t0) / 1000).toFixed(1)} s`);
 
     this.uniformBuf = d.createBuffer({
       label: 'PtUniforms',

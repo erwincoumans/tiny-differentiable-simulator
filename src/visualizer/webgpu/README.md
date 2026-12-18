@@ -41,4 +41,25 @@ Open **http://127.0.0.1:8765/** in Chrome or Safari.
 | `F` | Cycle Cornell 2026 cameras (`front`, `wide`, `detail`, `caustics`) |
 | `V` / `Y` / `T` | Denoiser / TAA / Trace scale (`0.5` / `0.75` / `1.0`) |
 | `-` / `=` | Exposure down / up |
-| `P` / `R` / `H` | Save PNG / Reset camera / Toggle panel |
+| `P` / `R` / `H` (or `Esc`) | Save PNG (the rendered image only, no UI) / Reset camera / Toggle the settings panel |
+| Double-click / double-tap | Reset the camera |
+| `☰` button (top left) / `‹` `›` buttons (screen edges) | Open the settings / previous or next scene (a scene that must be downloaded first asks for a second press). They fade out after 3 s without input |
+| Touch: drag / two-finger drag / pinch | Look / pan / move forward or back (the settings open as a bottom sheet: swipe it down, tap the image or press `✕` to close it) |
+
+## Quality and Performance
+At the first visit the page times the GPU for a few seconds on the Cornell box (each frame waits for the previous
+one, so the GPU's time is measured, not the display's refresh rate) and picks the resolution and trace scale that
+fit about 12 ms a frame (20 ms on phones); it then checks that choice, and keeps it for this GPU between visits.
+**Re-measure performance** in the settings times it again; the **Resolution** menu and the **Scale** slider override
+it (as do `?dpr=` and `?scale=` in the URL). When the view stays still the image converges and tracing pauses,
+leaving the GPU alone until the camera moves.
+
+## Chrome on Linux
+Chrome on Linux gives WebGPU a software renderer (SwiftShader, on the CPU) unless it runs on Vulkan; the page then
+says so instead of starting (add `?cpu=1` to run it anyway, very slowly). Start Chrome with WebGPU and its own
+drawing on Vulkan (with Vulkan alone, the image stays blank):
+```bash
+google-chrome --enable-unsafe-webgpu --use-angle=vulkan \
+    --enable-features=Vulkan,VulkanFromANGLE,DefaultANGLEVulkan
+```
+`chrome://gpu` shows whether WebGPU is *Hardware accelerated*.

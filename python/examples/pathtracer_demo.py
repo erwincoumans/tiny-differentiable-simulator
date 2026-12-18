@@ -40,6 +40,7 @@ import os
 import shutil
 import struct
 import sys
+import textwrap
 import time
 import urllib.request
 import zipfile
@@ -1222,45 +1223,80 @@ def message(app, text):
     app.draw_text(text, 12, h // 2, 0.4, [1.0, 1.0, 1.0, 1.0])
 
 
-def draw_progress(app, title, heading, detail="", fraction=None):
-    """Draw a centered loading card with a progress bar and pump window events."""
+STARTUP = "Startup Wait"
+CHAR_WIDTH = 64 * 0.36     # about, at text size 1: there is no text measure in the bindings
+
+
+def text_lines(text, width, size):
+    """text wrapped to lines of about width pixels at this text size"""
+    chars = max(16, int(width / (CHAR_WIDTH * size)))
+    return [line for part in text.split("\n") for line in (textwrap.wrap(part, chars) or [""])] if text else []
+
+
+def draw_progress(app, title, heading, detail="", fraction=None, banner="", bar=True):
+    """A white loading screen: banner (such as STARTUP) over a card that says what it waits for: heading, a progress
+    bar (fraction; None: an indeterminate one, which moves as long as this is called; bar False: none) and detail.
+    Draws a frame and so pumps the window's events: raises KeyboardInterrupt if the window was closed."""
     if app.window.requested_exit():
         raise KeyboardInterrupt("Window closed during loading")
-    app.set_background_color(0.10, 0.11, 0.14)
+    app.set_background_color(1.0, 1.0, 1.0)    # swap_buffer clears the next frame to it
     w, h = max(320, app.window.get_width()), max(200, app.window.get_height())
-    card_w = min(560, max(300, int(w * 0.55)))
-    card_h = 132
+    card_w = min(760, max(300, int(w * 0.6)))
+    pad = 24
+    heading_lines = text_lines(heading, card_w - 2 * pad, 0.34)
+    detail_lines = text_lines(detail, card_w - 2 * pad, 0.28)
+    bar_h = 20 if bar else 0
+    card_h = pad + 22 * len(heading_lines) + (16 + bar_h if bar else 0) + 12 + 18 * len(detail_lines) + pad
     x0 = (w - card_w) * 0.5
-    y0 = (h - card_h) * 0.5
-    bar_x0, bar_x1 = x0 + 24, x0 + card_w - 24
-    bar_y0, bar_y1 = y0 + 62, y0 + 82
+    y0 = (h - card_h) * 0.5 + (32 if banner else 0)
+    bar_x0, bar_x1 = x0 + pad, x0 + card_w - pad
+    bar_y0 = y0 + pad + 22 * len(heading_lines) + 8
+    bar_y1 = bar_y0 + bar_h
+    if banner:
+        size = 0.6
+        bx = max(12, int((w - len(banner) * CHAR_WIDTH * size) * 0.5))
+        app.draw_text(banner, bx, int(y0 - 64), size, [0.1, 0.1, 0.1, 1.0])
     if hasattr(app, "draw_rect"):
-        app.draw_rect(x0 - 2, y0 - 2, x0 + card_w + 2, y0 + card_h + 2, [0.28, 0.32, 0.40, 1.0])
-        app.draw_rect(x0, y0, x0 + card_w, y0 + card_h, [0.14, 0.16, 0.21, 0.96])
-        app.draw_rect(bar_x0, bar_y0, bar_x1, bar_y1, [0.22, 0.25, 0.32, 1.0])
-        bar_w = bar_x1 - bar_x0
-        if fraction is not None:
-            fill = max(0.0, min(1.0, float(fraction)))
-            if fill > 0.0:
-                app.draw_rect(bar_x0, bar_y0, bar_x0 + bar_w * fill, bar_y1, [0.26, 0.60, 0.96, 1.0])
-        else:
-            phase = (time.monotonic() * 0.65) % 1.0
-            seg = bar_w * 0.28
-            sx0 = bar_x0 + phase * (bar_w - seg)
-            app.draw_rect(sx0, bar_y0, sx0 + seg, bar_y1, [0.26, 0.60, 0.96, 1.0])
-    app.draw_text(heading, int(bar_x0), int(y0 + 22), 0.34, [0.95, 0.97, 1.0, 1.0])
-    if detail:
-        app.draw_text(detail, int(bar_x0), int(bar_y1 + 14), 0.28, [0.72, 0.78, 0.88, 1.0])
-    pct = f" ({fraction * 100:.0f}%)" if fraction is not None else ""
+        app.draw_rect(x0 - 1, y0 - 1, x0 + card_w + 1, y0 + card_h + 1, [0.80, 0.82, 0.86, 1.0])
+        app.draw_rect(x0, y0, x0 + card_w, y0 + card_h, [0.97, 0.97, 0.98, 1.0])
+        if bar:
+            app.draw_rect(bar_x0, bar_y0, bar_x1, bar_y1, [0.87, 0.89, 0.92, 1.0])
+            bar_w = bar_x1 - bar_x0
+            if fraction is not None:
+                fill = max(0.0, min(1.0, float(fraction)))
+                if fill > 0.0:
+                    app.draw_rect(bar_x0, bar_y0, bar_x0 + bar_w * fill, bar_y1, [0.20, 0.50, 0.90, 1.0])
+            else:
+                phase = (time.monotonic() * 0.65) % 1.0
+                seg = bar_w * 0.28
+                sx0 = bar_x0 + phase * (bar_w - seg)
+                app.draw_rect(sx0, bar_y0, sx0 + seg, bar_y1, [0.20, 0.50, 0.90, 1.0])
+    y = y0 + pad
+    for line in heading_lines:
+        app.draw_text(line, int(bar_x0), int(y), 0.34, [0.08, 0.09, 0.11, 1.0])
+        y += 22
+    y = (bar_y1 + 16) if bar else y + 12
+    for line in detail_lines:
+        app.draw_text(line, int(bar_x0), int(y), 0.28, [0.30, 0.33, 0.40, 1.0])
+        y += 18
+    pct = f" ({fraction * 100:.0f}%)" if (bar and fraction is not None) else ""
     app.window.set_window_title(f"{title}  |  {heading}{pct}")
     app.swap_buffer()
-    app.set_background_color(0.95, 0.95, 0.95)
+    app.set_background_color(0.95, 0.95, 0.95)    # TinyOpenGL3App's own, for --raster
 
 
-def splash(app, text, frames=4):
-    """A loading screen shown until the first frame."""
+def splash(app, frames=4):
+    """The window white with STARTUP at once (else it stays black, as if the demo had hung), until the loading
+    screens. A few frames: the window may not be mapped (or its first buffers shown) at the first swap, and the
+    first frame is cleared to the previous background color (both buffers become white)."""
+    app.set_background_color(1.0, 1.0, 1.0)    # swap_buffer clears the next frame to it
+    size = 0.6
     for _ in range(frames):
-        draw_progress(app, "TinyPathTracer", text, "", None)
+        w, h = app.window.get_width(), app.window.get_height()
+        x = max(12, int((w - len(STARTUP) * CHAR_WIDTH * size) * 0.5))    # about centered
+        app.draw_text(STARTUP, x, h // 2, size, [0.1, 0.1, 0.1, 1.0])
+        app.swap_buffer()
+    app.set_background_color(0.95, 0.95, 0.95)
 
 
 def main():
@@ -1279,7 +1315,8 @@ def main():
     parser.add_argument("--headless", type=int, default=0, metavar="FRAMES",
                         help="render FRAMES on CUDA without a window or GL, print the time per frame, then exit")
     parser.add_argument("--egl-device", type=int, default=0, help="EGL device for --headless --raster only")
-    parser.add_argument("--cuda-device", type=int, default=0, help="CUDA device index (in interactive mode, the window's GPU)")
+    parser.add_argument("--cuda-device", type=int, default=None,
+                        help="CUDA device index (default: in a window, the GPU that displays it, else 0)")
     parser.add_argument("--second-gpu", type=int, default=None, metavar="CUDA_DEVICE",
                         help="a second CUDA device that traces part of each frame (-1: none; default: in a window, "
                              "the other of devices 0 and 1, if there is one)")
@@ -1331,15 +1368,22 @@ def main():
         import pytinypathtracer as p
     else:
         import pytinyopengl3 as p
-    if not args.raster:
-        # the path tracer's kernels: the wheels ship them compiled for the GPU, else NVRTC compiles them (if it is
-        # missing, offer to pip install it)
-        try:
-            import pytinyopengl3_nvrtc
-        except ImportError:
-            pytinyopengl3_nvrtc = None
-        if pytinyopengl3_nvrtc and not pytinyopengl3_nvrtc.ensure(cuda_device=args.cuda_device, backend=p):
+    try:
+        import pytinyopengl3_nvrtc
+    except ImportError:
+        pytinyopengl3_nvrtc = None
+
+    def ensure_kernels(on_progress=None):
+        # the path tracer's kernels: the wheels ship them compiled for the GPU; else a PyPI release's cubin of them
+        # (if one has this build's kernels), else NVRTC compiles them (if it is missing, offer to pip install it)
+        if pytinyopengl3_nvrtc and not pytinyopengl3_nvrtc.ensure(cuda_device=args.cuda_device, backend=p,
+                                                                  on_progress=on_progress):
             raise SystemExit("The path tracer needs NVRTC to compile its kernels (--raster rasterizes instead).")
+
+    if args.headless and args.cuda_device is None:
+        args.cuda_device = 0
+    if not args.raster and args.headless:
+        ensure_kernels()
     title = "TinyPathTracer"
     if cuda_only:
         app = p.TinyHeadlessApp(args.width, args.height, args.cuda_device)
@@ -1350,10 +1394,25 @@ def main():
         app = p.TinyOpenGL3App(title, args.width, args.height, maxShapeCapacityInBytes=args.vertex_mb << 20)
         if not app.set_vsync(args.vsync):
             print(f"could not turn vsync {'on' if args.vsync else 'off'} (the driver's setting applies)")
-        splash(app, "Please wait a little while loading assets")
+        splash(app)
+        # Trace on the GPU that displays the window: from another, every frame goes through it (5 FPS instead of
+        # 170 in the Cornell box, from an RTX 3090 Ti to the 3090 that displays the window)
+        display = p.cuda_gl_devices() if hasattr(p, "cuda_gl_devices") else []
+        if args.cuda_device is None:
+            args.cuda_device = display[0] if display else 0
+            if display:
+                print(f"tracing on CUDA device {args.cuda_device}, which displays the window")
+        elif display and args.cuda_device not in display and not args.raster:
+            print(f"warning: CUDA device {args.cuda_device} does not display the window (CUDA device "
+                  f"{display[0]} does): each frame goes through it, which is much slower. --cuda-device "
+                  f"{display[0]} traces there (the default).", flush=True)
     on_progress = None
+    banner = dict(text=STARTUP)     # over the loading screens until the first frame
     if not args.headless:
-        on_progress = lambda heading, detail="", frac=None: draw_progress(app, title, heading, detail, frac)
+        on_progress = lambda heading, detail="", frac=None: draw_progress(app, title, heading, detail, frac,
+                                                                          banner["text"])
+        if not args.raster:
+            ensure_kernels(on_progress)
     if not args.raster and not cuda_only:
         app.renderer.enable_path_tracer(True, args.cuda_device)
     viewer = Viewer(p, app, args.variant, args.camera, on_progress=on_progress)
@@ -1495,6 +1554,17 @@ def main():
     hint = "  |  'H'elp" if panel else ""      # (at the end of the title)
     window.set_window_title(title + hint)
     print(__doc__.split("Controls: ")[1].split("\n\n")[0])
+    if not args.raster and hasattr(p, "path_tracer_compile_message"):
+        # The first frame loads the kernels, or compiles them with NVRTC (about a minute, the first time): the
+        # path tracer prints that it does, and it shows here too, in a frame drawn twice (both buffers).
+        devices = [args.cuda_device]
+        if second >= 0 and p.path_tracer_cubin_names(second) != p.path_tracer_cubin_names(args.cuda_device):
+            devices.append(second)      # (another architecture, which compiles its own)
+        lines = [line for line in map(p.path_tracer_compile_message, devices) if line]
+        if lines:
+            for _ in range(2):
+                draw_progress(app, title, "Compiling the path tracer's kernels", "\n".join(lines), None,
+                              banner["text"], bar=False)
     fps_t, fps_frames = time.perf_counter(), 0
     # Idling (--idle): once the view (the camera, the scene, the window's size; a key or the settings panel) has not
     # changed for --idle seconds, nothing is traced: the loop handles the window's events and sleeps between them,
@@ -1536,6 +1606,7 @@ def main():
                 window.set_window_title(title + hint)
             fly.update()
             frame()
+            banner["text"] = ""     # (started)
             if state["save"]:
                 state["save"] = False
                 save(os.path.abspath(f"{viewer.name}_{int(time.time())}.png"))
