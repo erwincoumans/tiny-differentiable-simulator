@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TinyPathTracer — WebGPU</title>
+  <style>
+    :root {
+      --bg: #0c0e13;
+      --panel: rgba(15, 18, 25, 0.82);
+      --border: rgba(255, 255, 255, 0.12);
+      --text: #eef1f7;
+      --muted: #98a2b3;
+      --accent: #5fa8ff;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0; padding: 0; width: 100%; height: 100%;
+      overflow: hidden; background: var(--bg); color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      font-size: 13px; user-select: none;
+    }
+    #viewport { display: block; width: 100vw; height: 100vh; cursor: grab; }
+    #viewport:active { cursor: grabbing; }
+
+    #hud {
+      position: fixed; top: 12px; left: 12px; width: 286px;
+      max-height: calc(100vh - 24px); overflow-y: auto;
+      background: var(--panel); border: 1px solid var(--border);
+      border-radius: 10px; padding: 10px 12px;
+      backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+      transition: opacity 0.16s ease, transform 0.16s ease;
+    }
+    #hud.hidden { display: none; }
+    #hud:not(.hidden) ~ #hud-toggle-pill { display: none; }
+
+    .hud-header {
+      display: flex; align-items: center; justify-content: space-between;
+      margin-bottom: 6px; padding-bottom: 6px; border-bottom: 1px solid var(--border);
+    }
+    .hud-title { font-weight: 600; font-size: 14px; }
+    .hud-badge {
+      font-size: 10px; font-weight: 600; text-transform: uppercase;
+      padding: 2px 6px; border-radius: 4px;
+      background: rgba(95, 168, 255, 0.18); color: var(--accent);
+      border: 1px solid rgba(95, 168, 255, 0.35);
+    }
+    .stats {
+      display: grid; grid-template-columns: 1fr 1fr; gap: 3px 10px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, monospace;
+      font-size: 11px; color: var(--muted);
+      margin-bottom: 8px; padding-bottom: 7px; border-bottom: 1px solid var(--border);
+    }
+    .stats b { color: var(--text); font-weight: 600; }
+
+    .row { display: flex; align-items: center; justify-content: space-between; margin: 6px 0; gap: 8px; }
+    .row.hidden { display: none; }
+    .row label { color: var(--muted); flex-shrink: 0; }
+    .row select, .row input[type="range"] { flex: 1; min-width: 0; }
+    select {
+      background: rgba(255, 255, 255, 0.07); color: var(--text);
+      border: 1px solid var(--border); border-radius: 6px;
+      padding: 4px 7px; font-size: 12px; outline: none;
+    }
+    select option { background: #161a23; color: var(--text); }
+    input[type="range"] { accent-color: var(--accent); cursor: pointer; }
+    .val {
+      width: 40px; text-align: right;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, monospace; font-size: 11px;
+    }
+
+    .toggles {
+      display: grid; grid-template-columns: 1fr 1fr; gap: 5px 8px;
+      margin: 8px 0; padding: 7px 0;
+      border-top: 1px solid var(--border); border-bottom: 1px solid var(--border);
+    }
+    .toggles label { display: flex; align-items: center; gap: 6px; cursor: pointer; font-size: 12px; }
+    .toggles input { accent-color: var(--accent); margin: 0; }
+
+    .actions { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-top: 7px; }
+    button {
+      background: rgba(255, 255, 255, 0.08); color: var(--text);
+      border: 1px solid var(--border); border-radius: 6px;
+      padding: 5px 8px; font-size: 12px; font-weight: 500; cursor: pointer;
+    }
+    button:hover { background: rgba(255, 255, 255, 0.16); }
+    button.primary {
+      background: rgba(95, 168, 255, 0.22); border-color: rgba(95, 168, 255, 0.45);
+      color: #d6e9ff;
+    }
+    button.primary:hover { background: rgba(95, 168, 255, 0.34); }
+
+    .help {
+      margin-top: 8px; padding-top: 7px; border-top: 1px solid var(--border);
+      font-size: 10.5px; line-height: 1.5; color: var(--muted);
+    }
+    .help kbd {
+      display: inline-block; padding: 0 4px; border-radius: 3px;
+      background: rgba(255, 255, 255, 0.09); color: var(--text);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, monospace; font-size: 10px;
+    }
+
+    #hud-toggle-pill {
+      position: fixed; bottom: 12px; left: 12px;
+      background: var(--panel); border: 1px solid var(--border);
+      color: var(--muted); border-radius: 6px; padding: 4px 9px;
+      font-size: 11px; cursor: pointer; backdrop-filter: blur(8px);
+    }
+    #hud-toggle-pill:hover { color: var(--text); }
+
+    #loading-overlay {
+      position: fixed; inset: 0; display: none; align-items: center; justify-content: center;
+      background: rgba(12, 14, 19, 0.84); z-index: 25;
+      backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px);
+    }
+    #loading-overlay.visible { display: flex; }
+    .loading-card {
+      width: min(460px, 88vw); background: #161922;
+      border: 1px solid rgba(95, 168, 255, 0.35); border-radius: 10px; padding: 18px 20px;
+      box-shadow: 0 18px 40px rgba(0, 0, 0, 0.55);
+    }
+    .loading-title { font-size: 15px; font-weight: 600; margin-bottom: 10px; }
+    .progress-track {
+      width: 100%; height: 10px; border-radius: 5px; overflow: hidden;
+      background: rgba(255, 255, 255, 0.10); margin-bottom: 9px;
+    }
+    .progress-bar {
+      height: 100%; width: 25%; background: linear-gradient(90deg, #438dff, #77bdff);
+      border-radius: 5px; transition: width 0.15s ease;
+    }
+    .loading-detail { font-size: 12px; color: var(--muted); }
+
+    #drop-overlay {
+      position: fixed; inset: 0; display: none; align-items: center; justify-content: center;
+      background: rgba(12, 16, 26, 0.72); border: 3px dashed var(--accent);
+      font-size: 20px; font-weight: 600; color: #dbeeff; pointer-events: none; z-index: 20;
+    }
+    #drop-overlay.visible { display: flex; }
+
+    #error-banner {
+      position: fixed; inset: 0; display: none; align-items: center; justify-content: center;
+      background: rgba(10, 12, 16, 0.94); padding: 24px; z-index: 30;
+    }
+    #error-banner.visible { display: flex; }
+    .error-card {
+      max-width: 620px; background: #171b24; border: 1px solid rgba(255, 100, 100, 0.45);
+      border-radius: 12px; padding: 20px 24px;
+    }
+    .error-card h2 { margin: 0 0 8px 0; color: #ff8a8a; font-size: 17px; }
+    .error-card pre {
+      white-space: pre-wrap; word-break: break-word;
+      background: #0d1016; padding: 12px; border-radius: 8px;
+      font-size: 11.5px; color: #f1c4c4; max-height: 55vh; overflow: auto;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="viewport"></canvas>
+
+  <div id="hud">
+    <div class="hud-header">
+      <span class="hud-title">TinyPathTracer</span>
+      <span class="hud-badge">WebGPU</span>
+    </div>
+
+    <div class="stats">
+      <div>FPS: <b id="st-fps">--</b></div>
+      <div>Frame: <b id="st-ms">--</b></div>
+      <div>Trace: <b id="st-res">--</b></div>
+      <div>Still: <b id="st-still">0</b></div>
+      <div>Tris: <b id="st-tris">--</b></div>
+      <div>Lights: <b id="st-lights">--</b></div>
+    </div>
+
+    <div class="row">
+      <label for="sel-scene">Scene</label>
+      <select id="sel-scene"></select>
+    </div>
+
+    <div class="row hidden" id="row-cornell-cam">
+      <label for="sel-cornell-cam">Camera (F)</label>
+      <select id="sel-cornell-cam"></select>
+    </div>
+
+    <div class="row">
+      <label for="sel-view">Buffer</label>
+      <select id="sel-view"></select>
+    </div>
+
+    <div class="row">
+      <label for="sel-tonemap">Tonemap</label>
+      <select id="sel-tonemap"></select>
+    </div>
+
+    <div class="row">
+      <label for="rng-scale">Scale (T)</label>
+      <input id="rng-scale" type="range" min="0.4" max="1.0" step="0.05" value="0.50" />
+      <span class="val" id="val-scale">0.50x</span>
+    </div>
+
+    <div class="row">
+      <label for="rng-exp">Exposure</label>
+      <input id="rng-exp" type="range" min="0.1" max="3.5" step="0.02" value="1.0" />
+      <span class="val" id="val-exp">1.00</span>
+    </div>
+
+    <div class="row">
+      <label for="rng-atrous">A-trous</label>
+      <input id="rng-atrous" type="range" min="0" max="5" step="1" value="4" />
+      <span class="val" id="val-atrous">4</span>
+    </div>
+
+    <div class="toggles">
+      <label><input id="chk-denoise" type="checkbox" checked /> Denoiser (V)</label>
+      <label><input id="chk-taa" type="checkbox" checked /> TAA / TAAU (Y)</label>
+      <label><input id="chk-sharc" type="checkbox" checked /> SHARC GI</label>
+      <label><input id="chk-converge" type="checkbox" checked /> Converge</label>
+      <label><input id="chk-restir" type="checkbox" checked /> ReSTIR DI</label>
+      <label><input id="chk-animate" type="checkbox" /> Animate</label>
+    </div>
+
+    <div class="actions">
+      <button id="btn-file" class="primary">Load ZIP / glTF</button>
+      <button id="btn-png">Save PNG (P)</button>
+      <button id="btn-reset">Reset Cam (R)</button>
+      <button id="btn-cache">Clear Cache</button>
+    </div>
+    <input id="file-input" type="file" accept=".zip,.glb,.gltf" style="display:none" />
+
+    <div class="help">
+      <kbd>WASD</kbd>/<kbd>QE</kbd> fly (<kbd>Shift</kbd> fast) &middot; Left-drag look &middot; Right-drag pan &middot;
+      <kbd>1-9</kbd>/<kbd>N</kbd>/<kbd>B</kbd> scenes &middot; <kbd>F</kbd> Cornell 2026 cams &middot;
+      <kbd>V</kbd> denoise &middot; <kbd>Y</kbd> TAA &middot; <kbd>T</kbd> scale &middot; <kbd>-/=</kbd> exposure &middot;
+      <kbd>P</kbd> PNG &middot; <kbd>H</kbd> panel
+    </div>
+  </div>
+
+  <div id="hud-toggle-pill" title="Toggle Panel (H)">Panel (H)</div>
+  <div id="drop-overlay">Drop .zip, .glb, or .gltf archive to load &amp; cache</div>
+
+  <div id="loading-overlay">
+    <div class="loading-card">
+      <div class="loading-title" id="loading-title">Loading scene...</div>
+      <div class="progress-track"><div class="progress-bar" id="loading-bar"></div></div>
+      <div class="loading-detail" id="loading-detail">Preparing assets...</div>
+    </div>
+  </div>
+
+  <div id="error-banner">
+    <div class="error-card">
+      <h2>WebGPU Path Tracer Notice</h2>
+      <pre id="error-text"></pre>
+      <div style="margin-top:12px; display:flex; justify-content:flex-end;">
+        <button id="btn-error-close" class="primary">Dismiss</button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>
