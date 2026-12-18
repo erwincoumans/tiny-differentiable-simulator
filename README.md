@@ -143,9 +143,12 @@ TDS_TEST_CUDA=1 python test/test_headless_path_tracer.py
 ```
 
 A compatible NVIDIA driver and either a matching precompiled cubin or NVRTC
-are needed to render. Without a matching cubin the first frame compiles the
-kernels. Set `TINY_PATH_TRACER_CACHE` to a writable directory to reuse them
-between jobs. The build does not require nvcc. For a C++-only build, use
+are needed to render. A source build whose kernels match a release first
+downloads that release's cubin for its GPU from the `pytinydiffsim-cubins`
+wheels on PyPI (only the cubin, a few MB, through `pytinyopengl3_nvrtc.ensure()`)
+into `~/.cache/tinyopengl3/cubins`. Otherwise the first frame compiles the
+kernels with NVRTC, about a minute. Set `TINY_PATH_TRACER_CACHE` to a writable
+directory to reuse them between jobs. The build does not require nvcc. For a C++-only build, use
 `cmake -S src/visualizer/cuda -B build/pt` followed by
 `cmake --build build/pt` and link `cuda_tinypathtracer`.
 
@@ -249,6 +252,12 @@ extra) provides NVRTC, which pytinyopengl3 then finds by itself. When NVRTC
 is missing, the path tracer examples say so and ask whether to pip install
 it (`pytinyopengl3_nvrtc.ensure()`; `pytinyopengl3.nvrtc_error()` says why
 it does not load).
+
+In a window, the viewer traces on the GPU that displays it
+(`pytinyopengl3.cuda_gl_devices()`), unless `--cuda-device` says otherwise:
+from another GPU every frame goes through the display's, about 30 times slower
+(an RTX 3090 Ti next to the 3090 that drives the display: 5 instead of 170 FPS
+in the Cornell box).
 
 With two GPUs, `tracer.second_device = 1` (C++: `TinyPathTracer::second_device`)
 lets the second trace part of each frame: both build the same BVHs, G-buffer

@@ -173,8 +173,9 @@ export class WebGPUPathTracer {
         'chrome://gpu shows whether WebGPU is "Hardware accelerated". Add ?cpu=1 to the URL to run it on the ' +
         'CPU anyway.');
     }
-    const maxBuf = Math.min(adapter.limits.maxBufferSize, 512 * 1024 * 1024);
-    const maxStorage = Math.min(adapter.limits.maxStorageBufferBindingSize, 512 * 1024 * 1024);
+    // the adapter's own limits: a 4K output traced at full resolution needs buffers of 1.6 GB (see resize)
+    const maxBuf = adapter.limits.maxBufferSize;
+    const maxStorage = adapter.limits.maxStorageBufferBindingSize;
     const device = await adapter.requestDevice({
       requiredLimits: {
         maxBufferSize: maxBuf,
@@ -377,7 +378,18 @@ export class WebGPUPathTracer {
   resize(outWidth, outHeight) {
     const ow = Math.max(64, Math.floor(outWidth));
     const oh = Math.max(64, Math.floor(outHeight));
-    const scale = Math.max(0.25, Math.min(1.0, this.settings.renderScale));
+    let scale = Math.max(0.25, Math.min(1.0, this.settings.renderScale));
+    // The largest buffers (below) hold 48 floats a traced pixel (the denoiser's) and 4 a traced plus 13 an output
+    // pixel (out_buf): where they would pass the device's limits, fewer pixels are traced (a 4K output traced at
+    // full resolution needs 1.6 GB; many GPUs, and phones, bind less)
+    const limit = Math.min(this.device.limits.maxBufferSize, this.device.limits.maxStorageBufferBindingSize);
+    const fitN = Math.floor(Math.min(limit / (48 * 4), (limit / 4 - 13 * ow * oh) / 4));
+    if (ow * oh * scale * scale > fitN) {
+      const fit = Math.sqrt(Math.max(1, fitN) / (ow * oh)) * 0.99;
+      console.warn(`[TinyPathTracer] tracing ${fit.toFixed(2)} of ${ow}x${oh}, not ${scale.toFixed(2)}: ` +
+        `the GPU's buffers hold at most ${(limit / 2 ** 20).toFixed(0)} MB`);
+      scale = fit;
+    }
     const w = Math.max(64, Math.round(ow * scale));
     const h = Math.max(64, Math.round(oh * scale));
 
