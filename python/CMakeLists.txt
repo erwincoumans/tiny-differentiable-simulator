@@ -110,6 +110,7 @@ ENDIF(USE_CPPAD)
 
 IF (WIN32)
   TARGET_COMPILE_OPTIONS(pytinydiffsim PUBLIC -bigobj)
+  SET_TARGET_PROPERTIES(pytinydiffsim PROPERTIES SUFFIX ".pyd")
   MESSAGE("PYTHON_LIBRARIES")
   MESSAGE(${PYTHON_LIBRARIES})
   GET_FILENAME_COMPONENT(PYTHON_LIBRARY_DIR ${PYTHON_LIBRARIES} DIRECTORY)# CACHE)
@@ -123,6 +124,7 @@ ENDIF ()
 
 IF (WIN32)
   TARGET_COMPILE_OPTIONS(pytinydiffsim_dual PUBLIC -bigobj)
+  SET_TARGET_PROPERTIES(pytinydiffsim_dual PROPERTIES SUFFIX ".pyd")
   
   GET_FILENAME_COMPONENT(PYTHON_LIBRARY_DIR ${PYTHON_LIBRARIES} DIRECTORY)# CACHE)
   
@@ -136,6 +138,7 @@ ENDIF ()
 IF(USE_CPPAD)
     IF (WIN32)
       TARGET_COMPILE_OPTIONS(pytinydiffsim_ad PUBLIC -bigobj)
+      SET_TARGET_PROPERTIES(pytinydiffsim_ad PROPERTIES SUFFIX ".pyd")
 
       GET_FILENAME_COMPONENT(PYTHON_LIBRARY_DIR ${PYTHON_LIBRARIES} DIRECTORY)# CACHE)
 
@@ -162,12 +165,22 @@ INCLUDE_DIRECTORIES(
 # examples/kernels (see cmake/TdsKernels.cmake), and the generator and loader
 # of the kernels of the tds_bake package (python/tds_bake), which compiles
 # them at run time
-ADD_LIBRARY(pytinykernels SHARED pytinykernels.cc pytinykernels_codegen.cc
+SET(PYTINYKERNELS_SRCS pytinykernels.cc
   ${DIFF_PHYSICS_SOURCE_DIR}/third_party/tinyxml2/tinyxml2.cpp)
+SET(PYTINYKERNELS_HAS_CODEGEN OFF)
+IF(EXISTS "${DIFF_PHYSICS_SOURCE_DIR}/third_party/CppAD/include" AND
+   EXISTS "${DIFF_PHYSICS_SOURCE_DIR}/third_party/CppADCodeGen/include")
+  LIST(APPEND PYTINYKERNELS_SRCS pytinykernels_codegen.cc)
+  SET(PYTINYKERNELS_HAS_CODEGEN ON)
+ENDIF()
+ADD_LIBRARY(pytinykernels SHARED ${PYTINYKERNELS_SRCS})
 TARGET_LINK_LIBRARIES(pytinykernels g1_kernels laikago_kernels Eigen3::Eigen
   ${CMAKE_DL_LIBS})
-TARGET_COMPILE_DEFINITIONS(pytinykernels PRIVATE TDS_KERNELS_BUILTIN_MODELS
-  TDS_KERNELS_CODEGEN USE_CPPAD USE_CPPAD_CODEGEN)
+TARGET_COMPILE_DEFINITIONS(pytinykernels PRIVATE TDS_KERNELS_BUILTIN_MODELS)
+IF(PYTINYKERNELS_HAS_CODEGEN)
+  TARGET_COMPILE_DEFINITIONS(pytinykernels PRIVATE
+    TDS_KERNELS_CODEGEN USE_CPPAD USE_CPPAD_CODEGEN)
+ENDIF()
 # the CppAD headers of third_party, with the configuration headers of
 # third_party/patches, as in setup.py
 IF (WIN32)
@@ -189,9 +202,13 @@ ENDIF()
 SET_TARGET_PROPERTIES(pytinykernels PROPERTIES PREFIX "")
 # the tds_bake package next to the modules, so that adding this directory to
 # the Python path is enough
-FILE(CREATE_LINK ${CMAKE_CURRENT_SOURCE_DIR}/tds_bake
-  ${CMAKE_CURRENT_BINARY_DIR}/tds_bake COPY_ON_ERROR SYMBOLIC)
+IF(NOT EXISTS "${CMAKE_CURRENT_BINARY_DIR}/tds_bake")
+  FILE(CREATE_LINK ${CMAKE_CURRENT_SOURCE_DIR}/tds_bake
+    ${CMAKE_CURRENT_BINARY_DIR}/tds_bake COPY_ON_ERROR SYMBOLIC)
+ENDIF()
 IF (WIN32)
+  TARGET_COMPILE_OPTIONS(pytinykernels PUBLIC -bigobj)
+  SET_TARGET_PROPERTIES(pytinykernels PROPERTIES SUFFIX ".pyd")
   GET_FILENAME_COMPONENT(PYTHON_LIBRARY_DIR ${PYTHON_LIBRARIES} DIRECTORY)
   target_link_directories(pytinykernels PUBLIC "${PYTHON_LIBRARY_DIR}")
   TARGET_LINK_LIBRARIES(pytinykernels ${PYTHON_LIBRARIES})
@@ -206,6 +223,8 @@ target_link_libraries(pytinypathtracer PRIVATE cuda_tinypathtracer)
 set_target_properties(pytinypathtracer PROPERTIES PREFIX "")
 if(WIN32)
   target_compile_options(pytinypathtracer PRIVATE -bigobj)
+  get_filename_component(PYTHON_LIBRARY_DIR ${PYTHON_LIBRARIES} DIRECTORY)
+  target_link_directories(pytinypathtracer PRIVATE "${PYTHON_LIBRARY_DIR}")
   target_link_libraries(pytinypathtracer PRIVATE ${PYTHON_LIBRARIES})
   set_target_properties(pytinypathtracer PROPERTIES SUFFIX ".pyd")
 elseif(APPLE)
@@ -226,6 +245,7 @@ configure_file(pytinyopengl3_imgui.py pytinyopengl3_imgui.py COPYONLY)
 
 IF (WIN32)
   TARGET_COMPILE_OPTIONS(pytinyopengl3 PUBLIC -bigobj)
+  SET_TARGET_PROPERTIES(pytinyopengl3 PROPERTIES SUFFIX ".pyd")
   MESSAGE("PYTHON_LIBRARIES")
   MESSAGE(${PYTHON_LIBRARIES})
   GET_FILENAME_COMPONENT(PYTHON_LIBRARY_DIR ${PYTHON_LIBRARIES} DIRECTORY)# CACHE)

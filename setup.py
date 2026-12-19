@@ -91,7 +91,8 @@ platform = get_platform()
 print(platform)
 
 CXX_FLAGS = ''
-CXX_FLAGS += '-fpermissive '
+if _platform != "win32":
+    CXX_FLAGS += '-fpermissive '
 CXX_FLAGS += '-D_USE_MATH_DEFINES '
 CXX_FLAGS += '-DUSE_EIGEN '
 
@@ -185,8 +186,10 @@ elif _platform == "win32":
     print("win32!")
     libraries = ['User32', 'kernel32']
     CXX_FLAGS += '-DWIN32 '
+    CXX_FLAGS += '-DNOMINMAX '
     CXX_FLAGS += '-DGLEW_STATIC '
     CXX_FLAGS += '/std:c++17 '
+    CXX_FLAGS += '/bigobj '
     
     pytinyopengl3_libraries = ['Ws2_32', 'Winmm', 'User32', 'Opengl32', 'kernel32', 'glu32', 'Gdi32', 'Comdlg32']
  

@@ -565,7 +565,8 @@ __device__ Surf surface(const PtScene& s, V3 ro, V3 rd, const Hit& h) {
     const V3 pa = ld3(a), pb = ld3(b), pc = ld3(c);
     r.ng = xf_normal_from_local(x, cross(pb - pa, pc - pa));
     const float w0 = 1.f - h.b1 - h.b2;
-    const V3 nl = ld3(a + 4) * w0 + ld3(b + 4) * h.b1 + ld3(c + 4) * h.b2;
+)TINYPT",
+R"TINYPT(    const V3 nl = ld3(a + 4) * w0 + ld3(b + 4) * h.b1 + ld3(c + 4) * h.b2;
     r.ns = dot(nl, nl) > 1e-20f ? xf_normal_from_local(x, nl) : r.ng;
     u = a[7] * w0 + b[7] * h.b1 + c[7] * h.b2;
     v = a[8] * w0 + b[8] * h.b1 + c[8] * h.b2;
@@ -954,7 +955,8 @@ __device__ __forceinline__ int sharc_level(float dist) {
 // cell coordinates (16 bits each, wrapping), the normal's dominant axis and
 // sign (3 bits), the level (7 bits); never 0, which marks an empty slot
 __device__ unsigned long long sharc_hash_key(V3 pos, V3 normal, float dist, int tile) {
-  const int level = sharc_level(dist);
+)TINYPT",
+R"TINYPT(  const int level = sharc_level(dist);
   const float cell = exp2f((float)level);
   const long long ix = (long long)floorf(pos.x / cell);
   const long long iy = (long long)floorf(pos.y / cell);
@@ -1445,7 +1447,8 @@ __device__ __forceinline__ void restir_reuse_body(const PtScene& s, const PtLigh
       const float w = p_hat * p.W * m_prev;
       out.w_sum += w;
       out.M += m_prev;
-      if (out.w_sum > 0.f && randf(rng) * out.w_sum < w) {
+)TINYPT",
+R"TINYPT(      if (out.w_sum > 0.f && randf(rng) * out.w_sum < w) {
         out.light_u = p.light_u; out.light_v = p.light_v; out.target_pdf = p_hat; out.light = p.light;
       }
     }
@@ -1793,7 +1796,8 @@ __device__ __forceinline__ void shade_body(const PtScene& s, const PtLights& L, 
   V3 spec = v3(0.f);
   const int spp = mtype == MAT_DIELECTRIC ? PT_GLASS_SPP : 1;
   for (int k = 0; k < spp; ++k) {
-    if (mtype == MAT_DIELECTRIC) {
+)TINYPT",
+R"TINYPT(    if (mtype == MAT_DIELECTRIC) {
       const GlassSplit g = glass_split(rd0, n0, sh0.param);
       spec = spec + specular_radiance(s, L, f, b, pos + g.refl_nudge * eps0, g.refl, v3(g.F), dist0, rng, 0);
       if (g.F < 1.f) {
@@ -2076,7 +2080,8 @@ extern "C" __global__ void pt_color(PtFrame f, PtBuffers b, const float* final_d
 __device__ __forceinline__ V3 to_ycocg(V3 c) {
   return v3(0.25f * c.x + 0.5f * c.y + 0.25f * c.z, 0.5f * c.x - 0.5f * c.z, -0.25f * c.x + 0.5f * c.y - 0.25f * c.z);
 }
-__device__ __forceinline__ V3 from_ycocg(V3 y) {
+)TINYPT",
+R"TINYPT(__device__ __forceinline__ V3 from_ycocg(V3 y) {
   const float t = y.x - y.z;
   return v3(t + y.y, y.x + y.z, t - y.y);
 }
@@ -2363,7 +2368,8 @@ __device__ V3 heat(float t) {
 // and its depth (of the nearest traced pixel), for OpenGL: bottom row first.
 // Another f.view shows a buffer (of the nearest traced pixel) instead: the
 // denoised diffuse light (diff) and reflections (spec), say.
-extern "C" __global__ void pt_composite(PtFrame f, PtBuffers b, const float* color, unsigned* out_rgba,
+)TINYPT",
+R"TINYPT(extern "C" __global__ void pt_composite(PtFrame f, PtBuffers b, const float* color, unsigned* out_rgba,
                                         float* out_depth, int ow, int oh, const float* diff, const float* spec) {
   const int io = blockIdx.x * blockDim.x + threadIdx.x;
   if (io >= ow * oh) return;
@@ -2786,7 +2792,8 @@ extern "C" __global__ void pt_rs_scatter(const unsigned* keys_in, const unsigned
     const unsigned key = valid ? keys_in[i] : 0u;
     const unsigned digit = (key >> shift) & 255u;
     const unsigned valid_mask = __ballot_sync(0xffffffffu, valid);
-    const unsigned peers = __match_any_sync(0xffffffffu, valid ? digit : 256u + (unsigned)lane) & valid_mask;
+)TINYPT",
+R"TINYPT(    const unsigned peers = __match_any_sync(0xffffffffu, valid ? digit : 256u + (unsigned)lane) & valid_mask;
     const unsigned rank = __popc(peers & ((1u << lane) - 1u));
     if (valid && rank == 0u) warp_count[warp][digit] = __popc(peers);
     __syncthreads();
