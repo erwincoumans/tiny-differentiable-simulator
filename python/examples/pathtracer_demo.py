@@ -9,7 +9,8 @@ kept in $TINY_SCENE_CACHE or ~/.cache/tinyopengl3/scenes (made again when atrium
     python pathtracer_demo.py atrium            # the built-in marble atrium, framed at 16:9
     python pathtracer_demo.py hotel             # polished marble and a crystal sphere in the hotel lobby
     python pathtracer_demo.py sponza            # start with Crytek Sponza (78 MB download)
-    python pathtracer_demo.py chess             # warp-optix's example_pathtracing scene (also key 0)
+    python pathtracer_demo.py chess             # warp-optix's example_pathtracing scene (also in the panel)
+    python pathtracer_demo.py holiday           # offline holiday still life (key 0)
     python pathtracer_demo.py cornell --variant CornellBox-Original
     python pathtracer_demo.py cornell2026      # Jakub Boksansky's slatted pendant scene (also key 8)
     python pathtracer_demo.py cornell2026 --camera wide --scale 1 --headless 192 --save wide.png --compare
@@ -64,6 +65,10 @@ def sphere_as_sun(center, radius, radiance, toward):
 #   distance, yaw, pitch in degrees, about the model's up axis y; the vertical field of view), the lights, the
 #   tone mapping, and materials changed from the .mtl (by material name).
 MODELS = {
+    "holiday": dict(
+        build="holiday", credit="Holiday still life; Stanford bunny from NVIDIA Warp (Apache-2.0)",
+        sky=None, tonemap="aces", exposure=1.0, lamp_seen=True,
+        settings=dict(specular_bounces=14, denoise_passes=3, firefly_clamp=20)),
     "cornell": dict(
         path="common/model/CornellBox", zip="CornellBox.zip", obj="CornellBox-Sphere.obj",
         credit="Cornell Box, (c) 2009 Morgan McGuire (Guedis Cardenas, Morgan McGuire, Michael Mara; Cornell "
@@ -140,6 +145,13 @@ MODELS = {
         sky=((0.288, 0.407, 0.688), (0.897, 0.996, 1.035), (0.776, 0.796, 0.825)),
         tonemap="reinhard", exposure=0.68, contrast=1.08, saturation=1.1),
 }
+
+
+# Menu order is independent of shortcuts: retain keys 1-9 and assign 0 to the holiday scene.
+# Chess remains available through the panel and N/B.
+MODEL_KEYS = dict(zip("0123456789", ("holiday", "cornell", "hotel", "sponza", "mori_knob",
+                                      "fireplace_room", "living_room", "bistro", "cornell2026", "atrium")))
+MODEL_SHORTCUTS = {name: key for key, name in MODEL_KEYS.items()}
 
 
 # -- downloads ------------------------------------------------------------------------------------------------
@@ -931,6 +943,17 @@ class Viewer:
             self.studio = self.r.path_tracer.register_environment(f.channels()["RGB"].pixels)
         return build_cornell2026(self.p, self.r, self.offset(name), scene)
 
+    def build_holiday(self):
+        """Load the same embedded-buffer glTF used by the static WebGPU viewer."""
+        import json
+        asset = os.path.join(os.path.dirname(__file__), "assets", "holiday", "holiday.gltf")
+        with open(asset, encoding="utf-8") as f:
+            scene = json.load(f)
+        metadata = scene["extras"]["holiday"]
+        MODELS["holiday"].update(camera=metadata["camera"], lamp=metadata["lamp"],
+                                 exposure=metadata.get("exposure", 1.0))
+        return build_cornell2026(self.p, self.r, self.offset("holiday"), scene)
+
     def build_chess(self):
         """warp-optix's chess set (pathtracer_chess.py): [(None, instance, color)]."""
         if __package__:     # (installed: pytinydiffsim_examples)
@@ -1343,7 +1366,7 @@ def main():
         args.model = "cornell" if args.variant else "cornell2026"
     if args.scale is None:
         args.scale = 1.0 if args.compare else 0.5
-    size = (1280, 720) if args.model in ("atrium", "hotel", "chess") else (1024, 768)
+    size = (1280, 720) if args.model in ("atrium", "hotel", "chess", "holiday") else (1024, 768)
     if args.model == "cornell2026":
         size = (1920, 1080)
     if args.width is None:
@@ -1495,10 +1518,8 @@ def main():
                 state["switch"] = names[(i + 1) % len(names)]
             elif ch == "b":
                 state["switch"] = names[(i - 1) % len(names)]
-            elif ch == "0" and len(names) >= 10:
-                state["switch"] = names[9]
-            elif ch in "123456789" and int(ch) <= len(names):
-                state["switch"] = names[int(ch) - 1]
+            elif ch in MODEL_KEYS:
+                state["switch"] = MODEL_KEYS[ch]
             elif ch == "v":
                 tracer.denoise = not tracer.denoise
             elif ch == "y":
@@ -1613,7 +1634,7 @@ def main():
             if panel:
                 camera = f" / {viewer.cornell_view}" if viewer.name == "cornell2026" else ""
                 panel.set_status(f"scene: {viewer.name}{camera}")
-                panel.set_choices("scenes", [f"{(k + 1) % 10 if k < 10 else ' '}  {n}" + ("" if n in viewer.loaded or downloaded(n)
+                panel.set_choices("scenes", [f"{MODEL_SHORTCUTS.get(n, ' ')}  {n}" + ("" if n in viewer.loaded or downloaded(n)
                                                                       else "   (downloads)")
                                              for k, n in enumerate(names)], names.index(viewer.name))
                 panel.draw()

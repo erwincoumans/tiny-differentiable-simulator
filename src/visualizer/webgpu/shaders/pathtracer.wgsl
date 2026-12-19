@@ -442,11 +442,18 @@ fn pt_restir_initial(@builtin(global_invocation_id) gid: vec3<u32>) {
   var l_dir = vec3<f32>(0.0);
   var l_dist: f32 = 0.0;
   for (var k: i32 = 0; k < 8; k += 1) {
-    let light = select(pick_tri_light(randf(&rng)), -1, lamp);
+    // select evaluates both operands. An explicit branch avoids eight CDF
+    // searches per diffuse pixel when the analytic lamp is the sampled light.
+    let pick = randf(&rng); // preserve the random sequence in both branches
+    var light: i32 = -1;
+    var pdf: f32 = 1.0;
+    if (!lamp) {
+      light = pick_tri_light(pick);
+      pdf = tri_light_pick_pdf(light);
+    }
     let lu = randf(&rng);
     let lv = randf(&rng);
     let p_hat = luminance(light_sample_f(light, lu, lv, pos_off, n, &l_dir, &l_dist));
-    let pdf = select(tri_light_pick_pdf(light), 1.0, lamp);
     let wt = select(0.0, p_hat / pdf, pdf > 0.0);
     r.w_sum += wt;
     r.M += 1.0;

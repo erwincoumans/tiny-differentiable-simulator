@@ -212,10 +212,22 @@ pytinydiffsim-examples              # all of python/examples: python -m pytinydi
 
 `examples/opengl_pathtracer_cornell.cpp` is a C++ example, without Python.
 `python/examples/pathtracer_demo.py` is a viewer with free flight
-(WASD/QE, mouse) and a menu of ten scenes. It includes the procedural hotel,
-atrium and chess set, Cornell Box 2026 and six models from Morgan McGuire's
+(WASD/QE, mouse) and a menu of eleven scenes. It includes the procedural hotel,
+atrium and chess set, an offline holiday still life, Cornell Box 2026 and six models from Morgan McGuire's
 Computer Graphics Archive. The archive models download on first use into
 `~/.cache/tinyopengl3/casual-effects`. Bistro is 1.4 GB.
+
+The holiday still life is bundled for offline use, including installed example packages. Press **0**
+(or select it in the panel), or render it directly:
+
+```sh
+python python/examples/pathtracer_demo.py holiday --headless 384 --scale 1 --save holiday.png
+```
+
+Its 85,624 triangles include 6,027 emissive triangles; its raised text is white and soft gold.
+`python python/examples/pathtracer_holiday.py --build` regenerates the shared native/WebGPU asset
+(rebuilding needs NumPy, SciPy, trimesh, matplotlib, Pillow, Shapely and mapbox-earcut).
+The chess scene remains available through the panel and N/B.
 
 The viewer starts at the front camera of
 [Jakub Boksansky's Cornell Box 2026](https://boksajak.github.io/blog/CornellBox2026)

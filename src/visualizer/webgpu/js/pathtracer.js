@@ -1,7 +1,7 @@
 // TinyPathTracer WebGPU engine: pipeline management, scene packing,
 // SHARC / ReSTIR / SVGF / TAA / TAAU / convergence compute dispatch, and canvas presentation.
 
-import { buildBLAS, buildTLAS, buildTriLights, buildMovingBoxes } from './bvh.js';
+import { buildBLAS, buildTLAS, buildTriLights, buildMovingBoxes } from './bvh.js?v=20261218-3';
 
 const SHARC_TABLE_SIZE = 524288; // 1 << 19
 const PT_SHAPE_WORDS = 32;

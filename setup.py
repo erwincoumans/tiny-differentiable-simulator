@@ -447,7 +447,8 @@ setup(
              ['pytinydiffsim_data', 'pytinydiffsim_examples'],
     package_data={'pytinydiffsim_data': need_files,
                   'pytinydiffsim_examples': ['*.vxl', 'voxels/*.py', 'whole_body_control/*.py',
-                                             'whole_body_control/*.pt']},
+                                             'whole_body_control/*.pt', 'assets/holiday/*.gltf',
+                                             'assets/holiday/sources/*']},
     entry_points={'console_scripts': [
         'tinyopengl3-pathtracer = pytinydiffsim_examples.pathtracer_demo:main',
         'tinyopengl3-tour = pytinydiffsim_examples.pathtracer_tour:main',

@@ -5,7 +5,8 @@ A 100% client-side **WebGPU + WGSL compute shader** port of the Tiny Differentia
 ## How Asset Loading & Caching Works
 - **Zero backend / zero build step:** ZIP extraction (`DecompressionStream('deflate-raw')`), Wavefront OBJ/MTL parsing, glTF/GLB parsing, PNG/JPG decoding (`createImageBitmap`), and OpenEXR HDR decoding (`DecompressionStream('deflate')`) all run 100% in browser JavaScript.
 - **Original URLs + IndexedDB local cache:** Scenes download directly from the exact URLs in `python/examples/pathtracer_demo.py` and are cached permanently in browser **IndexedDB** (`tds-pathtracer-cache-v1`) so subsequent visits load instantly:
-  1. `cornell` (**default**) — `https://casual-effects.com/g3d/data10/common/model/CornellBox/CornellBox.zip` (`CornellBox-Sphere.obj`, 2 spheres)
+  0. `holiday` (**default; key 0**) — bundled `assets/holiday/holiday.gltf?v=2`, shared with the native viewer
+  1. `cornell` — `https://casual-effects.com/g3d/data10/common/model/CornellBox/CornellBox.zip` (`CornellBox-Sphere.obj`, 2 spheres)
   2. `hotel` — procedural Hotel Lobby (`build_atrium(hotel=True)`)
   3. `sponza` — `https://casual-effects.com/g3d/data10/common/model/crytek_sponza/sponza.zip`
   4. `mori_knob` — `https://casual-effects.com/g3d/data10/common/model/mori_knob/mori_knob.zip`
@@ -14,6 +15,15 @@ A 100% client-side **WebGPU + WGSL compute shader** port of the Tiny Differentia
   7. `cornell2026` — `https://boksajak.github.io/files/cornell_box_2026/` (`Cornell_Box_2026_Slatted_Pendant.gltf` + `Cornell_Striped_Studio_4K.exr`, supports direct CORS on `github.io`)
   8. `atrium` — procedural Marble Atrium (`build_atrium(hotel=False)`)
   9. `chess` — procedural Chess Set (`pathtracer_chess.py`)
+
+The holiday scene opens first, followed by Cornell Box. It uses 85,624 triangles and 6,027 emissive
+triangles; phones use one glossy coat sample and eight specular bounces. Its asset and the app's entire
+JavaScript module graph have versioned URLs to avoid stale scene menus and geometry.
+
+Regenerate it from the repository root with `python python/examples/pathtracer_holiday.py --build`.
+The builder updates both `python/examples/assets/holiday/holiday.gltf` (packaged for offline native
+rendering) and `src/visualizer/webgpu/assets/holiday/holiday.gltf` (static hosting). Bunny and font
+attribution and licenses are included alongside both assets.
 
 ## Hosting on GitHub Pages (`github.io`)
 Simply publish `src/visualizer/webgpu/` as a static site on GitHub Pages (no build step, no server).
@@ -37,7 +47,7 @@ Open **http://127.0.0.1:8765/** in Chrome or Safari.
 |---|---|
 | `W / A / S / D / Q / E` | Fly camera (`Shift` fast) |
 | Left-drag / Right-drag / Wheel | Look / Pan / Dolly |
-| `1` – `9`, `N` / `B` | Switch scene |
+| `0`, `1` – `9`, `N` / `B` | Switch scene (`0`: holiday, `1`: Cornell) |
 | `F` | Cycle Cornell 2026 cameras (`front`, `wide`, `detail`, `caustics`) |
 | `V` / `Y` / `T` | Denoiser / TAA / Trace scale (`0.5` / `0.75` / `1.0`) |
 | `-` / `=` | Exposure down / up |
