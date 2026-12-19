@@ -50,9 +50,18 @@ void MacOpenGLWindow::create_window(const TinyWindowConstructionInfo& ci) {
 
 void MacOpenGLWindow::run_main_loop() {}
 
+void MacOpenGLWindow::pump_messages()
+{
+  Mac_pumpMessage(m_internalData);
+}
+
 void MacOpenGLWindow::start_rendering() { Mac_updateWindow(m_internalData); }
 
 void MacOpenGLWindow::end_rendering() { Mac_swapBuffer(m_internalData); }
+
+bool MacOpenGLWindow::set_vsync(bool enabled) {
+  return Mac_setVsync(m_internalData, enabled ? 1 : 0) != 0;
+}
 
 bool MacOpenGLWindow::requested_exit() const {
   return Mac_requestedExit(m_internalData);

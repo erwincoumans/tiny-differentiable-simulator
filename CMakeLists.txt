@@ -41,6 +41,9 @@ endif(COMMAND cmake_policy)
 SET(MSVC_INCREMENTAL_DEFAULT ON)
 
 PROJECT(DIFF_PHYSICS)
+IF(APPLE)
+  enable_language(OBJC OBJCXX)
+ENDIF()
 
 IF(CMAKE_SYSTEM_NAME MATCHES "Linux")
     link_libraries(stdc++fs)
@@ -380,6 +383,12 @@ set(CXXOPTS_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
 #add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/third_party/cxxopts)
 #add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/third_party/fmt)
 
+IF(APPLE)
+  add_subdirectory(src/visualizer/metal)
+  add_library(cuda_tinypathtracer ALIAS metal_tinypathtracer)
+ELSE()
+  add_subdirectory(src/visualizer/cuda)
+ENDIF()
 subdirs(${CMAKE_CURRENT_LIST_DIR}/src/visualizer/opengl)
 subdirs(${CMAKE_CURRENT_LIST_DIR}/src/visualizer/pybullet)
 
@@ -406,6 +415,10 @@ if(USE_CPPAD)
     target_compile_definitions(differentiation INTERFACE -DUSE_CPPAD_CODEGEN)
     
 endif(USE_CPPAD)
+
+
+# batched CPU and CUDA kernels generated with CppADCodeGen
+include(${CMAKE_CURRENT_LIST_DIR}/cmake/TdsKernels.cmake)
 
 
 OPTION(USE_TESTING "Run unit tests" ON)

@@ -1,0 +1,17 @@
+# The Cornell box's materials for TinyPathTracer (tiny_obj_shapes.h): Kd is linear; Ke makes a lamp.
+newmtl red
+Kd 0.6500 0.0500 0.0500
+
+newmtl green
+Kd 0.1200 0.4500 0.1500
+
+newmtl white
+Kd 0.7300 0.7300 0.7300
+
+newmtl floor
+Kd 1 1 1
+map_Kd cornell_floor.png
+
+newmtl lamp
+Kd 1 1 1
+Ke 15 15 15

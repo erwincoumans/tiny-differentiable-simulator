@@ -15,10 +15,39 @@
 #ifndef TINY_OPENGL3_APP_H
 #define TINY_OPENGL3_APP_H
 
+#include <cstdint>
+
 #include "tiny_common_graphics_app_interface.h"
 #include "tiny_gl_instancing_renderer.h"
 #include "tiny_gl_primitive_renderer.h"
 #include "tiny_window_interface.h"
+
+struct TinyCudaVbo
+{
+    int num_instances;
+     union {
+        void* positions_ptr;
+        uint64_t positions_int;
+      };
+
+     union {
+        void* orientations_ptr;
+        uint64_t orientations_int;
+     };
+     union {
+         void* colors_ptr;
+        uint64_t colors_int;
+     };
+     union {
+         void* scalings_ptr;
+        uint64_t scalings_int;
+     };
+
+     union {
+         void* vertices_ptr;
+          uint64_t vertices_int;
+     };
+};
 
 struct TinyOpenGL3App : public TinyCommonGraphicsApp {
   struct TinyOpenGL3AppInternalData* m_data;
@@ -28,10 +57,15 @@ struct TinyOpenGL3App : public TinyCommonGraphicsApp {
   virtual void set_background_color(float red, float green, float blue);
   virtual void set_mp4_fps(int fps);
 
+  bool set_vsync(bool enabled) {
+    return m_window && m_window->set_vsync(enabled);
+  }
+
   TinyOpenGL3App(const char* title, int width, int height,
                  bool allowRetina = true, int windowType = 0,
                  int renderDevice = -1, int maxNumObjectCapacity = 128 * 1024,
-                 int maxShapeCapacityInBytes = 128 * 1024 * 1024);
+                 int maxShapeCapacityInBytes = 128 * 1024 * 1024,
+                 const char* glfwLibrary = nullptr);
 
   virtual ~TinyOpenGL3App();
 
@@ -44,14 +78,35 @@ struct TinyOpenGL3App : public TinyCommonGraphicsApp {
                                                   int textureId = -1);
 
   virtual int register_graphics_capsule_shape(float radius,float half_height,int up_axis,int textureId);
+  virtual int register_graphics_cylinder_shape(float radius, float half_height, int up_axis, int textureId, bool flat_caps=true);
+
 
   virtual void register_grid(int xres, int yres, const ::TINY::TinyVector3f& color0,
                              const ::TINY::TinyVector3f& color1);
-  void dump_next_frame_to_png(const char* pngFilename);
+  void dump_next_frame_to_png(const char* pngFilename, bool render_to_texture=true,
+                              int render_width=-1, int render_height=-1);
+
+  uint64_t enable_render_to_texture(int render_width, int render_height);
+    
+  uint64_t cuda_malloc(int num_bytes);
+  void cuda_free(uint64_t cuda_ptr);
+
+  uint64_t cuda_register_texture_image(
+      uint64_t renderTextureId, bool verbose);
+
+  uint64_t cuda_copy_texture_image(uint64_t cuda_resource_int,
+                                                   uint64_t dest_memory_int,
+                                                   int num_bytes,
+                                                   bool gpu_device,
+                                                   int w_offset=0, int h_offset=0);
+
+  
+  TinyCudaVbo cuda_map_vbo(bool verbose);
+  void cuda_unmap_vbo();
+
   void dump_frames_to_video(const char* mp4Filename);
-  virtual void get_screen_pixels(unsigned char* rgbaBuffer,
-                                 int bufferSizeInBytes, float* depthBuffer,
-                                 int depthBufferSizeInBytes);
+  virtual void get_screen_pixels(std::vector<unsigned char>& rgbaBuffer,
+                                  std::vector<float>& depthBuffer);
   virtual void set_viewport(int width, int height);
 
   void draw_grid(DrawGridData data);

@@ -1,0 +1,385 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>TinyPathTracer — WebGPU</title>
+  <style>
+    :root {
+      --bg: #0c0e13;
+      --panel: rgba(15, 18, 25, 0.82);
+      --border: rgba(255, 255, 255, 0.12);
+      --text: #eef1f7;
+      --muted: #98a2b3;
+      --accent: #5fa8ff;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0; padding: 0; width: 100%; height: 100%;
+      overflow: hidden; background: var(--bg); color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      font-size: 13px; user-select: none;
+    }
+    #viewport {
+      display: block; width: 100vw; height: 100vh; height: 100dvh; cursor: grab;
+      touch-action: none;   /* touch drags turn the camera instead of scrolling or zooming the page */
+    }
+    #viewport:active { cursor: grabbing; }
+
+    #hud {
+      position: fixed; top: 12px; left: 12px; width: 286px;
+      max-height: calc(100vh - 24px); overflow-y: auto;
+      background: var(--panel); border: 1px solid var(--border);
+      border-radius: 10px; padding: 10px 12px;
+      backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+      transition: opacity 0.16s ease, transform 0.16s ease;
+    }
+    #hud.hidden { display: none; }
+    #hud:not(.hidden) ~ #hud-toggle-pill { display: none; }
+
+    .hud-grabber { display: none; }
+    .hud-header {
+      display: flex; align-items: center; gap: 8px;
+      margin-bottom: 6px; padding-bottom: 6px; border-bottom: 1px solid var(--border);
+    }
+    .hud-header .hud-badge { margin-right: auto; }
+    /* the panel's close button: a clear X, 44 px on touch screens (Apple's smallest touch target) */
+    .hud-close {
+      flex: none; width: 30px; height: 30px; margin: -4px -6px -4px 0; padding: 0;
+      display: flex; align-items: center; justify-content: center;
+      border-radius: 50%; border: none; background: rgba(255, 255, 255, 0.10);
+      color: var(--text); font-size: 20px; line-height: 1; cursor: pointer;
+    }
+    .hud-close:hover { background: rgba(255, 255, 255, 0.2); }
+    .help-touch { display: none; }
+    .hud-title { font-weight: 600; font-size: 14px; }
+    .hud-badge {
+      font-size: 10px; font-weight: 600; text-transform: uppercase;
+      padding: 2px 6px; border-radius: 4px;
+      background: rgba(95, 168, 255, 0.18); color: var(--accent);
+      border: 1px solid rgba(95, 168, 255, 0.35);
+    }
+    .stats {
+      display: grid; grid-template-columns: 1fr 1fr; gap: 3px 10px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, monospace;
+      font-size: 11px; color: var(--muted);
+      margin-bottom: 8px; padding-bottom: 7px; border-bottom: 1px solid var(--border);
+    }
+    .stats b { color: var(--text); font-weight: 600; }
+
+    .row { display: flex; align-items: center; justify-content: space-between; margin: 6px 0; gap: 8px; }
+    .row.hidden { display: none; }
+    .row label { color: var(--muted); flex-shrink: 0; }
+    .row select, .row input[type="range"] { flex: 1; min-width: 0; }
+    select {
+      background: rgba(255, 255, 255, 0.07); color: var(--text);
+      border: 1px solid var(--border); border-radius: 6px;
+      padding: 4px 7px; font-size: 12px; outline: none;
+    }
+    select option { background: #161a23; color: var(--text); }
+    input[type="range"] { accent-color: var(--accent); cursor: pointer; }
+    .val {
+      width: 40px; text-align: right;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, monospace; font-size: 11px;
+    }
+
+    .toggles {
+      display: grid; grid-template-columns: 1fr 1fr; gap: 5px 8px;
+      margin: 8px 0; padding: 7px 0;
+      border-top: 1px solid var(--border); border-bottom: 1px solid var(--border);
+    }
+    .toggles label { display: flex; align-items: center; gap: 6px; cursor: pointer; font-size: 12px; }
+    .toggles input { accent-color: var(--accent); margin: 0; }
+
+    .actions { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-top: 7px; }
+    button {
+      background: rgba(255, 255, 255, 0.08); color: var(--text);
+      border: 1px solid var(--border); border-radius: 6px;
+      padding: 5px 8px; font-size: 12px; font-weight: 500; cursor: pointer;
+    }
+    button:hover { background: rgba(255, 255, 255, 0.16); }
+    button.primary {
+      background: rgba(95, 168, 255, 0.22); border-color: rgba(95, 168, 255, 0.45);
+      color: #d6e9ff;
+    }
+    button.primary:hover { background: rgba(95, 168, 255, 0.34); }
+
+    .help {
+      margin-top: 8px; padding-top: 7px; border-top: 1px solid var(--border);
+      font-size: 10.5px; line-height: 1.5; color: var(--muted);
+    }
+    .help kbd {
+      display: inline-block; padding: 0 4px; border-radius: 3px;
+      background: rgba(255, 255, 255, 0.09); color: var(--text);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, monospace; font-size: 10px;
+    }
+
+    /* the menu button (when the panel is closed): a small round hamburger in the corner, out of the image's way */
+    #hud-toggle-pill {
+      position: fixed; top: 12px; left: 12px; width: 36px; height: 36px; padding: 0;
+      display: flex; align-items: center; justify-content: center;
+      background: rgba(15, 18, 25, 0.55); border: 1px solid var(--border); border-radius: 50%;
+      color: var(--text); cursor: pointer; opacity: 0.8;
+      backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+    }
+    #hud-toggle-pill:hover { opacity: 1; background: var(--panel); }
+    /* without input for a few seconds the menu button fades out, as a video player's controls (clean screenshots
+       and recordings); moving the mouse or touching the screen brings it back */
+    #hud-toggle-pill { transition: opacity 0.4s ease; }
+    body.idle #hud-toggle-pill { opacity: 0; pointer-events: none; }
+    body.idle #viewport { cursor: none; }
+    #hud-toggle-pill svg { width: 18px; height: 18px; }
+    /* the previous / next scene buttons, at the screen's edges, as discreet as the menu button */
+    .scene-nav {
+      position: fixed; top: 50%; transform: translateY(-50%); width: 36px; height: 36px; padding: 0;
+      display: flex; align-items: center; justify-content: center;
+      background: rgba(15, 18, 25, 0.55); border: 1px solid var(--border); border-radius: 50%;
+      color: var(--text); cursor: pointer; opacity: 0.8; transition: opacity 0.4s ease;
+      backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+    }
+    .scene-nav:hover { opacity: 1; background: var(--panel); }
+    .scene-nav svg { width: 18px; height: 18px; }
+    .scene-nav.prev { left: 12px; }
+    .scene-nav.next { right: 12px; }
+    #hud:not(.hidden) ~ .scene-nav { display: none; }
+    body.idle .scene-nav { opacity: 0; pointer-events: none; }
+
+    /* Phones (and small touch screens): the panel is a bottom sheet, as on iOS: full width, a grabber to swipe it
+       down, a 44 px close button, closed at start (the render first); a big Settings button opens it again. */
+    @media (max-width: 640px), (pointer: coarse) and (max-width: 1024px) {
+      #hud {
+        top: auto; left: 0; right: 0; bottom: 0; width: auto;
+        max-height: 50vh; max-height: 50dvh;
+        border-radius: 16px 16px 0 0; border-bottom: none;
+        padding: 0 16px calc(14px + env(safe-area-inset-bottom));
+        padding-left: calc(16px + env(safe-area-inset-left));
+        padding-right: calc(16px + env(safe-area-inset-right));
+        font-size: 15px; overscroll-behavior: contain;
+        transition: transform 0.25s cubic-bezier(0.2, 0.8, 0.2, 1);
+        z-index: 15;
+      }
+      #hud.dragging { transition: none; }
+      .hud-grabber {
+        display: block; position: sticky; top: 0; z-index: 1;
+        padding: 8px 0 4px; margin: 0 -16px; touch-action: none; cursor: grab;
+        background: linear-gradient(var(--panel), var(--panel));
+      }
+      .hud-grabber::before {
+        content: ""; display: block; width: 40px; height: 5px; margin: 0 auto;
+        border-radius: 3px; background: rgba(255, 255, 255, 0.38);
+      }
+      .hud-header { touch-action: none; padding-top: 2px; }
+      .hud-title { font-size: 17px; }
+      .hud-close { width: 44px; height: 44px; margin: -6px -8px -6px 0; font-size: 26px; }
+      .stats { font-size: 12px; }
+      select, button { font-size: 16px; }   /* 16 px: iOS Safari zooms into smaller form fields on focus */
+      select { padding: 8px 10px; min-height: 40px; }
+      button { min-height: 44px; }
+      .toggles label { font-size: 15px; min-height: 36px; }
+      .toggles input { width: 20px; height: 20px; }
+      input[type="range"] { min-height: 32px; }
+      .val { width: 48px; font-size: 13px; }
+      .help { font-size: 13px; }
+      .help-keys { display: none; }
+      .help-touch { display: block; }
+      #hud-toggle-pill {
+        top: calc(10px + env(safe-area-inset-top)); left: calc(10px + env(safe-area-inset-left));
+        width: 44px; height: 44px; min-height: 44px;   /* Apple's smallest touch target, but light to the eye */
+      }
+      #hud-toggle-pill svg { width: 20px; height: 20px; }
+      #toast { top: calc(62px + env(safe-area-inset-top)); }   /* below the menu button */
+      .scene-nav { width: 44px; height: 44px; }
+      .scene-nav.prev { left: calc(8px + env(safe-area-inset-left)); }
+      .scene-nav.next { right: calc(8px + env(safe-area-inset-right)); }
+    }
+
+    /* a short note at the top (such as the performance measurement at startup), over the image, not in the way */
+    #toast {
+      position: fixed; top: calc(12px + env(safe-area-inset-top)); left: 50%; transform: translateX(-50%);
+      max-width: min(520px, calc(100vw - 24px)); padding: 8px 14px; border-radius: 10px;
+      background: var(--panel); border: 1px solid var(--border); color: var(--text);
+      backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+      font-size: 13px; text-align: center; pointer-events: none; z-index: 22;
+      opacity: 0; transition: opacity 0.3s ease;
+    }
+    #toast.visible { opacity: 1; }
+
+    #loading-overlay {
+      position: fixed; inset: 0; display: none; align-items: center; justify-content: center;
+      background: rgba(12, 14, 19, 0.84); z-index: 25;
+      backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px);
+    }
+    #loading-overlay.visible { display: flex; }
+    .loading-card {
+      width: min(460px, 88vw); background: #161922;
+      border: 1px solid rgba(95, 168, 255, 0.35); border-radius: 10px; padding: 18px 20px;
+      box-shadow: 0 18px 40px rgba(0, 0, 0, 0.55);
+    }
+    .loading-title { font-size: 15px; font-weight: 600; margin-bottom: 10px; }
+    .progress-track {
+      width: 100%; height: 10px; border-radius: 5px; overflow: hidden;
+      background: rgba(255, 255, 255, 0.10); margin-bottom: 9px;
+    }
+    .progress-bar {
+      height: 100%; width: 25%; background: linear-gradient(90deg, #438dff, #77bdff);
+      border-radius: 5px; transition: width 0.15s ease;
+    }
+    .loading-detail { font-size: 12px; color: var(--muted); }
+
+    #drop-overlay {
+      position: fixed; inset: 0; display: none; align-items: center; justify-content: center;
+      background: rgba(12, 16, 26, 0.72); border: 3px dashed var(--accent);
+      font-size: 20px; font-weight: 600; color: #dbeeff; pointer-events: none; z-index: 20;
+    }
+    #drop-overlay.visible { display: flex; }
+
+    #error-banner {
+      position: fixed; inset: 0; display: none; align-items: center; justify-content: center;
+      background: rgba(10, 12, 16, 0.94); padding: 24px; z-index: 30;
+    }
+    #error-banner.visible { display: flex; }
+    .error-card {
+      max-width: 620px; background: #171b24; border: 1px solid rgba(255, 100, 100, 0.45);
+      border-radius: 12px; padding: 20px 24px;
+    }
+    .error-card h2 { margin: 0 0 8px 0; color: #ff8a8a; font-size: 17px; }
+    .error-card pre {
+      white-space: pre-wrap; word-break: break-word;
+      background: #0d1016; padding: 12px; border-radius: 8px;
+      font-size: 11.5px; color: #f1c4c4; max-height: 55vh; overflow: auto;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="viewport"></canvas>
+
+  <div id="hud" role="dialog" aria-label="Settings">
+    <div class="hud-grabber" aria-hidden="true"></div>
+    <div class="hud-header">
+      <span class="hud-title">TinyPathTracer</span>
+      <span class="hud-badge">WebGPU</span>
+      <button id="hud-close" class="hud-close" type="button" aria-label="Close settings"
+              title="Close (H or Esc)">&times;</button>
+    </div>
+
+    <div class="stats">
+      <div>FPS: <b id="st-fps">--</b></div>
+      <div>Frame: <b id="st-ms">--</b></div>
+      <div>Trace: <b id="st-res">--</b></div>
+      <div>Still: <b id="st-still">0</b></div>
+      <div>Tris: <b id="st-tris">--</b></div>
+      <div>Lights: <b id="st-lights">--</b></div>
+    </div>
+
+    <div class="row">
+      <label for="sel-scene">Scene</label>
+      <select id="sel-scene"></select>
+    </div>
+
+    <div class="row hidden" id="row-cornell-cam">
+      <label for="sel-cornell-cam">Camera (F)</label>
+      <select id="sel-cornell-cam"></select>
+    </div>
+
+    <div class="row">
+      <label for="sel-view">Buffer</label>
+      <select id="sel-view"></select>
+    </div>
+
+    <div class="row">
+      <label for="sel-tonemap">Tonemap</label>
+      <select id="sel-tonemap"></select>
+    </div>
+
+    <div class="row">
+      <label for="sel-res">Resolution</label>
+      <select id="sel-res" title="The image's pixels per screen point: lower is faster (Auto lowers it while frames are slow)"></select>
+    </div>
+
+    <div class="row">
+      <label for="rng-scale">Scale (T)</label>
+      <input id="rng-scale" type="range" min="0.4" max="1.0" step="0.05" value="0.50" />
+      <span class="val" id="val-scale">0.50x</span>
+    </div>
+
+    <div class="row">
+      <label for="rng-exp">Exposure</label>
+      <input id="rng-exp" type="range" min="0.1" max="3.5" step="0.02" value="1.0" />
+      <span class="val" id="val-exp">1.00</span>
+    </div>
+
+    <div class="row">
+      <label for="rng-atrous">A-trous</label>
+      <input id="rng-atrous" type="range" min="0" max="5" step="1" value="4" />
+      <span class="val" id="val-atrous">4</span>
+    </div>
+
+    <div class="toggles">
+      <label><input id="chk-denoise" type="checkbox" checked /> Denoiser (V)</label>
+      <label><input id="chk-taa" type="checkbox" checked /> TAA / TAAU (Y)</label>
+      <label><input id="chk-sharc" type="checkbox" checked /> SHARC GI</label>
+      <label><input id="chk-converge" type="checkbox" checked /> Converge</label>
+      <label><input id="chk-restir" type="checkbox" checked /> ReSTIR DI</label>
+      <label><input id="chk-animate" type="checkbox" /> Animate</label>
+    </div>
+
+    <div class="actions">
+      <button id="btn-file" class="primary">Load ZIP / glTF</button>
+      <button id="btn-png">Save PNG (P)</button>
+      <button id="btn-reset">Reset Cam (R)</button>
+      <button id="btn-cache">Clear Cache</button>
+      <button id="btn-measure" style="grid-column: 1 / -1"
+              title="Time this GPU again and choose the resolution and trace scale from it (Auto)">Re-measure performance</button>
+    </div>
+    <input id="file-input" type="file" accept=".zip,.glb,.gltf" style="display:none" />
+
+    <div class="help help-keys">
+      <kbd>WASD</kbd>/<kbd>QE</kbd> fly (<kbd>Shift</kbd> fast) &middot; Left-drag look &middot; Right-drag pan &middot;
+      <kbd>1-9</kbd>/<kbd>0</kbd>/<kbd>N</kbd>/<kbd>B</kbd> scenes &middot; <kbd>F</kbd> Cornell 2026 cams &middot;
+      <kbd>V</kbd> denoise &middot; <kbd>Y</kbd> TAA &middot; <kbd>T</kbd> scale &middot; <kbd>-/=</kbd> exposure &middot;
+      <kbd>P</kbd> PNG &middot; <kbd>H</kbd>/<kbd>Esc</kbd> panel &middot; double-click resets the view
+    </div>
+    <div class="help help-touch">
+      Drag to look around &middot; two-finger drag to pan &middot; pinch to move forward or back &middot;
+      double-tap to reset the view &middot; &lsaquo; &rsaquo; for the scenes &middot;
+      tap the image or swipe this panel down to close it
+    </div>
+  </div>
+
+  <button id="hud-toggle-pill" type="button" title="Settings (H)" aria-label="Open settings">
+    <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 5h14M3 10h14M3 15h14" stroke="currentColor"
+      stroke-width="2" stroke-linecap="round" fill="none"/></svg>
+  </button>
+  <button id="scene-prev" class="scene-nav prev" type="button" title="Previous scene (B)" aria-label="Previous scene">
+    <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M12.5 4l-6 6 6 6" stroke="currentColor" stroke-width="2"
+      stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>
+  </button>
+  <button id="scene-next" class="scene-nav next" type="button" title="Next scene (N)" aria-label="Next scene">
+    <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M7.5 4l6 6-6 6" stroke="currentColor" stroke-width="2"
+      stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>
+  </button>
+  <div id="toast" role="status" aria-live="polite"></div>
+  <div id="drop-overlay">Drop .zip, .glb, or .gltf archive to load &amp; cache</div>
+
+  <div id="loading-overlay">
+    <div class="loading-card">
+      <div class="loading-title" id="loading-title">Loading scene...</div>
+      <div class="progress-track"><div class="progress-bar" id="loading-bar"></div></div>
+      <div class="loading-detail" id="loading-detail">Preparing assets...</div>
+    </div>
+  </div>
+
+  <div id="error-banner">
+    <div class="error-card">
+      <h2>WebGPU Path Tracer Notice</h2>
+      <pre id="error-text"></pre>
+      <div style="margin-top:12px; display:flex; justify-content:flex-end;">
+        <button id="btn-error-close" class="primary">Dismiss</button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="./js/app.js?v=20261218-3"></script>
+</body>
+</html>

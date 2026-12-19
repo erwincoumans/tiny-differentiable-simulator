@@ -1,4 +1,5 @@
 SUBDIRS(ars)
+SUBDIRS(kernels)
 # first the examples that have no dependencies 
 # then examples with only included third_party dependencies
 # at the end, optional complex examples with complicated dependencies (PyTorch, STAN, BOOST etc)
@@ -35,11 +36,17 @@ target_include_directories(laikago_opengl_tiny_example PRIVATE ../third_party/ti
 target_include_directories(laikago_opengl_tiny_example PRIVATE ../third_party ../src)
 target_compile_definitions(laikago_opengl_tiny_example PRIVATE USE_TINY )
 
-add_executable(inclined_plane_gui inclined_plane_gui.cpp ../third_party/stb_image/stb_image.cpp ../third_party/tinyobjloader/tiny_obj_loader.cc  ${TDS_HDRS})
-target_link_libraries(inclined_plane_gui  Eigen3::Eigen tinyxml2 opengl_window ${CMAKE_DL_LIBS})
-target_include_directories(inclined_plane_gui PRIVATE ../third_party/tinyobjloader)
-target_include_directories(inclined_plane_gui PRIVATE ../third_party ../src)
-target_compile_definitions(inclined_plane_gui PRIVATE USE_TINY )
+add_executable(g1_opengl_eigen_example g1_opengl_example.cpp ../third_party/stb_image/stb_image.cpp ../third_party/tinyobjloader/tiny_obj_loader.cc  ${TDS_HDRS})
+target_link_libraries(g1_opengl_eigen_example  g1_kernels Eigen3::Eigen tinyxml2 opengl_window ${CMAKE_DL_LIBS})
+target_include_directories(g1_opengl_eigen_example PRIVATE ../third_party/tinyobjloader)
+target_include_directories(g1_opengl_eigen_example PRIVATE ../third_party ../src)
+
+add_executable(g1_opengl_tiny_example g1_opengl_example.cpp ../third_party/stb_image/stb_image.cpp ../third_party/tinyobjloader/tiny_obj_loader.cc  ${TDS_HDRS})
+target_link_libraries(g1_opengl_tiny_example  g1_kernels Eigen3::Eigen tinyxml2 opengl_window ${CMAKE_DL_LIBS})
+target_include_directories(g1_opengl_tiny_example PRIVATE ../third_party/tinyobjloader)
+target_include_directories(g1_opengl_tiny_example PRIVATE ../third_party ../src)
+target_compile_definitions(g1_opengl_tiny_example PRIVATE USE_TINY )
+
 
 endif(Eigen3_FOUND)
 
@@ -116,6 +123,12 @@ IF(APPLE)
   target_link_libraries(laikago_footstep_ik ${COCOA} ${OPENGL_gl_LIBRARY} ${OPENGL_glu_LIBRARY})
 ENDIF()
 
+# the Cornell box, path traced with CUDA (TinyPathTracer); run it from the
+# repository's root, or pass --data <root>/data/cornell
+add_executable(opengl_pathtracer_cornell opengl_pathtracer_cornell.cpp ${TDS_HDRS})
+target_include_directories(opengl_pathtracer_cornell PRIVATE ../third_party ../src)
+target_link_libraries(opengl_pathtracer_cornell opengl_window ${CMAKE_DL_LIBS})
+
 add_executable(opengl_test opengl_test.cpp  ../third_party/stb_image/stb_image.cpp ../third_party/tinyobjloader/tiny_obj_loader.cc  ${TDS_HDRS})
 target_include_directories(opengl_test PRIVATE ../third_party/tinyobjloader)
 target_include_directories(opengl_test PRIVATE ../third_party ../src)
@@ -191,6 +204,17 @@ add_executable(environment_eval environment_eval.cpp ../third_party/stb_image/st
 target_link_libraries(environment_eval  tinyxml2 opengl_window ${CMAKE_DL_LIBS}) 
 target_include_directories(environment_eval PRIVATE ../third_party/tinyobjloader)
 target_include_directories(environment_eval PRIVATE ../third_party ../src)
+
+IF(APPLE)
+  add_executable(metal_spinning_box metal_spinning_box.mm)
+  target_compile_options(metal_spinning_box PRIVATE -fobjc-arc)
+  target_link_libraries(metal_spinning_box
+      "-framework Cocoa"
+      "-framework Metal"
+      "-framework MetalKit"
+      "-framework QuartzCore")
+ENDIF()
+
 
 
 

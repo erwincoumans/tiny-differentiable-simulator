@@ -14,6 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import tds_data  # the data folder: a checkout's, or pip's pytinydiffsim_data
 import pytinydiffsim as dp
 #import meshcat_utils_dp
 #import meshcat
@@ -27,7 +28,7 @@ mb_solver = dp.TinyMultiBodyConstraintSolver()
 
 urdf_parser = dp.TinyUrdfParser()
 
-plane_urdf_data = urdf_parser.load_urdf("../../data/bunny.urdf")
+plane_urdf_data = urdf_parser.load_urdf(tds_data.data_path("bunny.urdf"))
 #plane2vis = meshcat_utils_dp.convert_visuals(plane_urdf_data, "../../data/checker_purple.png", vis, "../../data/")
 plane_mb = dp.TinyMultiBody(False)
 plane2mb = dp.UrdfToMultiBody2()

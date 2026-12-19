@@ -25,7 +25,10 @@ misrepresented as being the original software.
 #include "tiny_camera.h"
 #include "tiny_vertex_format.h"
 
-enum { B3_GL_TRIANGLES = 1, B3_GL_POINTS };
+#include "../tiny_shape_renderer.h"
+#include "../tiny_viewport_tile.h"
+
+enum { B3_GL_TRIANGLES = TINY_TRIANGLES, B3_GL_POINTS = TINY_POINTS };
 
 enum {
   B3_INSTANCE_TRANSPARANCY = 1,
@@ -44,9 +47,16 @@ enum {
   B3_SEGMENTATION_MASK_RENDERMODE,
 };
 
+class TinyPathTracer;
+struct TinyPathTracerScene;
+struct TinyPathTracerSurface;
 
-class TinyGLInstancingRenderer {
+class TinyGLInstancingRenderer : public TinyShapeRenderer {
   std::vector<struct b3GraphicsInstance*> m_graphicsInstances;
+
+  TinyPathTracer* m_pathTracer{nullptr};
+  bool m_pathTracing{false};
+  int m_pathTracerDevice{0};
 
   struct InternalDataRenderer* m_data;
 
@@ -79,7 +89,8 @@ class TinyGLInstancingRenderer {
   virtual void init();
 
   virtual void render_scene();
-  virtual void render_scene_internal(int orgRenderMode = B3_DEFAULT_RENDERMODE);
+  virtual void render_scene2(std::vector<TinyViewportTile>& tiles);
+  virtual void render_scene_internal(std::vector<TinyViewportTile>& tiles, int orgRenderMode = B3_DEFAULT_RENDERMODE);
 
   void init_shaders();
   void cleanup_shaders();
@@ -88,18 +99,22 @@ class TinyGLInstancingRenderer {
 
   virtual void update_shape(int shapeIndex, const float* vertices);
 
-  /// vertices must be in the format x,y,z, nx,ny,nz, u,v
+  /// vertices must be in the format x,y,z,w, nx,ny,nz, u,v
   
-  virtual int register_shape1(std::vector<float>& vertices, std::vector<int>& indices, int textureIndex = -1)
+  virtual int register_shape1(std::vector<float>& vertices, std::vector<int>& indices, int textureIndex = -1, bool double_sided = false)
   {
-      return register_shape(&vertices[0], vertices.size(), &indices[0], indices.size(), textureIndex);
+      return register_shape(&vertices[0], vertices.size()/9, &indices[0], indices.size(), B3_GL_TRIANGLES, textureIndex, double_sided);
   }
 
 
   virtual int register_shape(const float* vertices, int numvertices,
                              const int* indices, int numIndices,
                              int primitiveType = B3_GL_TRIANGLES,
-                             int textureIndex = -1);
+                             int textureIndex = -1,
+                             bool double_sided = false) override;
+
+  std::vector<int> get_shape_vertex_count() const;
+  std::vector<int> get_shape_vertex_offsets() const;
 
   virtual int register_texture1(const std::vector<unsigned char>& texels, int width,
       int height, bool flipPixelsY = true)
@@ -108,8 +123,22 @@ class TinyGLInstancingRenderer {
   }
   virtual int register_texture(const unsigned char* texels, int width,
                                int height, bool flipPixelsY = true);
+  // 4 bytes a texel; with alphaHoles, the path tracer takes alpha below 0.5 as
+  // a hole (cut-out leaves, chains). (Textures are RGBA8 in OpenGL, either way:
+  // RGBA texels upload without a conversion.)
+  int register_texture_rgba(const unsigned char* texels, int width,
+                            int height, bool flipPixelsY = true,
+                            bool alphaHoles = true) override;
   virtual void update_texture(int textureIndex, const unsigned char* texels,
                               bool flipPixelsY = true);
+  // A texture of width x height RGBA8 texels left undefined, for CUDA to write
+  // through CUDA-OpenGL interop (cuGraphicsGLRegisterImage of
+  // get_texture_gl_handle()); texture_updated() after each write.
+  int register_texture_storage(int width, int height);
+  unsigned int get_texture_gl_handle(int textureIndex) const;
+  // after a texture's texels were written other than by update_texture (CUDA):
+  // a new version, so that TinyPathTracer reads it again, and its mipmaps
+  void texture_updated(int textureIndex);
   virtual void activate_texture(int textureIndex);
   virtual void replace_texture(int shapeIndex, int textureId);
   virtual int get_shape_index_from_instance(int srcIndex);
@@ -123,6 +152,16 @@ class TinyGLInstancingRenderer {
                                          const ::TINY::TinyVector3f& scaling,
                                          float opacity = 1.f,
                                          bool rebuild = true);
+
+
+   std::vector<int> register_graphics_instances(int shapeIndex,
+                                         const std::vector<::TINY::TinyVector3f>& positions,
+                                         const std::vector<::TINY::TinyQuaternionf>& quaternions,
+                                         const std::vector<::TINY::TinyVector3f>& colors,
+                                         const std::vector<::TINY::TinyVector3f>& scalings,
+                                         float opacity = 1.f,
+                                         bool rebuild=true);
+
 
   void write_transforms();
 
@@ -165,6 +204,14 @@ class TinyGLInstancingRenderer {
                                                   int srcIndex);
 
   virtual struct GLInstanceRendererInternalData* get_internal_data();
+  // index of the instance in the instance arrays of the vertex buffer, see
+  // get_internal_data (changes when instances are added or removed), -1 if
+  // there is no such instance
+  int get_internal_instance_index(int instance) const;
+  // shadows (a shadow map pass that draws the scene once more), on by
+  // default, for all renderers
+  static void set_shadows(bool enable);
+  static bool get_shadows();
 
   virtual void draw_line(const ::TINY::TinyVector3f& from, const ::TINY::TinyVector3f& to,
                          const ::TINY::TinyVector3f& color, float lineWidth = 1);
@@ -187,9 +234,20 @@ class TinyGLInstancingRenderer {
 
   virtual const TinyCamera* get_active_camera() const;
   virtual TinyCamera* get_active_camera();
+  TinyCamera get_active_camera2() const
+  {
+    const TinyCamera* cam = get_active_camera();
+    return *cam;
+  }
+
   void set_camera(const TinyCamera& cam);
 
   virtual void set_active_camera(TinyCamera* cam);
+
+  void get_projection_matrix(float projMatrix[16]) const;
+  void set_projection_matrix(const float projMatrix[16]);
+  void get_view_matrix(float viewMatrix[16]) const;
+  void set_view_matrix(const float viewMatrix[16]);
 
   virtual void set_light_position(const float lightPos[3]);
   virtual void set_light_position(const double lightPos[3]);
@@ -217,6 +275,35 @@ class TinyGLInstancingRenderer {
   virtual void clear_z_buffer();
 
   virtual void set_render_frame_buffer(unsigned int renderFrameBuffer);
+
+  // Path tracing (tiny_path_tracer.h): when enabled, render_scene() traces
+  // the scene with CUDA (on cuda_device, the OpenGL context's GPU) instead of
+  // rasterizing it.
+  void enable_path_tracer(bool enable, int cuda_device = 0);
+  bool path_tracer_enabled() const;
+  // the path tracer's settings and lights (created on first use)
+  TinyPathTracer& get_path_tracer();
+  // a shape's material for the path tracer: TinyPathTracerMaterial, its
+  // parameter (metal: fuzz, glass: index of refraction) and, for emissive, its
+  // radiance
+  void set_shape_material(int shapeIndex, int material, float param,
+                          const ::TINY::TinyVector3f& emission) override;
+  // a glossy coat on a Lambertian shape, for the path tracer (varnish,
+  // lacquer, a dielectric's own reflection): its reflectance facing it
+  // (Schlick's F0, such as 0.04; 0: none), rising to `grazing` at grazing
+  // angles (1 for a smooth dielectric; less: subtler), and the fuzz of its
+  // reflections (as metal's)
+  void set_shape_coat(int shapeIndex, float reflectance, float fuzz, float grazing = 1.f);
+  void set_shape_surface(int shapeIndex, const TinyPathTracerSurface& surface);
+  // traces the shape as pytinyopengl3's unit sphere (radius 0.5) instead of
+  // its triangles; register_graphics_unit_sphere_shape() sets it
+  void set_shape_sphere(int shapeIndex, bool sphere);
+  void get_path_tracer_scene(TinyPathTracerScene& scene) const;
+
+private:
+  ::TINY::TinyVector3f get_camera_position() const;
+  ::TINY::TinyVector3f get_camera_target() const;
+  ::TINY::TinyVector3f get_camera_forward_vector() const;
 };
 
 #endif  // GL_INSTANCING_RENDERER_H

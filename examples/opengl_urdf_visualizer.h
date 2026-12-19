@@ -30,6 +30,7 @@
 #include "visualizer/opengl/tiny_opengl3_app.h"
 #include "visualizer/opengl/utils/tiny_mesh_utils.h"
 
+
 // disabled #define USE_SDF_TO_MESH, since code crashes when radius == 0
 // #define USE_SDF_TO_MESH
 #ifdef USE_SDF_TO_MESH
@@ -39,6 +40,20 @@
 struct UrdfInstancePair {
   int m_link_index;
   int m_visual_instance;
+  // index of the URDF visual, counting the visuals of the base and then of
+  // the links in order, the same order as the visual transforms of a
+  // MultiBody
+  int m_visual_index;
+  ::TINY::TinyVector3f viz_origin_xyz;
+  ::TINY::TinyVector3f viz_origin_rpy;
+
+    UrdfInstancePair()
+      : m_link_index(-1),
+        m_visual_instance(-1),
+        m_visual_index(-1),
+        viz_origin_xyz(0.f, 0.f, 0.f),
+        viz_origin_rpy(0.f, 0.f, 0.f) {}
+
 };
 
   template <typename Algebra>
@@ -75,8 +90,13 @@ struct OpenGLUrdfVisualizer {
   TinyOpenGL3App m_opengl_app;
 
   OpenGLUrdfVisualizer(int width = 1024, int height = 768,
-                       const char *title = "Tiny Differentiable Simulator")
-      : m_uid(1234), m_opengl_app(title, width, height) {
+                       const char *title = "Tiny Differentiable Simulator",
+                       bool allowRetina = true, int window_type = 0,
+                       int render_device = -1, int max_num_object_capacity = 128 * 1024,
+                       int max_shape_capacity_in_bytes = 128 * 1024 * 1024,
+                       const char* glfw_library = nullptr)
+      : m_uid(1234), m_opengl_app(title, width, height, allowRetina, window_type,
+      render_device, max_num_object_capacity, max_shape_capacity_in_bytes, glfw_library) {
     m_opengl_app.m_renderer->init();
     m_opengl_app.set_up_axis(2);
     m_opengl_app.m_renderer->get_active_camera()->set_camera_distance(4);
@@ -147,6 +167,75 @@ struct OpenGLUrdfVisualizer {
       shape_ids.push_back(shape);
       colors.push_back(color);
     }
+  }
+
+  // Loads a binary STL file as a single flat-shaded shape. Face normals are
+  // recomputed from the vertices, since STL normals are often unreliable.
+  bool load_stl_shapes(const std::string &stl_filename,
+                       std::vector<int> &shape_ids,
+                       std::vector<::TINY::TinyVector3f> &colors,
+                       const ::TINY::TinyVector3f &scaling,
+                       const ::TINY::TinyVector3f &color) {
+    FILE *file = fopen(stl_filename.c_str(), "rb");
+    if (!file) {
+      return false;
+    }
+    char header[80];
+    unsigned int num_triangles = 0;
+    bool ok = fread(header, sizeof(header), 1, file) == 1 &&
+              fread(&num_triangles, sizeof(num_triangles), 1, file) == 1;
+    std::vector<GfxVertexFormat1> vertices;
+    std::vector<int> indices;
+    if (ok) {
+      vertices.reserve(3 * num_triangles);
+      indices.reserve(3 * num_triangles);
+    }
+    for (unsigned int t = 0; ok && t < num_triangles; t++) {
+      // per triangle: normal, 3 vertices (12 floats) and 2 attribute bytes
+      float data[12];
+      unsigned short attribute;
+      ok = fread(data, sizeof(data), 1, file) == 1 &&
+           fread(&attribute, sizeof(attribute), 1, file) == 1;
+      if (!ok) {
+        break;
+      }
+      ::TINY::TinyVector3f p[3];
+      for (int v = 0; v < 3; v++) {
+        p[v] = ::TINY::TinyVector3f(data[3 + 3 * v] * scaling[0],
+                                    data[4 + 3 * v] * scaling[1],
+                                    data[5 + 3 * v] * scaling[2]);
+      }
+      ::TINY::TinyVector3f normal = (p[1] - p[0]).cross(p[2] - p[0]);
+      float length = normal.length();
+      if (length > 0.f) {
+        normal *= 1.f / length;
+      }
+      for (int v = 0; v < 3; v++) {
+        GfxVertexFormat1 vertex;
+        vertex.x = p[v][0];
+        vertex.y = p[v][1];
+        vertex.z = p[v][2];
+        vertex.w = 0.f;
+        vertex.nx = normal[0];
+        vertex.ny = normal[1];
+        vertex.nz = normal[2];
+        vertex.u = 0.5f;
+        vertex.v = 0.5f;
+        indices.push_back(vertices.size());
+        vertices.push_back(vertex);
+      }
+    }
+    fclose(file);
+    if (!ok || vertices.empty()) {
+      std::cout << "Cannot load binary STL file " << stl_filename << std::endl;
+      return false;
+    }
+    int shape = m_opengl_app.m_renderer->register_shape(
+        &vertices[0].x, vertices.size(), &indices[0], indices.size(),
+        B3_GL_TRIANGLES, -1);
+    shape_ids.push_back(shape);
+    colors.push_back(color);
+    return true;
   }
 
   void load_obj(const std::string &obj_filename,
@@ -222,8 +311,25 @@ struct OpenGLUrdfVisualizer {
                 Algebra::to_double(v.geometry.mesh.scale[1]),
                 Algebra::to_double(v.geometry.mesh.scale[2]));
             ::TINY::TinyQuaternionf orn(0, 0, 0, 1);
-            load_obj_shapes(obj_filename, b2v.visual_shape_uids,
-                            b2v.shape_colors, scaling);
+            std::string extension =
+                obj_filename.substr(obj_filename.find_last_of('.') + 1);
+            if (extension == "stl" || extension == "STL") {
+              // STL files have no material, use the URDF material color
+              ::TINY::TinyVector3f color(1, 1, 1);
+              if (v.has_local_material &&
+                  urdf.materials.count(v.material_name)) {
+                const TinyVector3 &rgb =
+                    urdf.materials[v.material_name].material_rgb;
+                color = ::TINY::TinyVector3f(Algebra::to_double(rgb[0]),
+                                             Algebra::to_double(rgb[1]),
+                                             Algebra::to_double(rgb[2]));
+              }
+              load_stl_shapes(obj_filename, b2v.visual_shape_uids,
+                              b2v.shape_colors, scaling, color);
+            } else {
+              load_obj_shapes(obj_filename, b2v.visual_shape_uids,
+                              b2v.shape_colors, scaling);
+            }
           }
           break;
         }
@@ -272,7 +378,15 @@ struct OpenGLUrdfVisualizer {
 
           b2v.visual_shape_uids.push_back(shape_id);
           ::TINY::TinyVector3f color(1, 1, 1);
-          b2v.shape_colors.push_back(color);
+          if (v.has_local_material) {
+            if (urdf.materials.count(v.material_name)) {
+              color = ::TINY::TinyVector3f (
+                  Algebra::to_double(urdf.materials[v.material_name].material_rgb[0]),
+                  Algebra::to_double(urdf.materials[v.material_name].material_rgb[1]),
+                  Algebra::to_double(urdf.materials[v.material_name].material_rgb[2]));
+            }
+          }
+          b2v.shape_colors.push_back(::TINY::TinyVector3f (color[0],color[1],color[2]));
           break;
         }
         case ::tds::TINY_CAPSULE_TYPE: {
@@ -298,7 +412,7 @@ struct OpenGLUrdfVisualizer {
 
           b2v.visual_shape_uids.push_back(shape_id);
           ::TINY::TinyVector3f color(1, 1, 1);
-          b2v.shape_colors.push_back(color);
+          b2v.shape_colors.push_back(::TINY::TinyVector3f (color[0],color[1],color[2]));
           break;
         }
 #ifdef USE_SDF_TO_MESH
@@ -316,6 +430,24 @@ struct OpenGLUrdfVisualizer {
           b2v.shape_colors.push_back(color);
           break;
         }
+#else
+        case ::tds::TINY_CYLINDER_TYPE: {
+          //::tds::Cylinder<Algebra> gen_cylinder(v.geometry.cylinder.radius,
+          //                                      v.geometry.cylinder.length);
+
+          float radius = Algebra::to_double(v.geometry.cylinder.radius);
+          float half_height =
+              Algebra::to_double(v.geometry.cylinder.length) * 0.5;
+          int up_axis = 2;
+          
+          int shape_id = m_opengl_app.register_graphics_cylinder_shape(
+              radius, half_height, up_axis, -1);
+
+          b2v.visual_shape_uids.push_back(shape_id);
+          ::TINY::TinyVector3f color(1, 1, 1);
+          b2v.shape_colors.push_back(::TINY::TinyVector3f (color[0],color[1],color[2]));
+          break;
+        }
 #endif
         case ::tds::TINY_BOX_TYPE: {
           float half_extentsx =
@@ -328,6 +460,14 @@ struct OpenGLUrdfVisualizer {
               half_extentsx, half_extents_y, half_extents_z);
           b2v.visual_shape_uids.push_back(shape_id);
           ::TINY::TinyVector3f color(1, 1, 1);
+          if (v.has_local_material) {
+            if (urdf.materials.count(v.material_name)) {
+              color = ::TINY::TinyVector3f(
+                  Algebra::to_double(urdf.materials[v.material_name].material_rgb[0]),
+              	Algebra::to_double(urdf.materials[v.material_name].material_rgb[1]),
+              	Algebra::to_double(urdf.materials[v.material_name].material_rgb[2]));
+            }
+          }
           b2v.shape_colors.push_back(color);
 
           break;
@@ -396,6 +536,7 @@ struct OpenGLUrdfVisualizer {
 
     UrdfInstancePair pair;
     int num_base_instances = 0;
+    int visual_index = 0;
 
     TINY::TinyVector3f pos(0, 0, 0);
     TINY::TinyQuaternionf orn(0, 0, 0, 1);
@@ -412,15 +553,22 @@ struct OpenGLUrdfVisualizer {
       for (int v = 0; v < vis_link.visual_shape_uids.size(); v++) {
         int sphere_shape = vis_link.visual_shape_uids[v];
         ::TINY::TinyVector3f color(1, 1, 1);
+        if (v < vis_link.shape_colors.size()) {
+          color = vis_link.shape_colors[v];
+        }
         // visualizer.m_b2vis
         for (int ni = 0; ni < num_instances; ni++) {
           instance = m_opengl_app.m_renderer->register_graphics_instance(
               sphere_shape, pos, orn, color, scaling, 1.0, false);
           pair.m_link_index = -1;
           pair.m_visual_instance = instance;
+          pair.m_visual_index = visual_index;
+          pair.viz_origin_xyz = vis_link.origin_xyz;
+          pair.viz_origin_rpy = vis_link.origin_rpy;
           all_instances[ni].push_back(pair);
         }
       }
+      visual_index++;
     }
 
     for (int i = 0; i < urdf_structures.links.size(); ++i) {
@@ -435,15 +583,23 @@ struct OpenGLUrdfVisualizer {
         for (int v = 0; v < vis_link.visual_shape_uids.size(); v++) {
           int sphere_shape = vis_link.visual_shape_uids[v];
           ::TINY::TinyVector3f color(1, 1, 1);
+          if (v < vis_link.shape_colors.size()) {
+            color = vis_link.shape_colors[v];
+            
+          }
           // visualizer.m_b2vis
           for (int ni = 0; ni < num_instances; ni++) {
             instance = m_opengl_app.m_renderer->register_graphics_instance(
                 sphere_shape, pos, orn, color, scaling, 1.0, false);
             pair.m_link_index = i;
             pair.m_visual_instance = instance;
+            pair.m_visual_index = visual_index;
+            pair.viz_origin_xyz = vis_link.origin_xyz;
+            pair.viz_origin_rpy = vis_link.origin_rpy;
             all_instances[ni].push_back(pair);
           }
         }
+        visual_index++;
       }
     }
     
@@ -523,32 +679,81 @@ struct OpenGLUrdfVisualizer {
   void sync_visual_transforms2(
       const std::vector < std::vector<UrdfInstancePair>> & all_instances,
       const std::vector < std::vector<float>> & visual_world_transforms_array,
-      int visual_offset, float sim_spacing) {
+      int visual_offset, float sim_spacing, bool apply_visual_offset,
+      const std::vector<int>& link_mapping) {
     int batch_size = all_instances.size();
+    int viz_sz = visual_world_transforms_array.size();
     for (int ni = 0; ni < batch_size; ni++) {
       // visual_world_transforms.size();
       const auto& pairs = all_instances[ni];
+      if (ni>=visual_world_transforms_array.size())
+          continue;
+      
       const auto &visual_world_transforms = visual_world_transforms_array[ni];
       const int square_id = (int)std::sqrt((double)batch_size);
       // for (int ni = 0; ni < batch_size; ni++) {
       int index = visual_offset;
       for (int i = 0; i < pairs.size(); i++) {
         auto pair = pairs[i];
+        int link_index = pair.m_link_index;
+        bool skip=false;
+        if (link_mapping.size()==pairs.size())
+        {
+            int m = link_mapping[i];
+            if (m<0)
+                skip=true;
+            else
+                index = visual_offset+(link_mapping[i]*7);
+        }
+        if ((index+6)>visual_world_transforms.size())
+            skip=true;
 
-        ::TINY::TinyVector3f pos(
-            visual_world_transforms[index + 0] +
-                sim_spacing * (ni % square_id) - square_id * sim_spacing / 2,
-            visual_world_transforms[index + 1] +
-                sim_spacing * (ni / square_id) - square_id * sim_spacing / 2,
-            visual_world_transforms[index + 2]);
+        if (!skip)
+        {
+            //        Transform geom_X_world = body->base_X_world() * body->X_visuals()[v];
+            //        visual_world_transforms
+            ::TINY::TinyPosef pose_rbd;
+            pose_rbd.m_position.setValue(visual_world_transforms[index + 0],
+                                       visual_world_transforms[index + 1],
+                                       visual_world_transforms[index + 2]);
 
-        ::TINY::TinyQuaternionf orn(visual_world_transforms[index + 3],
-                                    visual_world_transforms[index + 4],
-                                    visual_world_transforms[index + 5],
-                                    visual_world_transforms[index + 6]);
-        index += 7;
-        m_opengl_app.m_renderer->write_single_instance_transform_to_cpu(
-            pos, orn, pair.m_visual_instance);
+            pose_rbd.m_orientation.setValue(visual_world_transforms[index + 3],
+                                       visual_world_transforms[index + 4],
+                                       visual_world_transforms[index + 5],
+                                       visual_world_transforms[index + 6]);
+
+            ::TINY::TinyPosef pose_viz;
+            if (apply_visual_offset) {
+                pose_viz.m_position = pair.viz_origin_xyz;
+                pose_viz.m_orientation.set_euler_rpy(pair.viz_origin_rpy);
+            }else {
+              pose_viz.set_identity();
+            }
+
+            ::TINY::TinyPosef pose_w = pose_rbd * pose_viz;
+
+            ::TINY::TinyVector3f pos = m_opengl_app.get_up_axis()==2?
+        
+            ::TINY::TinyVector3f(
+                pose_w.m_position.x() +
+                    sim_spacing * (ni % square_id) - square_id * sim_spacing / 2,
+                pose_w.m_position.y() +
+                    sim_spacing * (ni / square_id) - square_id * sim_spacing / 2,
+                pose_w.m_position.z()):
+                ::TINY::TinyVector3f(
+                pose_w.m_position.x() +
+                    sim_spacing * (ni % square_id) - square_id * sim_spacing / 2,
+                pose_w.m_position.y(),
+                pose_w.m_position.z() +
+                    sim_spacing * (ni / square_id) - square_id * sim_spacing / 2
+            );
+        
+            ::TINY::TinyQuaternionf orn = pose_w.m_orientation;
+        
+            index += 7;
+            m_opengl_app.m_renderer->write_single_instance_transform_to_cpu(
+                pos, orn, pair.m_visual_instance);
+        }
       }
     }
   }
@@ -588,23 +793,73 @@ struct OpenGLUrdfVisualizer {
       }
     }
   }
-  void render() {
-    int upAxis = 2;
-    m_opengl_app.m_renderer->write_transforms();
+  
+  void render(bool do_swap_buffer = true, bool render_segmentation_mask=false, int upAxis=2, bool write_transforms = true) {
+    if (write_transforms) 
+       m_opengl_app.m_renderer->write_transforms();
     m_opengl_app.m_renderer->update_camera(upAxis);
     double lightPos[3] = {-50, 30, 40};
     m_opengl_app.m_renderer->set_light_position(lightPos);
     float specular[3] = {1, 1, 1};
     m_opengl_app.m_renderer->set_light_specular_intensity(specular);
     DrawGridData data;
-    data.upAxis = 2;
+    data.upAxis = upAxis;
     data.drawAxis = true;
     m_opengl_app.draw_grid(data);
     // const char* bla = "3d label";
     // m_opengl_app.draw_text_3d(bla, 0, 0, 1, 1);
-    m_opengl_app.m_renderer->render_scene();
-    m_opengl_app.swap_buffer();
+    if (render_segmentation_mask)
+    {
+        std::vector<TinyViewportTile> tiles;
+         m_opengl_app.m_renderer->render_scene_internal(
+        tiles, B3_SEGMENTATION_MASK_RENDERMODE);
+    }
+    else
+    {
+        m_opengl_app.m_renderer->render_scene();
+    }
+    if (do_swap_buffer)
+    {
+        m_opengl_app.swap_buffer();
+    }
   }
-};
+
+  void render_tiled(std::vector<TinyViewportTile> &tiles,
+                    bool do_swap_buffer = true,
+                    bool render_segmentation_mask = false,
+                    int upAxis =2,
+                    bool write_transforms = true ) {
+    if (write_transforms)
+      m_opengl_app.m_renderer->write_transforms();
+    m_opengl_app.m_renderer->update_camera(upAxis);
+    double lightPos[3] = {-50, 30, 40};
+    m_opengl_app.m_renderer->set_light_position(lightPos);
+    float specular[3] = {1, 1, 1};
+    m_opengl_app.m_renderer->set_light_specular_intensity(specular);
+//    m_opengl_app.m_renderer->render_scene2(tiles);
+
+    if (render_segmentation_mask)
+    {
+            m_opengl_app.m_renderer->render_scene_internal(
+        tiles, B3_SEGMENTATION_MASK_RENDERMODE);
+    }
+    else
+    {
+        m_opengl_app.m_renderer->render_scene_internal(
+           tiles, B3_DEFAULT_RENDERMODE);
+
+    }
+    if (do_swap_buffer)
+    {
+        m_opengl_app.swap_buffer();
+    }
+  }
+
+
+  void swap_buffer() {
+      m_opengl_app.swap_buffer();
+  }
+
+  };
 
 #endif  // OPENGL_URDF_VISUALIZER_H

@@ -31,8 +31,12 @@ class MacOpenGLWindow : public TinyWindowInterface {
   void close_window();
 
   void start_rendering();
+  
+  virtual void pump_messages();
 
   void end_rendering();  // swap buffers
+
+  bool set_vsync(bool enabled) override;
 
   virtual bool requested_exit() const;
 
